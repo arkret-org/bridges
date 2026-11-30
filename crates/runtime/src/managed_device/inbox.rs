@@ -354,7 +354,7 @@ impl ManagedDeviceRuntime {
         // A current governor's key or a live fetch from the former Station
         // cannot replace that historical signature evidence after handoff.
         let resolution = roster.claim_issuer(delivery, &outcome)?;
-        arkret::verify_peer_keypackage_claim_receipt_signature(&outcome.claim_receipt, resolution)?;
+        arkret::verify_keypackage_claim_outcome(&outcome, resolution)?;
         let claim = garth::mls::verify_welcome_claim(
             delivery,
             &garth::LocalMlsEndpoint::device(
@@ -362,7 +362,7 @@ impl ManagedDeviceRuntime {
                 device.actor_id.clone(),
                 device.device_id.clone(),
             ),
-            &accepted.event,
+            &accepted,
             &outcome,
             garth::mls::WelcomeClaimAuthority::Realm {
                 current_station: route.authority.current_service_id(),
