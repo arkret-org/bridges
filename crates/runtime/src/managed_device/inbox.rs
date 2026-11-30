@@ -46,20 +46,19 @@ impl ReceivedRoster {
             .filter_map(|record| match record {
                 arkret::MlsRosterRecord::Add {
                     commit_event_ref,
-                    attestation,
-                    claim_issuer_resolution: Some(resolution),
+                    claim_attestation: attestation,
+                    claim_issuer_resolution: resolution,
                     ..
                 } if commit_event_ref == &delivery.commit_event_ref
                     && attestation.actor_id == delivery.recipient_actor_id
                     && attestation.endpoint == delivery.recipient_endpoint
-                    && attestation.welcome_id == delivery.welcome_id
                     && attestation.claim_id == delivery.keypackage_claim_ref =>
                 {
-                    Some((resolution, &attestation.claim_receipt))
+                    Some((resolution, attestation))
                 }
                 _ => None,
             });
-        let (resolution, receipt) = matches.next().ok_or_else(|| {
+        let (resolution, attestation) = matches.next().ok_or_else(|| {
             invalid("Welcome claim has no exact imported historical issuer closure")
         })?;
         if matches.next().is_some() {
@@ -67,7 +66,10 @@ impl ReceivedRoster {
                 "Welcome claim has duplicate historical issuer closures",
             ));
         }
-        if canonical_json_bytes(receipt)? != canonical_json_bytes(&outcome.claim_receipt)? {
+        outcome.validate_shape().map_err(invalid)?;
+        let mut claims = outcome.claims.iter().filter(|c| c.claim_id == attestation.claim_id.as_str());
+        if !claims.next().is_some_and(|c| &c.claim_attestation == attestation) || claims.next().is_some() {
+
             return Err(invalid(
                 "Welcome claim differs from its frozen historical receipt",
             ));

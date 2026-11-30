@@ -207,6 +207,12 @@ fn inventory(record: &DeviceRecord, scope: &ScopeRef) -> Result<LocalMlsKeyPacka
                 return Err(invalid("MLS inventory repeats a private KeyPackage bundle"));
             }
             let entry = LocalMlsKeyPackageInventoryEntry {
+                publication_owner: Some(arkret_wire::MlsJoinSigner {
+                    actor_id: record.plan.actor_id.clone(),
+                    endpoint: arkret_wire::MlsWelcomeRecipientEndpoint::Device {device_id: payload(record)?.device_id},
+                    authorization_event_ref: record.authorization.event_id().clone(),
+                    verification_method: arkret_wire::DidUrl::new(batch.request.endpoint_signature.kid.as_str()).map_err(invalid)?,
+                }),
                 keypackage_id: package.keypackage_id.clone(),
                 keypackage_ref: package.keypackage_ref.clone(),
                 state: if accepted.contains(package.keypackage_ref.as_str()) {
