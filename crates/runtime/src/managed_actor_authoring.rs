@@ -1150,10 +1150,7 @@ impl ManagedActorManagerService {
         external_ref: &arkret::GhostExternalTuple,
         display_name: Option<String>,
     ) -> Result<PreparedGhost> {
-        if !matches!(
-            scope,
-            arkret::ScopeRef::Realm { .. }
-        ) {
+        if !matches!(scope, arkret::ScopeRef::Realm { .. }) {
             return Err(BridgeError::App(
                 "Ghost creation requires a Realm scope".into(),
             ));

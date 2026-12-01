@@ -8,8 +8,13 @@ fn terminal_parent_requires_one_exact_registered_scope_resource() {
         arkret_canonical::DigestSuite::Sha256,
         [61; 32],
     ));
-    let scope = ScopeRef::Realm { realm_id: realm.clone() };
-    let other = arkret::RealmId::from_event_id(&arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256,[63;32]));
+    let scope = ScopeRef::Realm {
+        realm_id: realm.clone(),
+    };
+    let other = arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
+        arkret_canonical::DigestSuite::Sha256,
+        [63; 32],
+    ));
     let fixture: CapabilityGrant = serde_json::from_value(serde_json::json!({
         "id":arkret::GrantId::from_event_id(&arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256,[64;32])),
         "schema":"ak.schema.capability.v1", "realm_id":realm,

@@ -189,7 +189,6 @@ impl ManagedDeviceRuntime {
     /// Subject-only Realm membership still uses the existing join rules and
     /// management gate. An approval-required outcome remains pending at the host.
     pub async fn ensure_realm_membership(&self, device: &ManagedDevice) -> Result<()> {
-
         if !matches!(device.effective_scope, ScopeRef::Realm { .. }) {
             return Err(invalid("managed membership requires a Realm"));
         }
@@ -249,8 +248,6 @@ impl ManagedDeviceRuntime {
             .await?;
         Ok(())
     }
-
-
 
     fn publication_key(actor: &ActorId, scope: &ScopeRef, operation: &str) -> Result<String> {
         Ok(format!(

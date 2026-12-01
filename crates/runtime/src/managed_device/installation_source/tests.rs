@@ -254,10 +254,12 @@ fn same_scope_source_ignores_a_business_parent_that_sorts_first() {
 #[test]
 fn installation_hint_is_bound_to_the_actors_realm_and_registration() {
     let (mut hint, _) = fixture();
-    let creation_scope = ScopeRef::Realm { realm_id: arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
+    let creation_scope = ScopeRef::Realm {
+        realm_id: arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
             arkret_canonical::DigestSuite::Sha256,
             [51; 32],
-        )) };
+        )),
+    };
     let source = hint.outcome.capability_grant_refs[0].clone();
     let applet = hint.outcome.applet_id.clone();
     assert!(
@@ -270,9 +272,19 @@ fn installation_hint_is_bound_to_the_actors_realm_and_registration() {
         )
         .is_err()
     );
-    assert!(source_request(applet.as_str(), &hint.effective_scope, &creation_scope, Some(&source), Some(&hint)).is_err());
+    assert!(
+        source_request(
+            applet.as_str(),
+            &hint.effective_scope,
+            &creation_scope,
+            Some(&source),
+            Some(&hint)
+        )
+        .is_err()
+    );
     let scope = hint.effective_scope.clone();
-    let (request, registration) = source_request(applet.as_str(), &scope, &scope, Some(&source), Some(&hint)).unwrap();
+    let (request, registration) =
+        source_request(applet.as_str(), &scope, &scope, Some(&source), Some(&hint)).unwrap();
     assert_eq!(request.grant_ids, hint.outcome.capability_grant_refs);
     assert_eq!(
         registration,
@@ -282,28 +294,10 @@ fn installation_hint_is_bound_to_the_actors_realm_and_registration() {
         ))
     );
     hint.effective_scope = creation_scope;
-    assert!(
-        source_request(
-            applet.as_str(),
-            &scope,
-            &scope,
-            Some(&source),
-            Some(&hint)
-        )
-        .is_err()
-    );
+    assert!(source_request(applet.as_str(), &scope, &scope, Some(&source), Some(&hint)).is_err());
     hint.effective_scope = scope.clone();
     hint.outcome.capability_grant_refs.clear();
-    assert!(
-        source_request(
-            applet.as_str(),
-            &scope,
-            &scope,
-            Some(&source),
-            Some(&hint)
-        )
-        .is_err()
-    );
+    assert!(source_request(applet.as_str(), &scope, &scope, Some(&source), Some(&hint)).is_err());
 }
 
 #[test]

@@ -67,9 +67,15 @@ impl ReceivedRoster {
             ));
         }
         outcome.validate_shape().map_err(invalid)?;
-        let mut claims = outcome.claims.iter().filter(|c| c.claim_id == attestation.claim_id.as_str());
-        if !claims.next().is_some_and(|c| &c.claim_attestation == attestation) || claims.next().is_some() {
-
+        let mut claims = outcome
+            .claims
+            .iter()
+            .filter(|c| c.claim_id == attestation.claim_id.as_str());
+        if !claims
+            .next()
+            .is_some_and(|c| &c.claim_attestation == attestation)
+            || claims.next().is_some()
+        {
             return Err(invalid(
                 "Welcome claim differs from its frozen historical receipt",
             ));
