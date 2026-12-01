@@ -4296,7 +4296,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "openmls"
 version = "0.9.1"
-source = "git+https://github.com/arkret-org/openmls?rev=67e25df7f507ac62b27b75cf76981b99a83742a2#67e25df7f507ac62b27b75cf76981b99a83742a2"
+source = "git+https://github.com/arkret-org/openmls?rev=abd9a2f4bc371d76a0656b00fb253d66b6097350#abd9a2f4bc371d76a0656b00fb253d66b6097350"
 dependencies = [
  "getrandom 0.4.3",
  "log",
@@ -4314,7 +4314,7 @@ dependencies = [
 [[package]]
 name = "openmls_basic_credential"
 version = "0.6.0"
-source = "git+https://github.com/arkret-org/openmls?rev=67e25df7f507ac62b27b75cf76981b99a83742a2#67e25df7f507ac62b27b75cf76981b99a83742a2"
+source = "git+https://github.com/arkret-org/openmls?rev=abd9a2f4bc371d76a0656b00fb253d66b6097350#abd9a2f4bc371d76a0656b00fb253d66b6097350"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "getrandom 0.4.3",
@@ -4331,7 +4331,7 @@ dependencies = [
 [[package]]
 name = "openmls_memory_storage"
 version = "0.6.0"
-source = "git+https://github.com/arkret-org/openmls?rev=67e25df7f507ac62b27b75cf76981b99a83742a2#67e25df7f507ac62b27b75cf76981b99a83742a2"
+source = "git+https://github.com/arkret-org/openmls?rev=abd9a2f4bc371d76a0656b00fb253d66b6097350#abd9a2f4bc371d76a0656b00fb253d66b6097350"
 dependencies = [
  "log",
  "openmls_traits",
@@ -4343,7 +4343,7 @@ dependencies = [
 [[package]]
 name = "openmls_rust_crypto"
 version = "0.6.0"
-source = "git+https://github.com/arkret-org/openmls?rev=67e25df7f507ac62b27b75cf76981b99a83742a2#67e25df7f507ac62b27b75cf76981b99a83742a2"
+source = "git+https://github.com/arkret-org/openmls?rev=abd9a2f4bc371d76a0656b00fb253d66b6097350#abd9a2f4bc371d76a0656b00fb253d66b6097350"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -4369,7 +4369,7 @@ dependencies = [
 [[package]]
 name = "openmls_serialization_helpers"
 version = "0.1.0"
-source = "git+https://github.com/arkret-org/openmls?rev=67e25df7f507ac62b27b75cf76981b99a83742a2#67e25df7f507ac62b27b75cf76981b99a83742a2"
+source = "git+https://github.com/arkret-org/openmls?rev=abd9a2f4bc371d76a0656b00fb253d66b6097350#abd9a2f4bc371d76a0656b00fb253d66b6097350"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4380,7 +4380,7 @@ dependencies = [
 [[package]]
 name = "openmls_traits"
 version = "0.6.0"
-source = "git+https://github.com/arkret-org/openmls?rev=67e25df7f507ac62b27b75cf76981b99a83742a2#67e25df7f507ac62b27b75cf76981b99a83742a2"
+source = "git+https://github.com/arkret-org/openmls?rev=abd9a2f4bc371d76a0656b00fb253d66b6097350#abd9a2f4bc371d76a0656b00fb253d66b6097350"
 dependencies = [
  "serde",
  "tls_codec",
