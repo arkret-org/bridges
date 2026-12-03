@@ -20,7 +20,16 @@ struct Engine {
 }
 
 pub struct FileAuthoringStore {
-    engine: Arc<Engine>,
+    engine: Option<Arc<Engine>>,
+}
+
+impl Drop for FileAuthoringStore {
+    fn drop(&mut self) {
+        // The last Arc becomes non-upgradeable before redb finishes closing.
+        // Release each owner's Arc under the same lock as the next open.
+        let _registry = engines().lock().unwrap_or_else(|error| error.into_inner());
+        drop(self.engine.take());
+    }
 }
 
 fn storage_error(error: impl std::fmt::Display) -> BridgeError {
@@ -57,13 +66,15 @@ impl FileAuthoringStore {
                     "database is poisoned; close all owners before recovery",
                 ));
             }
-            return Ok(Self { engine });
+            return Ok(Self {
+                engine: Some(engine),
+            });
         }
         let mut builder = Database::builder();
         builder.set_cache_size(CACHE_BYTES);
         let database = builder.create(&path).map_err(storage_error)?;
         let store = Self::from_database(database)?;
-        registry.insert(path, Arc::downgrade(&store.engine));
+        registry.insert(path, Arc::downgrade(store.engine()));
         Ok(store)
     }
     pub fn shared(path: PathBuf) -> Result<Arc<dyn AuthoringStore>> {
@@ -92,14 +103,18 @@ impl FileAuthoringStore {
         }
         transaction.commit().map_err(storage_error)?;
         Ok(Self {
-            engine: Arc::new(Engine {
+            engine: Some(Arc::new(Engine {
                 database: Mutex::new(Some(database)),
-            }),
+            })),
         })
     }
 
+    fn engine(&self) -> &Arc<Engine> {
+        self.engine.as_ref().expect("a live store owns its engine")
+    }
+
     fn with_database<T>(&self, operation: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
-        let mut owner = self.engine.database.lock().map_err(storage_error)?;
+        let mut owner = self.engine().database.lock().map_err(storage_error)?;
         let database = owner.as_ref().ok_or_else(|| {
             storage_error("database is poisoned; close all owners before recovery")
         })?;
@@ -198,7 +213,7 @@ pub(crate) mod tests {
         let path = path();
         let one = FileAuthoringStore::new(path.clone()).unwrap();
         let two = FileAuthoringStore::new(path.clone()).unwrap();
-        assert!(Arc::ptr_eq(&one.engine, &two.engine));
+        assert!(Arc::ptr_eq(one.engine(), two.engine()));
         let original = "exact signed Event bytes including proof";
         assert!(
             one.compare_exchange_batch(
