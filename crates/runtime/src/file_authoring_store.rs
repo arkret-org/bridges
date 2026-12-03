@@ -14,6 +14,7 @@ const BARRIER: TableDefinition<&str, u64> = TableDefinition::new("durability_bar
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 struct Engine {
+    registered_path: Option<PathBuf>,
     // None is poisoned: even reads are forbidden until every owner closes and
     // a new instance recovers the database with a successful durability barrier.
     database: Mutex<Option<Database>>,
@@ -27,8 +28,14 @@ impl Drop for FileAuthoringStore {
     fn drop(&mut self) {
         // The last Arc becomes non-upgradeable before redb finishes closing.
         // Release each owner's Arc under the same lock as the next open.
-        let _registry = engines().lock().unwrap_or_else(|error| error.into_inner());
-        drop(self.engine.take());
+        let engine = self.engine.take().expect("a live store owns its engine");
+        if let Some(path) = &engine.registered_path {
+            let mut registry = engines().lock().unwrap_or_else(|error| error.into_inner());
+            if Arc::strong_count(&engine) == 1 {
+                registry.remove(path);
+            }
+            drop(engine);
+        }
     }
 }
 
@@ -73,7 +80,7 @@ impl FileAuthoringStore {
         let mut builder = Database::builder();
         builder.set_cache_size(CACHE_BYTES);
         let database = builder.create(&path).map_err(storage_error)?;
-        let store = Self::from_database(database)?;
+        let store = Self::from_database(database, Some(path.clone()))?;
         registry.insert(path, Arc::downgrade(store.engine()));
         Ok(store)
     }
@@ -81,7 +88,7 @@ impl FileAuthoringStore {
         Ok(Arc::new(Self::new(path)?))
     }
 
-    fn from_database(database: Database) -> Result<Self> {
+    fn from_database(database: Database, registered_path: Option<PathBuf>) -> Result<Self> {
         // Opening a database alone is not permission to send a recovered Event:
         // a previous failing commit may have left visible but unsynced pages.
         // A fresh immediate two-phase commit must succeed before exposing reads.
@@ -104,6 +111,7 @@ impl FileAuthoringStore {
         transaction.commit().map_err(storage_error)?;
         Ok(Self {
             engine: Some(Arc::new(Engine {
+                registered_path,
                 database: Mutex::new(Some(database)),
             })),
         })
@@ -249,6 +257,38 @@ pub(crate) mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn last_close_and_concurrent_open_preserve_journal_and_release_registry_entry() {
+        let path = path();
+        let mut store = FileAuthoringStore::new(path.clone()).unwrap();
+        assert!(
+            store
+                .compare_exchange_batch(&[], &[("head".into(), Some("accepted".into()))])
+                .unwrap()
+        );
+        for _ in 0..16 {
+            let start = std::sync::Barrier::new(2);
+            store = std::thread::scope(|scope| {
+                let reopen = scope.spawn(|| {
+                    start.wait();
+                    FileAuthoringStore::new(path.clone()).unwrap()
+                });
+                start.wait();
+                drop(store);
+                reopen.join().unwrap()
+            });
+            assert_eq!(store.load("head").unwrap().as_deref(), Some("accepted"));
+        }
+        drop(store);
+        assert!(
+            !engines()
+                .lock()
+                .unwrap()
+                .contains_key(&canonical_path(&path).unwrap())
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[derive(Clone, Debug, Default)]
     pub(crate) struct FaultBackend(Arc<Mutex<Pages>>);
     #[derive(Debug, Default)]
@@ -315,7 +355,8 @@ pub(crate) mod tests {
     pub(crate) fn fault_store(backend: FaultBackend) -> FileAuthoringStore {
         let mut builder = Database::builder();
         builder.set_cache_size(1024 * 1024);
-        FileAuthoringStore::from_database(builder.create_with_backend(backend).unwrap()).unwrap()
+        FileAuthoringStore::from_database(builder.create_with_backend(backend).unwrap(), None)
+            .unwrap()
     }
     #[test]
     fn storage_failure_poison_blocks_send_reads_until_durable_reopen() {
