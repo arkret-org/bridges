@@ -142,7 +142,8 @@ impl ManagedActorManagerService {
         let subject = actor
             .as_realm_actor_id()
             .ok_or_else(|| invalid("native actor required"))?;
-        let (route, current, manager_ref) = self.archive_current(actor, Some(scope)).await?;
+        let (current, inventory) = self.scoped_series_inputs(actor, scope).await?;
+        let manager_ref = inventory.manager_ref.clone();
         let (recovery, recovery_ref) = current_row(
             &current,
             &CurrentSelector::RealmActorRecovery {
@@ -166,7 +167,6 @@ impl ManagedActorManagerService {
                 >(value.clone())
             })
             .transpose()?;
-        let inventory = self.inventory_on_route(actor, &route, &manager_ref).await?;
         let recipient = inventory
             .entries
             .iter()
@@ -353,6 +353,41 @@ impl ManagedActorManagerService {
             ));
         }
         Ok(value)
+    }
+
+    async fn scoped_series_inputs(
+        &self,
+        actor: &ActorId,
+        scope: &ScopeRef,
+    ) -> Result<(
+        VerifiedRealmActorMaterial,
+        RealmActorArchiveInventoryManifest,
+    )> {
+        use arkret_models_integration::RealmActorArchiveInventoryEntry;
+
+        // Another manager worker can publish the first series between the two reads.
+        // Compare the verified Commit coordinates before interpreting a missing pointer.
+        for _ in 0..3 {
+            let (route, current, manager) = self.archive_current(actor, Some(scope)).await?;
+            let inventory = self.inventory_on_route(actor, &route, &manager).await?;
+            let head = current
+                .material()
+                .control_stream_head
+                .as_ref()
+                .ok_or_else(|| invalid("manager current lacks its control stream head"))?;
+            let advanced = inventory.entries.iter().any(|entry| {
+                matches!(
+                    entry, RealmActorArchiveInventoryEntry::Series(series)
+                        if series.effective_scope == *scope
+                            && series.source_ref.stream_ref == head.stream_ref
+                            && series.source_ref.stream_position > head.stream_position
+                )
+            });
+            if !advanced {
+                return Ok((current, inventory));
+            }
+        }
+        Err(invalid("scoped series advanced during archive selection"))
     }
 
     async fn archive_current(
