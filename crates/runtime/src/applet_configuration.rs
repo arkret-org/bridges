@@ -24,6 +24,8 @@ struct Execution {
     intent: Intent,
     started: bool,
     preview: Option<AppletManagedActorAuthoringRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author_request_id: Option<arkret_wire::RequestId>,
     review_request_id: arkret_wire::RequestId,
     outcome: Outcome,
 }
@@ -49,10 +51,23 @@ fn storage_key(intent: &Intent) -> Result<String> {
     ))
 }
 
-fn author_request_id(intent: &Intent) -> Result<String> {
-    // The public configuration RequestId and the native authoring opaque id
-    // have different formats. Domain separation also prevents accidental reuse
-    // by an independent automatic-provisioning caller.
+fn fresh_request_id() -> Result<arkret_wire::RequestId> {
+    arkret_wire::new_prefixed_uuid7("ak:request:")
+        .parse()
+        .map_err(invalid)
+}
+
+impl Execution {
+    fn preview_request_id(&self) -> Result<String> {
+        match &self.author_request_id {
+            Some(id) => Ok(id.to_string()),
+            None => legacy_author_request_id(&self.intent),
+        }
+    }
+}
+
+// Older journals derived this id from the complete, immutable intent.
+fn legacy_author_request_id(intent: &Intent) -> Result<String> {
     let digest =
         arkret::canonical::canonical_sha256(&("ak.applet.configuration.authoring.v1", intent))?;
     Ok(digest
@@ -141,6 +156,12 @@ impl AppletConfigurationService {
                 continue;
             }
             if !record.started {
+                if matches!(&record.intent.selection, Selection::NewBot { .. })
+                    && record.author_request_id.is_none()
+                    && record.preview.is_none()
+                {
+                    record.author_request_id = Some(fresh_request_id()?);
+                }
                 record.started = true;
                 self.replace(&key, &raw, &record)?;
                 continue;
@@ -155,13 +176,13 @@ impl AppletConfigurationService {
                                 &arkret::AppletBotPreviewRequestBody {
                                     service_id: record.intent.service_id.clone(),
                                     effective_scope: record.intent.effective_scope.clone(),
-                                    request_id: author_request_id(&record.intent)?,
+                                    request_id: record.preview_request_id()?,
                                     display_name: display_name.clone(),
                                 },
                             )
                             .await?
                             .authoring_request;
-                        Self::check_preview(&record.intent, &preview)?;
+                        Self::check_preview(&record, &preview)?;
                         record.preview = Some(preview);
                         // Freeze the exact signed preview before generating keys.
                         // Concurrent requests must recover this winner's preview.
@@ -169,7 +190,7 @@ impl AppletConfigurationService {
                         continue;
                     }
                     let preview = record.preview.as_ref().expect("checked preview");
-                    Self::check_preview(&record.intent, preview)?;
+                    Self::check_preview(&record, preview)?;
                     let event = self.manager.author(preview).await?;
                     record.outcome = self.outcome(&record.intent, Status::Candidate)?;
                     record.outcome.create_event = Some(Box::new(event));
@@ -240,7 +261,11 @@ impl AppletConfigurationService {
         }
     }
 
-    fn check_preview(intent: &Intent, preview: &AppletManagedActorAuthoringRequest) -> Result<()> {
+    fn check_preview(
+        record: &Execution,
+        preview: &AppletManagedActorAuthoringRequest,
+    ) -> Result<()> {
+        let intent = &record.intent;
         preview.validate_bindings()?;
         let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &preview.basis else {
             return Err(invalid("configuration preview is not a Bot request"));
@@ -251,7 +276,7 @@ impl AppletConfigurationService {
         if basis.applet_id != intent.applet_id
             || basis.service_id != intent.service_id
             || basis.effective_scope != intent.effective_scope
-            || basis.request_id != author_request_id(intent)?
+            || basis.request_id != record.preview_request_id()?
             || &basis.display_name != display_name
             || basis.registration_event_ref != intent.registration_ref.event_id
         {
@@ -351,7 +376,7 @@ impl AppletConfigurationService {
                 }
                 record.outcome.validate_for(intent)?;
                 if let Some(preview) = &record.preview {
-                    Self::check_preview(intent, preview)?;
+                    Self::check_preview(&record, preview)?;
                 }
                 return Ok((raw, record));
             }
@@ -359,9 +384,11 @@ impl AppletConfigurationService {
                 intent: intent.clone(),
                 started: false,
                 preview: None,
-                review_request_id: arkret_wire::new_prefixed_uuid7("ak:request:")
-                    .parse()
-                    .map_err(invalid)?,
+                author_request_id: match &intent.selection {
+                    Selection::NewBot { .. } => Some(fresh_request_id()?),
+                    Selection::ExistingRealmActor { .. } => None,
+                },
+                review_request_id: fresh_request_id()?,
                 outcome: self.outcome(intent, Status::Pending)?,
             };
             let raw = self.authoring.encrypt_key_material(key, &record)?;
@@ -949,10 +976,14 @@ mod tests {
         let intent = intent();
         let key = storage_key(&intent).unwrap();
         let original;
+        let original_id;
         {
             let store = file.open();
             let service = configuration_service(edge(store.clone()), &archive);
             let (_, record) = service.load_or_create(&key, &intent).unwrap();
+            original_id = record.author_request_id.clone().unwrap();
+            assert_ne!(original_id, record.review_request_id);
+            assert_ne!(original_id, intent.request_id);
             original = arkret::canonical::canonical_json_bytes(&record.outcome).unwrap();
             let rows = store
                 .entries_with_prefix("applet-configuration/v1/")
@@ -968,6 +999,10 @@ mod tests {
         let store = file.open();
         let service = configuration_service(edge(store.clone()), &archive);
         let (raw, record) = service.load_or_create(&key, &intent).unwrap();
+        assert_eq!(
+            record.preview_request_id().unwrap(),
+            original_id.to_string()
+        );
         assert_eq!(
             arkret::canonical::canonical_json_bytes(&record.outcome).unwrap(),
             original
@@ -1008,7 +1043,7 @@ mod tests {
         let (_, terminal) = service.load_or_create(&key, &intent).unwrap();
         assert_eq!(terminal.outcome.status, Status::Cancelled);
         assert!(terminal.preview.is_none());
-        let id = author_request_id(&intent).unwrap();
+        let id = legacy_author_request_id(&intent).unwrap();
         assert!((22..=128).contains(&id.len()));
         assert!(
             id.bytes()
@@ -1024,6 +1059,13 @@ mod tests {
                 .clone(),
             station_id: other.service_id.clone(),
         });
-        assert_ne!(author_request_id(&other).unwrap(), id);
+        assert_ne!(legacy_author_request_id(&other).unwrap(), id);
+        assert_eq!(worker.author_request_id, terminal.author_request_id);
+        worker.author_request_id = None;
+        let legacy = serde_json::to_value(&worker).unwrap();
+        assert!(legacy.get("author_request_id").is_none());
+        let restored: Execution = serde_json::from_value(legacy).unwrap();
+        assert!(restored.started);
+        assert_eq!(restored.preview_request_id().unwrap(), id);
     }
 }
