@@ -797,7 +797,7 @@ impl ArkretEdge {
                     applet_id: AppletId::new(self.applet_id())?,
                     source_id: self.service_actor_id.clone(),
                     events: vec![event.event().clone()],
-                    committed_events: vec![],
+
                     signals: vec![],
                 });
             let producer = self.publication_producer_context(&original.authored)?;
@@ -1412,8 +1412,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn management_endpoint_never_subscribes_to_group_events_or_signals() {
+    #[tokio::test]
+    async fn management_endpoint_never_subscribes_to_group_events_or_signals() {
         let store = Arc::new(MemoryAuthoringStore::default());
         let edge = test_edge(store.clone());
         let handler = BridgeAppletHandler::new(
@@ -1422,12 +1422,23 @@ mod tests {
             Arc::new(DidAuthority::new(edge.config.arkret.trust_domain.clone()).unwrap()),
         )
         .unwrap();
-        let request = serde_json::from_value(json!({
-            "applet_id": edge.applet_id,
-            "source_id": edge.station_id,
-            "events": [], "committed_events": [], "signals": []
-        }))
-        .unwrap();
+        let realm = RealmId::new("ak:realm:ATv-vc4S1M4y2UKNOZKUnGUsh_44w_q2QJ5JjDBYjZw5").unwrap();
+        let authored = edge
+            .author_and_sign(
+                &realm,
+                "group-content",
+                message_intent(&edge, &realm, "private group content"),
+            )
+            .await
+            .unwrap();
+        let request = arkret::AppletEventTransactionRequestBody {
+            applet_id: edge.applet_id.clone(),
+            source_id: edge.station_id.clone(),
+            events: vec![authored.into_event()],
+            signals: Vec::new(),
+        };
+        request.validate().unwrap();
+        let before = store.0.lock().unwrap().clone();
         assert!(
             arkret::AppletHandler::handle_transaction(
                 &handler,
@@ -1436,7 +1447,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(store.0.lock().unwrap().is_empty());
+        assert_eq!(*store.0.lock().unwrap(), before);
     }
 
     fn message_intent(edge: &ArkretEdge, realm: &RealmId, text: &str) -> EventIntent {
@@ -1975,7 +1986,7 @@ mod tests {
                 applet_id: edge.applet_id.clone(),
                 source_id: edge.service_actor_id.clone(),
                 events: vec![authored.event().clone()],
-                committed_events: vec![],
+
                 signals: vec![],
             });
         let bytes = arkret::canonical::canonical_json_bytes(&request).unwrap();
