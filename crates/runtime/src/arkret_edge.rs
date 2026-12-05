@@ -1191,15 +1191,11 @@ impl arkret::AppletHandler for BridgeAppletHandler {
 
     fn describe(&self) -> std::result::Result<ServiceDescribe, WireError> {
         let service_kind = arkret::ServiceKind::AppletService;
-        let describe_bundle = arkret_wire::role_describe_bundle_descriptor(service_kind)
-            .expect("Applet service describe bundle is registered")
-            .operation_bundle_id
-            .to_owned();
         let mut description = ServiceDescribe::development(
             self.service_did.clone(),
             self.trust_domain.clone(),
             service_kind,
-            vec![describe_bundle],
+            Vec::new(),
             vec![TransportBinding::HttpJson {
                 base_url: self.transport_base_url.clone(),
                 extension_profile_required: (),
