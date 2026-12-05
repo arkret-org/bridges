@@ -58,22 +58,11 @@ fn fresh_request_id() -> Result<arkret_wire::RequestId> {
 }
 
 impl Execution {
-    fn preview_request_id(&self) -> Result<String> {
-        match &self.author_request_id {
-            Some(id) => Ok(id.to_string()),
-            None => legacy_author_request_id(&self.intent),
-        }
+    fn preview_request_id(&self) -> Result<arkret_wire::RequestId> {
+        self.author_request_id
+            .clone()
+            .ok_or_else(|| invalid("new Bot configuration lacks its persisted author_request_id"))
     }
-}
-
-// Older journals derived this id from the complete, immutable intent.
-fn legacy_author_request_id(intent: &Intent) -> Result<String> {
-    let digest =
-        arkret::canonical::canonical_sha256(&("ak.applet.configuration.authoring.v1", intent))?;
-    Ok(digest
-        .strip_prefix("sha256:")
-        .ok_or_else(|| invalid("configuration digest has an unexpected suite"))?
-        .to_owned())
 }
 
 impl AppletConfigurationService {
@@ -156,18 +145,22 @@ impl AppletConfigurationService {
                 continue;
             }
             if !record.started {
-                if matches!(&record.intent.selection, Selection::NewBot { .. })
-                    && record.author_request_id.is_none()
-                    && record.preview.is_none()
-                {
-                    record.author_request_id = Some(fresh_request_id()?);
-                }
                 record.started = true;
                 self.replace(&key, &raw, &record)?;
                 continue;
             }
             match &record.intent.selection {
                 Selection::NewBot { display_name } => {
+                    if let Some(preview) = &record.preview
+                        && (preview.expires_at <= Utc::now()
+                            || preview.governance_station_id
+                                != *route.authority.current_service_id())
+                        && self.authoring.retire_unsigned_preview(preview).await?
+                    {
+                        record.preview = None;
+                        self.replace(&key, &raw, &record)?;
+                        continue;
+                    }
                     if record.preview.is_none() {
                         let preview = route
                             .client
@@ -225,6 +218,10 @@ impl AppletConfigurationService {
             .create_event
             .as_ref()
             .ok_or_else(|| invalid("configuration candidate absent"))?;
+        if crate::managed_authoring::creation_payload(event)?.expires_at <= Utc::now() {
+            // The governor already has any review registered while the candidate was fresh.
+            return Ok(());
+        }
         let request = arkret_models_integration::ManagementReviewRequestBody {
             request_id: record.review_request_id.to_string(),
             effective_scope: record.intent.effective_scope.clone(),
@@ -999,10 +996,7 @@ mod tests {
         let store = file.open();
         let service = configuration_service(edge(store.clone()), &archive);
         let (raw, record) = service.load_or_create(&key, &intent).unwrap();
-        assert_eq!(
-            record.preview_request_id().unwrap(),
-            original_id.to_string()
-        );
+        assert_eq!(record.preview_request_id().unwrap(), original_id);
         assert_eq!(
             arkret::canonical::canonical_json_bytes(&record.outcome).unwrap(),
             original
@@ -1028,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_fences_a_concurrent_execution_and_opaque_id_binds_the_full_intent() {
+    fn cancellation_fences_a_concurrent_execution() {
         let file = DatabaseFile::new();
         let archive = DatabaseFile::new();
         let service = configuration_service(edge(file.open()), &archive);
@@ -1043,29 +1037,6 @@ mod tests {
         let (_, terminal) = service.load_or_create(&key, &intent).unwrap();
         assert_eq!(terminal.outcome.status, Status::Cancelled);
         assert!(terminal.preview.is_none());
-        let id = legacy_author_request_id(&intent).unwrap();
-        assert!((22..=128).contains(&id.len()));
-        assert!(
-            id.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-        );
-        let mut other = intent.clone();
-        other.originating_actor_id = ActorId::account(arkret::AccountId {
-            principal_id: other
-                .originating_actor_id
-                .as_account_id()
-                .unwrap()
-                .principal_id
-                .clone(),
-            station_id: other.service_id.clone(),
-        });
-        assert_ne!(legacy_author_request_id(&other).unwrap(), id);
         assert_eq!(worker.author_request_id, terminal.author_request_id);
-        worker.author_request_id = None;
-        let legacy = serde_json::to_value(&worker).unwrap();
-        assert!(legacy.get("author_request_id").is_none());
-        let restored: Execution = serde_json::from_value(legacy).unwrap();
-        assert!(restored.started);
-        assert_eq!(restored.preview_request_id().unwrap(), id);
     }
 }

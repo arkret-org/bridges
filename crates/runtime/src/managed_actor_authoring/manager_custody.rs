@@ -174,6 +174,13 @@ impl ManagedActorManagerService {
     }
 
     pub async fn author(&self, request: &AppletManagedActorAuthoringRequest) -> Result<Event> {
+        Ok(self.author_candidate(request).await?.create_event)
+    }
+
+    pub(super) async fn author_candidate(
+        &self,
+        request: &AppletManagedActorAuthoringRequest,
+    ) -> Result<crate::PreparedManagedActor> {
         self.authoring.validate_request(request, false).await?;
         // The stable subject includes Realm/Applet and provisioning identity.
         // The actual Actor DID is only computed after this independent public

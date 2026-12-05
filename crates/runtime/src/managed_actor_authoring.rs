@@ -230,12 +230,29 @@ impl ManagedActorAuthoringService {
         Ok(Some(publication))
     }
 
+    pub(crate) async fn retire_unsigned_preview(
+        &self,
+        request: &AppletManagedActorAuthoringRequest,
+    ) -> Result<bool> {
+        self.validate_request(request, false).await?;
+        let original = String::from_utf8(canonical_json_bytes(request)?)
+            .map_err(|e| BridgeError::Database(e.to_string()))?;
+        self.store
+            .clone()
+            .retire_unsigned_preview(
+                managed_actor_subject_key(request)?,
+                request.canonical_digest()?.to_string(),
+                original,
+            )
+            .await
+    }
+
     /// Author or recover the exact Station-signed request using durable private custody.
     pub(crate) async fn author_with_archive_key(
         &self,
         request: &AppletManagedActorAuthoringRequest,
         content_backup_public_key: &[u8; 32],
-    ) -> Result<Event> {
+    ) -> Result<PreparedManagedActor> {
         self.validate_request(request, false).await?;
         if request
             .basis
@@ -251,35 +268,46 @@ impl ManagedActorAuthoringService {
         let request_json = String::from_utf8(canonical_json_bytes(request)?).map_err(|error| {
             BridgeError::App(format!("canonical author request is not UTF-8: {error}"))
         })?;
-        if let Some(bundle_json) = self
+        if let Some(frozen) = self
             .store
             .clone()
-            .completed_managed_actor_authoring_async(
-                subject_key.clone(),
-                request_digest.clone(),
-                request_json.clone(),
-            )
+            .frozen_candidate(subject_key.clone())
             .await?
         {
+            self.validate_request(&frozen.authoring_request, false)
+                .await?;
+            // Governance can change between a frozen response and recovery.
+            // Every other signed business coordinate must still match.
+            let immutable_basis = |r: &AppletManagedActorAuthoringRequest| -> Result<Value> {
+                let mut value = serde_json::to_value(&r.basis)?;
+                value
+                    .as_object_mut()
+                    .ok_or_else(|| BridgeError::Database("malformed authoring basis".into()))?
+                    .remove("target_station_id");
+                Ok(value)
+            };
+            if immutable_basis(request)? != immutable_basis(&frozen.authoring_request)? {
+                return Err(BridgeError::App(
+                    "duplicate_conflict: provisioning identity is bound to another candidate"
+                        .into(),
+                ));
+            }
             let record = self
                 .store
                 .clone()
                 .managed_actor_identity_async(subject_key.clone())
                 .await?
                 .ok_or_else(|| {
-                    BridgeError::Database(
-                        "completed authoring has no managed actor identity".to_owned(),
-                    )
+                    BridgeError::Database("frozen candidate lacks its native identity".into())
                 })?;
             let identity = self.decode_identity(&subject_key, record)?;
-            let bundle = serde_json::from_str(&bundle_json).map_err(|error| {
-                BridgeError::Database(format!(
-                    "stored managed actor creation Event is invalid: {error}"
-                ))
-            })?;
-            self.validate_archive_public(request, &identity, content_backup_public_key)?;
-            self.freeze_creation(request, &bundle, &identity)?;
-            return Ok(bundle);
+            self.validate_archive_public(
+                &frozen.authoring_request,
+                &identity,
+                content_backup_public_key,
+            )?;
+            self.freeze_creation(&frozen.authoring_request, &frozen.create_event, &identity)?;
+            return Ok(frozen);
         }
         self.validate_request(request, true).await?;
         let identity = self
@@ -308,7 +336,10 @@ impl ManagedActorAuthoringService {
                         ))
                     })?;
                     self.freeze_creation(request, &bundle, &identity)?;
-                    return Ok(bundle);
+                    return Ok(PreparedManagedActor {
+                        authoring_request: request.clone(),
+                        create_event: bundle,
+                    });
                 }
                 ManagedActorAuthoringClaim::Busy => {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -319,6 +350,7 @@ impl ManagedActorAuthoringService {
                         .await;
                     match built {
                         Ok(bundle) => {
+                            self.validate_request(request, true).await?;
                             let bundle_json = String::from_utf8(canonical_json_bytes(&bundle)?)
                                 .map_err(|error| {
                                     BridgeError::App(format!(
@@ -335,7 +367,10 @@ impl ManagedActorAuthoringService {
                                 )
                                 .await?;
                             self.freeze_creation(request, &bundle, &identity)?;
-                            return Ok(bundle);
+                            return Ok(PreparedManagedActor {
+                                authoring_request: request.clone(),
+                                create_event: bundle,
+                            });
                         }
                         Err(error) => {
                             if let Err(abandon_error) = self
@@ -876,7 +911,7 @@ impl ManagedActorAuthoringService {
                 arkret::RealmActorCreationTranscriptActorRole::Ghost,
                 b.registration_event_ref.clone(),
                 b.authorization_ref.clone(),
-                random_token(32)?,
+                arkret_wire::RequestId::new(arkret_wire::new_prefixed_uuid7("ak:request:"))?,
                 Some(b.external_ref.clone()),
             ),
         };
@@ -1179,11 +1214,8 @@ impl ManagedActorManagerService {
                 existing: Box::new(existing),
             });
         }
-        let create_event = self.author(&preview.authoring_request).await?;
-        Ok(PreparedGhost::Create(Box::new(PreparedManagedActor {
-            authoring_request: preview.authoring_request,
-            create_event,
-        })))
+        let prepared = self.author_candidate(&preview.authoring_request).await?;
+        Ok(PreparedGhost::Create(Box::new(prepared)))
     }
 }
 
@@ -1686,7 +1718,7 @@ mod ghost_bundle_tests {
                 registration_epoch_evidence: basis.registration_epoch_evidence.clone(),
                 package_digest: basis.package_digest.clone(),
                 effective_scope: basis.effective_scope.clone(),
-                request_id: request_id.into(),
+                request_id: request_id.parse().unwrap(),
             },
             core_id(STATION_DID),
             issued_at(),
@@ -1702,7 +1734,10 @@ mod ghost_bundle_tests {
         let edge = Arc::new(edge(store.clone()));
         let service = ManagedActorAuthoringService::new(edge.clone()).unwrap();
         let archive_public = arkret::crypto::hpke::x25519_public_key(&[0x56; 32]).unwrap();
-        for request in [ghost_request(), bot_request("abcdefghijklmnopqrstuv")] {
+        for request in [
+            ghost_request(),
+            bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa"),
+        ] {
             let subject = managed_actor_subject_key(&request).unwrap();
             let identity = service
                 .identity_for(&subject, &request, &archive_public)
@@ -1886,8 +1921,8 @@ mod ghost_bundle_tests {
         };
         basis.applet_id = AppletId::new("ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbc").unwrap();
         assert_ne!(original_key, managed_actor_subject_key(&different).unwrap());
-        let bot = bot_request("abcdefghijklmnopqrstuv");
-        let other_bot = bot_request("abcdefghijklmnopqrstuw");
+        let bot = bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa");
+        let other_bot = bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaab");
         assert_ne!(
             managed_actor_subject_key(&bot).unwrap(),
             managed_actor_subject_key(&other_bot).unwrap()

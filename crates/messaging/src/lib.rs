@@ -177,7 +177,6 @@ pub(crate) fn redaction_payload_for_app_delete(
         track_name: None,
         reason: Some(reason.to_owned()),
         preserve: None,
-        mimi_provenance: None,
     }))
 }
 

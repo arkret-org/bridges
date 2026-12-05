@@ -525,7 +525,7 @@ fn prepare(
     let applet = AppletId::new(edge.applet_id())?;
     let unsigned = arkret::RealmActorRecoveryAcceptanceTranscriptPayloadWithoutControlSignature {
         target_actor_id: actor.clone(),
-        request_id: crate::realm_governance::nonce()?,
+        request_id: arkret_wire::RequestId::new(arkret_wire::new_prefixed_uuid7("ak:request:"))?,
         manager_ref: manager_ref.clone(),
         recovery_ref: recovery_ref.clone(),
         expected_control_commit_id: control_revision.commit_id.clone(),

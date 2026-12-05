@@ -23,7 +23,7 @@ pub(crate) struct ManagedActorIdentityRecord {
 #[serde(deny_unknown_fields)]
 struct AuthoringRecord {
     request_json: String,
-    owner_token: String,
+    owner_token: Option<String>,
     lease_expires_at: i64,
     bundle_json: Option<String>,
 }
@@ -39,6 +39,9 @@ fn now_ts() -> i64 {
 }
 fn identity_key(subject: &str) -> String {
     format!("managed-identity/v1/{subject}")
+}
+fn frozen_candidate_key(subject: &str) -> String {
+    format!("managed-authoring/v1/{subject}/candidate")
 }
 fn authoring_key(subject: &str, digest: &str) -> String {
     format!("managed-authoring/v1/{subject}/{digest}")
@@ -106,6 +109,7 @@ impl ManagedActorStore {
         .await
     }
 
+    #[cfg(test)]
     fn completed_managed_actor_authoring(
         &self,
         subject_key: &str,
@@ -123,14 +127,36 @@ impl ManagedActorStore {
         Ok(record.bundle_json)
     }
 
-    pub(crate) async fn completed_managed_actor_authoring_async(
+    pub(crate) async fn frozen_candidate(
         self: Arc<Self>,
-        subject_key: String,
-        request_digest: String,
-        request_json: String,
-    ) -> Result<Option<String>> {
+        subject: String,
+    ) -> Result<Option<crate::PreparedManagedActor>> {
         run_blocking(move || {
-            self.completed_managed_actor_authoring(&subject_key, &request_digest, &request_json)
+            let Some(digest) = self.store.load(&frozen_candidate_key(&subject))? else {
+                return Ok(None);
+            };
+            let raw = self
+                .store
+                .load(&authoring_key(&subject, &digest))?
+                .ok_or_else(|| {
+                    BridgeError::Database(
+                        "frozen candidate lacks its original authoring request".into(),
+                    )
+                })?;
+            let record: AuthoringRecord = decode(&raw)?;
+            let request: arkret::AppletManagedActorAuthoringRequest = decode(&record.request_json)?;
+            if request.canonical_digest()?.as_str() != digest {
+                return Err(BridgeError::Database(
+                    "frozen preview digest differs from its record".into(),
+                ));
+            }
+            let bundle = record.bundle_json.ok_or_else(|| {
+                BridgeError::Database("frozen candidate lacks its signed Event".into())
+            })?;
+            Ok(Some(crate::PreparedManagedActor {
+                authoring_request: request,
+                create_event: decode(&bundle)?,
+            }))
         })
         .await
     }
@@ -185,6 +211,45 @@ impl ManagedActorStore {
         run_blocking(move || self.install_managed_actor_identity(&subject_key, &candidate)).await
     }
 
+    /// Fence a stale preview against a concurrent author before refreshing it.
+    /// A completed candidate remains retrievable through the original request.
+    pub(crate) async fn retire_unsigned_preview(
+        self: Arc<Self>,
+        subject: String,
+        digest: String,
+        request_json: String,
+    ) -> Result<bool> {
+        run_blocking(move || {
+            let key = authoring_key(&subject, &digest);
+            loop {
+                let old = self.store.load(&key)?;
+                if let Some(bytes) = &old {
+                    let record: AuthoringRecord = decode(bytes)?;
+                    require_request(&record, &request_json)?;
+                    if record.bundle_json.is_some() {
+                        return Ok(false);
+                    }
+                    if record.owner_token.is_none() {
+                        return Ok(true);
+                    }
+                }
+                let retired = AuthoringRecord {
+                    request_json: request_json.clone(),
+                    owner_token: None,
+                    lease_expires_at: 0,
+                    bundle_json: None,
+                };
+                if self.store.compare_exchange_batch(
+                    &[(key.clone(), old)],
+                    &[(key.clone(), Some(encode(&retired)?))],
+                )? {
+                    return Ok(true);
+                }
+            }
+        })
+        .await
+    }
+
     fn claim_managed_actor_authoring(
         &self,
         subject_key: &str,
@@ -202,6 +267,11 @@ impl ManagedActorStore {
             if let Some(bundle) = record.bundle_json {
                 return Ok(ManagedActorAuthoringClaim::Completed(bundle));
             }
+            if record.owner_token.is_none() {
+                return Err(BridgeError::App(
+                    "authoring preview was superseded before signing".into(),
+                ));
+            }
             if record.lease_expires_at > now {
                 return Ok(ManagedActorAuthoringClaim::Busy);
             }
@@ -212,7 +282,7 @@ impl ManagedActorStore {
         })?;
         let record = AuthoringRecord {
             request_json: request_json.into(),
-            owner_token: owner_token.into(),
+            owner_token: Some(owner_token.into()),
             lease_expires_at: now
                 .checked_add(lease_secs)
                 .ok_or_else(|| BridgeError::Database("managed authoring lease overflow".into()))?,
@@ -261,14 +331,18 @@ impl ManagedActorStore {
         let key = authoring_key(subject_key, request_digest);
         let before = self.store.load(&key)?.ok_or_else(lost)?;
         let mut record: AuthoringRecord = decode(&before)?;
-        if record.owner_token != owner_token || record.bundle_json.is_some() {
+        if record.owner_token.as_deref() != Some(owner_token) || record.bundle_json.is_some() {
             return Err(lost());
         }
         record.bundle_json = Some(bundle_json.into());
         record.lease_expires_at = 0;
+        let frozen = frozen_candidate_key(subject_key);
         if !self.store.compare_exchange_batch(
-            &[(key.clone(), Some(before))],
-            &[(key, Some(encode(&record)?))],
+            &[(key.clone(), Some(before)), (frozen.clone(), None)],
+            &[
+                (key, Some(encode(&record)?)),
+                (frozen, Some(request_digest.to_owned())),
+            ],
         )? {
             return Err(lost());
         }
@@ -302,7 +376,7 @@ impl ManagedActorStore {
             return Ok(());
         };
         let record: AuthoringRecord = decode(&before)?;
-        if record.owner_token == owner_token && record.bundle_json.is_none() {
+        if record.owner_token.as_deref() == Some(owner_token) && record.bundle_json.is_none() {
             self.store
                 .compare_exchange_batch(&[(key.clone(), Some(before))], &[(key, None)])?;
         }
@@ -324,15 +398,16 @@ impl ManagedActorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn authoring_takeover_preserves_completed_generations_and_rejects_stale_owners() {
+    #[tokio::test]
+    async fn authoring_takeover_preserves_completed_generations_and_rejects_stale_owners() {
         let path = std::env::temp_dir().join(format!(
             "managed-cas-{}-{}.redb",
             std::process::id(),
             now_ts()
         ));
-        let store =
-            ManagedActorStore::new(crate::FileAuthoringStore::shared(path.clone()).unwrap());
+        let store = Arc::new(ManagedActorStore::new(
+            crate::FileAuthoringStore::shared(path.clone()).unwrap(),
+        ));
         let identity = ManagedActorIdentityRecord {
             actor_did: "did:webvh:fixture:managed.example:one".into(),
             initial_resolution_json: "resolution".into(),
@@ -383,12 +458,36 @@ mod tests {
                 .unwrap(),
             ManagedActorAuthoringClaim::Acquired
         ));
+        assert!(
+            store
+                .complete_managed_actor_authoring("subject", "next", "next", "replacement")
+                .is_err()
+        );
         assert_eq!(
             store
                 .completed_managed_actor_authoring("subject", "digest", "request")
                 .unwrap()
                 .as_deref(),
             Some("bundle")
+        );
+        assert!(
+            !store
+                .clone()
+                .retire_unsigned_preview("subject".into(), "digest".into(), "request".into())
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .clone()
+                .retire_unsigned_preview("subject".into(), "next".into(), "new request".into())
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_managed_actor_authoring("subject", "next", "new request", "late-worker", 30)
+                .is_err()
         );
         drop(store);
         let reopened =
