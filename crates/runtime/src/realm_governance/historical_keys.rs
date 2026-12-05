@@ -606,7 +606,7 @@ mod tests {
         // This unit checks that key-time boundary, not native admission.
         let formal: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../arkret-spec/spec/v1/artifacts/fixtures/realm-actor-content-backup-fixture.json"
+            "/../../../arkret/spec/v1/artifacts/fixtures/realm-actor-content-backup-fixture.json"
         )))
         .unwrap();
         let original = formal["archive_inventory"]["entries"]

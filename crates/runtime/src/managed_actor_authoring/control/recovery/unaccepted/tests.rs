@@ -26,7 +26,7 @@ fn kat() -> Value {
     serde_json::from_str(
         &std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-                "../../../arkret-spec/spec/v1/artifacts/fixtures/realm-actor-signature-kat-fixture.json",
+                "../../../arkret/spec/v1/artifacts/fixtures/realm-actor-signature-kat-fixture.json",
             ),
         )
         .unwrap(),
