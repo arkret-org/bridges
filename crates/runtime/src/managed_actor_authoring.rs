@@ -906,14 +906,11 @@ impl ManagedActorAuthoringService {
                 b.request_id.clone(),
                 None,
             ),
-            arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(b) => (
-                b.applet_id.clone(),
-                arkret::RealmActorCreationTranscriptActorRole::Ghost,
-                b.registration_event_ref.clone(),
-                b.authorization_ref.clone(),
-                arkret_wire::RequestId::new(arkret_wire::new_prefixed_uuid7("ak:request:"))?,
-                Some(b.external_ref.clone()),
-            ),
+            arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(_) => {
+                return Err(BridgeError::App(
+                    "Ghost provisioning via realm_actor is retired under AKP-0931; use ak.realm.ghost.create".into(),
+                ));
+            }
         };
         let realm = crate::managed_authoring::authoring_scope(request)
             .realm_id_opt()
@@ -964,9 +961,6 @@ impl ManagedActorAuthoringService {
             actor_role: match transcript.actor_role {
                 arkret::RealmActorCreationTranscriptActorRole::Bot => {
                     arkret::RealmActorCreatePayloadActorRole::Bot
-                }
-                arkret::RealmActorCreationTranscriptActorRole::Ghost => {
-                    arkret::RealmActorCreatePayloadActorRole::Ghost
                 }
             },
             request_id: transcript.request_id,
@@ -1180,42 +1174,19 @@ impl ManagedActorManagerService {
 
     pub async fn prepare_ghost_in_scope(
         &self,
-        applet_id: &AppletId,
+        _applet_id: &AppletId,
         scope: &arkret::ScopeRef,
-        external_ref: &arkret::GhostExternalTuple,
-        display_name: Option<String>,
+        _external_ref: &arkret::GhostExternalTuple,
+        _display_name: Option<String>,
     ) -> Result<PreparedGhost> {
         if !matches!(scope, arkret::ScopeRef::Realm { .. }) {
             return Err(BridgeError::App(
                 "Ghost creation requires a Realm scope".into(),
             ));
         }
-        let route = self.authoring.edge.realm_route(scope.realm_id()).await?;
-        let preview = route
-            .client
-            .ghost_actor_preview(
-                applet_id.as_str(),
-                &GhostPreviewRequestBody {
-                    effective_scope: scope.clone(),
-                    external_ref: external_ref.clone(),
-                    display_name,
-                },
-            )
-            .await?;
-        if let Some(existing) = preview.existing_managed_actor {
-            self.authoring
-                .validate_request(&preview.authoring_request, true)
-                .await?;
-            self.authoring
-                .reused_ghost_did(&preview.authoring_request, &existing)
-                .await?;
-            return Ok(PreparedGhost::Reuse {
-                authoring_request: Box::new(preview.authoring_request),
-                existing: Box::new(existing),
-            });
-        }
-        let prepared = self.author_candidate(&preview.authoring_request).await?;
-        Ok(PreparedGhost::Create(Box::new(prepared)))
+        Err(BridgeError::App(
+            "ghost_actor_preview is retired under AKP-0931; use ak.realm.ghost.create".into(),
+        ))
     }
 }
 
@@ -1734,8 +1705,19 @@ mod ghost_bundle_tests {
         let edge = Arc::new(edge(store.clone()));
         let service = ManagedActorAuthoringService::new(edge.clone()).unwrap();
         let archive_public = arkret::crypto::hpke::x25519_public_key(&[0x56; 32]).unwrap();
+        let ghost = ghost_request();
+        let ghost_subject = managed_actor_subject_key(&ghost).unwrap();
+        let ghost_identity = service
+            .identity_for(&ghost_subject, &ghost, &archive_public)
+            .await
+            .unwrap();
+        assert!(
+            service
+                .build_creation_event(&ghost, &ghost_identity, &archive_public)
+                .await
+                .is_err()
+        );
         for request in [
-            ghost_request(),
             bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa"),
         ] {
             let subject = managed_actor_subject_key(&request).unwrap();

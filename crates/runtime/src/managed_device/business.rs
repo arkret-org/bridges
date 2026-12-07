@@ -98,7 +98,6 @@ impl ManagedDeviceRuntime {
         let creation = crate::managed_authoring::creation_payload(&original.event)?;
         let role = match creation.actor_role {
             arkret::RealmActorCreatePayloadActorRole::Bot => ManagedActorRole::Bot,
-            arkret::RealmActorCreatePayloadActorRole::Ghost => ManagedActorRole::Ghost,
         };
         let service = ActorId::service(self.edge.service_actor_id().clone());
         let parent = self

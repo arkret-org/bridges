@@ -269,7 +269,6 @@ async fn validate_authored_ghost_request(
                 BridgeError::Arkret("Ghost creation omits its external identity".into())
             })?;
             if value.create_event.kind != arkret_wire::event_kind_str::REALM_ACTOR_CREATE
-                || payload.actor_role != arkret::RealmActorCreatePayloadActorRole::Ghost
                 || payload.applet_id != basis.applet_id
                 || payload.service_id != basis.service_id
                 || payload.creation_scope != basis.effective_scope

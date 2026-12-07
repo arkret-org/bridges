@@ -843,7 +843,7 @@ mod tests {
         assert!(
             value
                 .to_string()
-                .contains("ak.operation_bundle.applet_service.describe.v1")
+                .contains(arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_SERVICE_RESOLUTION_V1)
         );
         assert!(!value.to_string().contains("signing_key_seed_hex"));
         let resolution_url = format!(
