@@ -198,7 +198,7 @@ impl ManagedActorManagerService {
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new().push(self.authoring.router()).push(
             Router::with_path("_arkret/edge/applet/managed-actors/author")
-                .hoop(crate::web::OperationSelector(
+                .hoop(crate::web::OperationBinding(
                     arkret::ServiceOperationId::EDGE_APPLET_MANAGED_ACTOR_COMMAND_AUTHOR_V1,
                 ))
                 .hoop(affix_state::inject(ManagerWebState {

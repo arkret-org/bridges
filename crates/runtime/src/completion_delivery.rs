@@ -227,7 +227,6 @@ fn verify_delivery_signature(
     if source != *expected_source
         || signer != source
         || destination != *expected_destination
-        || required("arkret-operation")? != ServiceOperationId::EDGE_APPLET_COMMAND_TRANSACTION_V1
         || required("idempotency-key")?.trim().is_empty()
     {
         return Err(CompletionAdmissionError::invalid(
@@ -332,10 +331,7 @@ mod tests {
             authority: "applet.example".into(),
             path: "/_arkret/edge/applet/transactions".into(),
             headers: vec![
-                (
-                    "arkret-operation".into(),
-                    ServiceOperationId::EDGE_APPLET_COMMAND_TRANSACTION_V1.into(),
-                ),
+
                 (
                     "source-service-id".into(),
                     "ak:did_core:webvh:zstation".into(),
@@ -445,10 +441,7 @@ mod tests {
     fn canonical_body_operation_source_destination_and_key_are_reverified() {
         let (request, key) = signature_request(b"{}", NOW);
         for (name, value) in [
-            (
-                "arkret-operation",
-                "ak.self.applet.bot.command.provision.v1",
-            ),
+
             ("source-service-id", "ak:did_core:webvh:zother"),
             ("destination-service-id", "ak:did_core:webvh:zother"),
             ("content-encoding", "identity"),

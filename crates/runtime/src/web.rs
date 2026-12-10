@@ -53,10 +53,10 @@ const SOURCE_SERVICE_ID_HEADER: &str = "source-service-id";
 const DESTINATION_SERVICE_ID_HEADER: &str = "destination-service-id";
 
 /// Select the exact registered operation before its handler reads a body.
-pub(crate) struct OperationSelector(pub &'static str);
+pub(crate) struct OperationBinding(pub &'static str);
 
 #[async_trait]
-impl Handler for OperationSelector {
+impl Handler for OperationBinding {
     async fn handle(
         &self,
         req: &mut Request,
@@ -64,35 +64,19 @@ impl Handler for OperationSelector {
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let mut values = req.headers().get_all("arkret-operation").iter();
-        let Some(first) = values.next() else {
+        let Some(operation) =
+            ServiceOperationId::from_http_request(req.method().as_str(), req.uri().path())
+                .filter(|operation| operation.as_str() == self.0)
+        else {
             applet_error(
                 res,
-                StatusCode::BAD_REQUEST,
-                "operation_selector_required",
-                "canonical Arkret requests require Arkret-Operation",
+                StatusCode::NOT_FOUND,
+                "unrecognized_endpoint",
+                "no advertised Applet operation for this method and path",
             );
             ctrl.skip_rest();
             return;
         };
-        let valid = first
-            .to_str()
-            .ok()
-            .filter(|value| *value == self.0)
-            .and_then(ServiceOperationId::from_wire)
-            .is_some_and(|operation| {
-                operation.matches_http_request(req.method().as_str(), req.uri().path())
-            });
-        if !valid || values.next().is_some() {
-            applet_error(
-                res,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "unsupported_operation_version",
-                "Arkret-Operation must select the exact supported method and path exactly once",
-            );
-            ctrl.skip_rest();
-            return;
-        }
         if req.method() == salvo::http::Method::POST {
             if req.headers().contains_key("content-encoding") {
                 applet_error(
@@ -125,7 +109,6 @@ impl Handler for OperationSelector {
                     return;
                 }
             };
-            let operation = ServiceOperationId::from_wire(self.0).expect("registered selector");
             let limit =
                 if self.0 == ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1 {
                     Some(262_144)
@@ -150,12 +133,6 @@ impl Handler for OperationSelector {
             }
         }
         ctrl.call_next(req, depot, res).await;
-        if res.status_code.unwrap_or(StatusCode::OK).is_success() {
-            res.headers_mut().insert(
-                "arkret-operation",
-                salvo::http::HeaderValue::from_static(self.0),
-            );
-        }
     }
 }
 
@@ -463,42 +440,42 @@ fn applet_routes() -> Router {
     Router::with_path("_arkret/edge/applet")
         .push(
             Router::with_path("ping")
-                .hoop(OperationSelector(
+                .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_READ_PING_V1,
                 ))
                 .get(applet_ping),
         )
         .push(
             Router::with_path("describe")
-                .hoop(OperationSelector(
+                .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_READ_DESCRIBE_V1,
                 ))
                 .get(applet_describe),
         )
         .push(
             Router::with_path("transactions")
-                .hoop(OperationSelector(
+                .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_COMMAND_TRANSACTION_V1,
                 ))
                 .post(applet_transactions),
         )
         .push(
             Router::with_path("actors/{actor_id}")
-                .hoop(OperationSelector(
+                .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_ACTOR_READ_RESOLVE_V1,
                 ))
                 .get(applet_actor),
         )
         .push(
             Router::with_path("realms/{realm_id_or_alias}")
-                .hoop(OperationSelector(
+                .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_REALM_READ_RESOLVE_V1,
                 ))
                 .get(applet_realm),
         )
         .push(
             Router::with_path("protocols/{protocol}")
-                .hoop(OperationSelector(
+                .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_READ_PROTOCOL_METADATA_V1,
                 ))
                 .get(applet_protocol),
@@ -506,14 +483,14 @@ fn applet_routes() -> Router {
         // Exact accepted user mappings share the native manager boundary.
         .push(
             Router::with_path("third-party/users")
-                .hoop(OperationSelector(
+                .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_THIRD_PARTY_USERS_READ_LIST_V1,
                 ))
                 .get(applet_third_party_user),
         )
         .push(
             Router::with_path("third-party/locations")
-                .hoop(OperationSelector(
+                .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_THIRD_PARTY_LOCATIONS_READ_LIST_V1,
                 ))
                 .get(applet_third_party_unsupported),
@@ -541,7 +518,7 @@ fn service_description_router(edge: &crate::ArkretEdge) -> Result<Router> {
     description.validate()?;
     Ok(Router::new().push(identity).push(
         Router::with_path("_arkret/describe")
-            .hoop(OperationSelector(
+            .hoop(OperationBinding(
                 ServiceOperationId::SERVER_READ_DESCRIBE_V1,
             ))
             .hoop(affix_state::inject(description))
@@ -592,7 +569,7 @@ pub fn managed_applet_router_with_manager(
         .push(completion)
         .push(
             Router::with_path("_arkret/edge/applet/configuration")
-                .hoop(OperationSelector(
+                .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1,
                 ))
                 .hoop(affix_state::inject(ConfigurationWebState {
@@ -692,7 +669,7 @@ impl ManagedAppletHttpHost {
 /// Uses the edge's durable custody store and current governance verification.
 pub fn managed_completion_router(edge: Arc<crate::ArkretEdge>) -> Result<Router> {
     Ok(Router::with_path("_arkret/edge/applet/transactions")
-        .hoop(OperationSelector(
+        .hoop(OperationBinding(
             ServiceOperationId::EDGE_APPLET_COMMAND_TRANSACTION_V1,
         ))
         .hoop(affix_state::inject(completion_state(edge)?))
@@ -1738,71 +1715,6 @@ mod tests {
     use salvo::test::{ResponseExt, TestClient};
 
     #[tokio::test]
-    async fn every_edge_route_selects_before_authentication_or_body_parsing() {
-        let service = salvo::Service::new(applet_routes());
-        let routes = [
-            ("ping", ServiceOperationId::EDGE_APPLET_READ_PING_V1),
-            ("describe", ServiceOperationId::EDGE_APPLET_READ_DESCRIBE_V1),
-            (
-                "transactions",
-                ServiceOperationId::EDGE_APPLET_COMMAND_TRANSACTION_V1,
-            ),
-            (
-                "actors/invalid",
-                ServiceOperationId::EDGE_APPLET_ACTOR_READ_RESOLVE_V1,
-            ),
-            (
-                "realms/invalid",
-                ServiceOperationId::EDGE_APPLET_REALM_READ_RESOLVE_V1,
-            ),
-            (
-                "protocols/slack",
-                ServiceOperationId::EDGE_APPLET_READ_PROTOCOL_METADATA_V1,
-            ),
-            (
-                "third-party/users",
-                ServiceOperationId::EDGE_APPLET_THIRD_PARTY_USERS_READ_LIST_V1,
-            ),
-            (
-                "third-party/locations",
-                ServiceOperationId::EDGE_APPLET_THIRD_PARTY_LOCATIONS_READ_LIST_V1,
-            ),
-        ];
-        for (path, operation) in routes {
-            let url = format!("https://applet.example/_arkret/edge/applet/{path}");
-            for selector in [None, Some("wrong"), Some(operation)] {
-                let mut request = if path == "transactions" {
-                    TestClient::post(&url).body("{invalid JSON")
-                } else {
-                    TestClient::get(&url)
-                };
-                if let Some(value) = selector {
-                    request = request.add_header("arkret-operation", value, false);
-                    if value == operation {
-                        request = request.add_header("arkret-operation", value, false);
-                    }
-                }
-                let mut response = request.send(&service).await;
-                let expected = if selector.is_none() {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    StatusCode::UNPROCESSABLE_ENTITY
-                };
-                assert_eq!(response.status_code, Some(expected), "{path}: {selector:?}");
-                let problem: arkret_wire::Problem = response.take_json().await.unwrap();
-                assert_eq!(
-                    problem.code(),
-                    if selector.is_none() {
-                        "operation_selector_required"
-                    } else {
-                        "unsupported_operation_version"
-                    }
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn removed_applet_paths_do_not_select_or_dispatch() {
         let service = salvo::Service::new(applet_routes());
         for (path, operation) in [
@@ -1817,7 +1729,6 @@ mod tests {
         ] {
             let response =
                 TestClient::get(format!("https://applet.example/_arkret/edge/applet/{path}"))
-                    .add_header("arkret-operation", operation, false)
                     .send(&service)
                     .await;
             assert_eq!(response.status_code, Some(StatusCode::NOT_FOUND), "{path}");

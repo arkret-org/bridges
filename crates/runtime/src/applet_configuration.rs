@@ -701,13 +701,7 @@ mod tests {
         let manager = archive_manager(edge.clone(), &archive);
         let embedded =
             crate::web::ManagedAppletHttpHost::with_manager(edge.clone(), manager.clone()).unwrap();
-        let mut headers = salvo::http::HeaderMap::new();
-        headers.insert(
-            "arkret-operation",
-            arkret::ServiceOperationId::SERVER_READ_DESCRIBE_V1
-                .parse()
-                .unwrap(),
-        );
+        let headers = salvo::http::HeaderMap::new();
         let (status, returned_headers, bytes) = embedded
             .receive(
                 salvo::http::Method::GET,
@@ -718,10 +712,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, salvo::http::StatusCode::OK);
-        assert_eq!(
-            returned_headers["arkret-operation"],
-            arkret::ServiceOperationId::SERVER_READ_DESCRIBE_V1
-        );
+        assert!(!returned_headers.contains_key("arkret-operation"));
         let embedded_description: arkret_models_discovery::ServiceDescribe =
             serde_json::from_slice(&bytes).unwrap();
         embedded_description.validate().unwrap();
@@ -758,15 +749,9 @@ mod tests {
                 .unwrap();
             assert_eq!(status, salvo::http::StatusCode::BAD_REQUEST, "{path}");
             let problem: arkret::Problem = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(problem.code(), "operation_selector_required", "{path}");
+            assert_eq!(problem.code(), "schema_violation", "{path}");
         }
         let mut headers = salvo::http::HeaderMap::new();
-        headers.insert(
-            "arkret-operation",
-            arkret::ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1
-                .parse()
-                .unwrap(),
-        );
         let uri = "https://applet.example/_arkret/edge/applet/configuration"
             .parse::<salvo::http::uri::Uri>()
             .unwrap();
@@ -822,11 +807,6 @@ mod tests {
             crate::web::managed_applet_router_with_manager(edge.clone(), manager.clone()).unwrap(),
         );
         let mut response = TestClient::get("https://applet.example/_arkret/describe")
-            .add_header(
-                "arkret-operation",
-                arkret::ServiceOperationId::SERVER_READ_DESCRIBE_V1,
-                true,
-            )
             .send(&router)
             .await;
         assert_eq!(response.status_code, Some(salvo::http::StatusCode::OK));
@@ -851,18 +831,10 @@ mod tests {
             arkret::canonical_service_resolution_path(&identity.service_id)
         );
         let mut response = TestClient::get(resolution_url.clone())
-            .add_header(
-                "arkret-operation",
-                arkret::ServiceOperationId::OPEN_SERVICE_READ_RESOLUTION_V1,
-                true,
-            )
             .send(&router)
             .await;
         assert_eq!(response.status_code, Some(salvo::http::StatusCode::OK));
-        assert_eq!(
-            response.headers().get("arkret-operation").unwrap(),
-            arkret::ServiceOperationId::OPEN_SERVICE_READ_RESOLUTION_V1
-        );
+        assert!(!response.headers().contains_key("arkret-operation"));
         let published: arkret::AuthenticatedServiceResolution = response.take_json().await.unwrap();
         assert_eq!(json!(published), json!(identity.resolution));
         arkret::identity::verify_authenticated_service_resolution_history(
@@ -889,11 +861,6 @@ mod tests {
         assert!(document.get("verificationMethod").is_some());
         let mut response =
             TestClient::get("https://applet.example/_arkret/open/services/unknown/resolution")
-                .add_header(
-                    "arkret-operation",
-                    arkret::ServiceOperationId::OPEN_SERVICE_READ_RESOLUTION_V1,
-                    true,
-                )
                 .send(&router)
                 .await;
         assert_eq!(
@@ -902,62 +869,6 @@ mod tests {
         );
         let problem: arkret_wire::Problem = response.take_json().await.unwrap();
         assert_eq!(problem.code(), "not_found");
-        for (url, operation, post) in [
-            (
-                "https://applet.example/_arkret/describe".to_owned(),
-                arkret::ServiceOperationId::SERVER_READ_DESCRIBE_V1,
-                false,
-            ),
-            (
-                resolution_url,
-                arkret::ServiceOperationId::OPEN_SERVICE_READ_RESOLUTION_V1,
-                false,
-            ),
-            (
-                "https://applet.example/_arkret/edge/applet/configuration".to_owned(),
-                arkret::ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1,
-                true,
-            ),
-            (
-                "https://applet.example/_arkret/edge/applet/managed-actors/author".to_owned(),
-                arkret::ServiceOperationId::EDGE_APPLET_MANAGED_ACTOR_COMMAND_AUTHOR_V1,
-                true,
-            ),
-        ] {
-            for kind in ["missing", "wrong", "duplicate"] {
-                let mut request = if post {
-                    TestClient::post(&url).body("{invalid JSON")
-                } else {
-                    TestClient::get(&url)
-                };
-                if kind == "wrong" {
-                    request = request.add_header(
-                        "arkret-operation",
-                        arkret::ServiceOperationId::SELF_EVENTS_COMMAND_SUBMIT_V1,
-                        true,
-                    );
-                } else if kind == "duplicate" {
-                    request = request
-                        .add_header("arkret-operation", operation, false)
-                        .add_header("arkret-operation", operation, false);
-                }
-                let mut response = request.send(&router).await;
-                let (status, code) = if kind == "missing" {
-                    (
-                        salvo::http::StatusCode::BAD_REQUEST,
-                        "operation_selector_required",
-                    )
-                } else {
-                    (
-                        salvo::http::StatusCode::UNPROCESSABLE_ENTITY,
-                        "unsupported_operation_version",
-                    )
-                };
-                assert_eq!(response.status_code, Some(status), "{kind} {url}");
-                let problem: arkret_wire::Problem = response.take_json().await.unwrap();
-                assert_eq!(problem.code(), code);
-            }
-        }
         assert!(
             edge.authoring_store()
                 .entries_with_prefix("applet-configuration/v1/")
