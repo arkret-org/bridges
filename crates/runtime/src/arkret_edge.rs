@@ -956,6 +956,10 @@ impl ArkretEdge {
     pub fn applet_id(&self) -> &str {
         self.applet_id.as_str()
     }
+
+    pub(crate) fn applet_identifier(&self) -> &AppletId {
+        &self.applet_id
+    }
 }
 
 /// The Station reason code carried by a terminal rejection.

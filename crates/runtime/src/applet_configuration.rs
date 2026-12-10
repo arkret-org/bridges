@@ -165,7 +165,7 @@ impl AppletConfigurationService {
                         let preview = route
                             .client
                             .applet_bot_preview(
-                                record.intent.applet_id.as_str(),
+                                &record.intent.applet_id,
                                 &arkret::AppletBotPreviewRequestBody {
                                     service_id: record.intent.service_id.clone(),
                                     effective_scope: record.intent.effective_scope.clone(),

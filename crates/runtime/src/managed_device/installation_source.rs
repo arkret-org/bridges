@@ -283,7 +283,7 @@ impl ManagedDeviceRuntime {
         let route = self.edge.realm_route(scope.realm_id()).await?;
         let material = route
             .client
-            .applet_authority_material(self.edge.applet_id(), &request)
+            .applet_authority_material(self.edge.applet_identifier(), &request)
             .await?;
         let commits: Vec<_> = std::iter::once(&material.registration.commit)
             .chain(material.grant_events.iter().map(|pair| &pair.commit))
