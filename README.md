@@ -59,7 +59,7 @@ Cargo workspace,所有 crate 位于 `crates/`(文件夹名去掉 `arkret-bridge-
   反查驱动 applet `resolve_actor`/`resolve_realm`(ghost/portal 读侧解析)。用户↔actor 映射
   同时参与 app→arkret 写侧署名。创建身份不授予消息权限，实际业务必须由有效的 Service parent／terminal child 和 Station 持续准入证明。
 - **提交与定序**:出站 Event 由桥自己 author + 签名,再提交给当前治理 Station;
-  Station 返回 authority-signed `RealmCommit`,它才是该 Event 的唯一位置事实。
+  Station 返回 authority-signed `StreamCommit`,它才是该 Event 的唯一位置事实。
   Realm 与每个 Sidecar 各有独立 commit stream,桥不合并、也不比较跨 stream 的位置。
   桥侧持久层只保存冻结的签名字节与 accepted 后的 exact `CommittedEventRef`。
 - **消息内容**:使用 SDK `MessageCreatePayload` 与 `ContentBlock`；附件使用 SDK `EncryptedAttachment`，存储站只接收密文和最小加密分类。

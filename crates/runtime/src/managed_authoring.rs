@@ -503,7 +503,7 @@ impl AuthoringJournal {
         let (body, _) = self.retained_managed_actor(&identity.actor_id)?;
         if body.applet_id != identity.applet_id
             || identity.actor_id.as_realm_actor_id().map(|id| &id.realm_id)
-                != identity.effective_scope.realm_id_opt()
+                != identity.effective_scope.realm_id()
         {
             return Err(invalid(
                 "local creation requested for another Applet or Realm",

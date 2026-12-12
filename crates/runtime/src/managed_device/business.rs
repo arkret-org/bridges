@@ -67,12 +67,12 @@ impl ManagedDeviceRuntime {
     async fn service_grants(&self, device: &ManagedDevice) -> Result<Vec<CapabilityGrant>> {
         let route = self
             .edge
-            .realm_route(device.effective_scope.realm_id())
+            .realm_route(device.effective_scope.require_realm_id()?)
             .await?;
         let service = ActorId::service(self.edge.service_actor_id().clone());
         let list = route
             .client
-            .effective_grants(device.effective_scope.realm_id(), &service)
+            .effective_grants(device.effective_scope.require_realm_id()?, &service)
             .await?;
         let mut grants: Vec<_> = list
             .grants
@@ -80,7 +80,10 @@ impl ManagedDeviceRuntime {
             .map(|row| row.grant)
             .filter(|grant| {
                 matches!(&grant.subject, CapabilitySubject::Actor(actor) if actor == &service)
-                    && grant.realm_id.as_ref() == Some(device.effective_scope.realm_id())
+                    && grant
+                        .realm_id
+                        .as_ref()
+                        .is_some_and(|id| Some(id) == device.effective_scope.realm_id())
             })
             .collect();
         grants.sort_by(|a, b| a.id.cmp(&b.id));
@@ -132,7 +135,11 @@ impl ManagedDeviceRuntime {
         let operation = format!("managed-child/{}/{action}/{}", device.actor_id, parent.id);
         if let Some(event) = self
             .edge
-            .retained_publication(device.effective_scope.realm_id(), &service, &operation)
+            .retained_publication(
+                device.effective_scope.require_realm_id()?,
+                &service,
+                &operation,
+            )
             .await?
         {
             self.edge.submit_event(&event).await?;
@@ -169,7 +176,7 @@ impl ManagedDeviceRuntime {
         };
         let intent = TypedEventDraft::<event_spec::CapabilityGrant>::new(
             ScopeRef::Realm {
-                realm_id: device.effective_scope.realm_id().clone(),
+                realm_id: device.effective_scope.require_realm_id()?.clone(),
             },
             service,
             body,
@@ -179,7 +186,11 @@ impl ManagedDeviceRuntime {
         .into_intent(at)?;
         let event = self
             .edge
-            .author_and_sign(device.effective_scope.realm_id(), &operation, intent)
+            .author_and_sign(
+                device.effective_scope.require_realm_id()?,
+                &operation,
+                intent,
+            )
             .await?;
         self.edge.submit_event(&event).await?;
         Ok(arkret::GrantId::from_event_id(event.event_id()))
@@ -201,7 +212,10 @@ impl ManagedDeviceRuntime {
             let reader = self.open_reader(device).await?;
             let response = reader
                 .client()
-                .snapshot_head(device.effective_scope.realm_id())
+                .snapshot_head(&arkret::StreamRef::from_scope(
+                    &device.effective_scope,
+                    None,
+                )?)
                 .await?;
             let snapshot =
                 garth::own_station_results::consume_own_station_device_snapshot(&response)
@@ -285,7 +299,7 @@ impl ManagedDeviceRuntime {
         arkret::signatures::detached_object::verify_detached_object_signature(
             &commit.signature,
             &arkret::canonical::unsigned_value(commit, &["signature"])?,
-            DetachedSignatureContext::RealmCommit,
+            DetachedSignatureContext::StreamCommit,
             saved
                 .commit_key
                 .as_ref()
@@ -399,7 +413,7 @@ impl ManagedDeviceRuntime {
     pub(super) async fn already_applied_local_content(
         &self,
         device: &ManagedDevice,
-        commit: &RealmCommit,
+        commit: &StreamCommit,
     ) -> Result<bool> {
         let Some(key) = self
             .read(&Self::publication_event_key(&commit.event_ref)?)
@@ -449,7 +463,7 @@ impl ManagedDeviceRuntime {
         intent: arkret::EventIntent,
     ) -> Result<AuthoredEvent> {
         if intent.actor_id() != &device.actor_id
-            || intent.realm_id_opt() != Some(device.effective_scope.realm_id())
+            || intent.realm_id_opt() != Some(device.effective_scope.require_realm_id()?)
         {
             return Err(invalid("Device intent belongs to another actor or Realm"));
         }
@@ -555,7 +569,7 @@ impl ManagedDeviceRuntime {
         if let AuthoritySubmitResponseBody::Accepted { commit, .. } = &outcome {
             let route = self
                 .edge
-                .realm_route(device.effective_scope.realm_id())
+                .realm_route(device.effective_scope.require_realm_id()?)
                 .await?;
             let keys = garth::historical_station_keys::fetch_historical_station_keys_for_commits(
                 &route.client,
@@ -627,7 +641,7 @@ impl ManagedDeviceRuntime {
                 .map_err(|error| invalid(error.to_string()))?;
             arkret_models_collaboration::events_payloads::validate_mentions_in_realm(
                 &value,
-                scope.realm_id(),
+                scope.require_realm_id()?,
             )
             .map_err(|error| invalid(error.to_string()))?;
         }
@@ -655,7 +669,7 @@ impl ManagedDeviceRuntime {
         external: E,
     ) -> Result<arkret::StrandId> {
         let mut object = arkret_models_collaboration::objects::strand::Strand::new_create(
-            scope.realm_id().clone(),
+            scope.require_realm_id()?.clone(),
             title,
             actor.clone(),
         );
@@ -867,7 +881,7 @@ impl ManagedDeviceRuntime {
                     backup_refs: publication.backup_refs().map_err(invalid)?,
                 };
                 let store = self.content_root_store(device)?;
-                let endpoint = arkret::MlsWelcomeRecipientEndpoint::Device {
+                let endpoint = arkret::EndpointId::Device {
                     device_id: device.device_id.clone(),
                 };
                 let vault = garth::mls::content_roots::ContentRootVault::new(

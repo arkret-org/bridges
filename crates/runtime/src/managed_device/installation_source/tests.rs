@@ -134,7 +134,6 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
     value["authority_depth"] = json!(1);
     value["authority_root_ref"] = value["issuer_authority_refs"][0].clone();
     let row = ExactCurrentStateReadResponseBody::Present {
-        realm_id: realm,
         governance_generation: 0,
         effective_stream_head: arkret::CommitStreamHead {
             stream_ref: commit.stream_ref.clone(),

@@ -22,9 +22,9 @@ pub(crate) struct PreparedRecovery {
     next_root_seed: String,
     controller_seed: String,
     pub(crate) publication: arkret::AppletManagedActorMethodHistoryEvidence,
-    pub(crate) begin_receipt: Option<(RealmCommit, PublicKeyMaterial)>,
+    pub(crate) begin_receipt: Option<(StreamCommit, PublicKeyMaterial)>,
     pub(crate) reset: Option<AuthoredEvent>,
-    pub(crate) reset_receipt: Option<(RealmCommit, PublicKeyMaterial)>,
+    pub(crate) reset_receipt: Option<(StreamCommit, PublicKeyMaterial)>,
     pub(crate) terminal: Option<RealmActorRecoveryState>,
     terminal_material: Option<RealmActorMaterialResponseBody>,
     unaccepted_proof: Option<UnacceptedRecoveryProof>,
@@ -183,7 +183,7 @@ impl ManagedActorAuthoringService {
     pub(crate) async fn accept_recovery_begin(
         &self,
         prepared: &PreparedRecovery,
-        commit: &RealmCommit,
+        commit: &StreamCommit,
         station_key: &PublicKeyMaterial,
     ) -> Result<PreparedRecovery> {
         verify_receipt(&prepared.begin, commit, station_key)?;
@@ -335,7 +335,7 @@ impl ManagedActorAuthoringService {
     pub(crate) async fn accept_recovery_reset(
         &self,
         prepared: &PreparedRecovery,
-        commit: &RealmCommit,
+        commit: &StreamCommit,
         station_key: &PublicKeyMaterial,
     ) -> Result<()> {
         let reset = prepared
@@ -373,7 +373,7 @@ impl ManagedActorAuthoringService {
     }
 }
 
-fn reference(commit: &RealmCommit) -> CommittedEventRef {
+fn reference(commit: &StreamCommit) -> CommittedEventRef {
     CommittedEventRef {
         event_id: commit.event_ref.clone(),
         commit_id: commit.commit_id.clone(),
@@ -383,14 +383,14 @@ fn reference(commit: &RealmCommit) -> CommittedEventRef {
 }
 fn verify_receipt(
     event: &AuthoredEvent,
-    commit: &RealmCommit,
+    commit: &StreamCommit,
     key: &PublicKeyMaterial,
 ) -> Result<()> {
     commit.validate_content_address()?;
     if commit.event_ref != *event.event_id()
         || commit.stream_ref
-            != (arkret::CommitStreamRef::RealmControl {
-                realm_id: event.realm_id.clone(),
+            != (arkret::StreamRef::RealmControl {
+                realm_id: event.require_realm_id()?,
             })
     {
         return Err(invalid("recovery receipt differs from the frozen original"));
@@ -398,7 +398,7 @@ fn verify_receipt(
     arkret::signatures::detached_object::verify_detached_object_signature(
         &commit.signature,
         &arkret::canonical::unsigned_value(commit, &["signature"])?,
-        arkret::DetachedSignatureContext::RealmCommit,
+        arkret::DetachedSignatureContext::StreamCommit,
         key,
     )
     .map_err(|e| invalid(e.to_string()))

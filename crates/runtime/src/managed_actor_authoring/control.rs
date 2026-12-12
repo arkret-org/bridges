@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use arkret::signatures::{EventSigner as _, SignEventOptions, sign_event};
-use arkret::{ActorId, AuthoredEvent, CurrentRevision, RealmActorControlValue, RealmCommit};
+use arkret::{ActorId, AuthoredEvent, CurrentRevision, RealmActorControlValue, StreamCommit};
 
 use super::*;
 
@@ -20,7 +20,7 @@ pub(crate) struct PreparedControlRotation {
     pub(crate) previous_control: RealmActorControlValue,
     pub(crate) previous_reference: arkret::CommittedEventRef,
     pub(crate) event: AuthoredEvent,
-    pub(crate) outcome: Option<(RealmCommit, PublicKeyMaterial)>,
+    pub(crate) outcome: Option<(StreamCommit, PublicKeyMaterial)>,
     closure: Option<ControlClosure>,
 }
 
@@ -365,7 +365,7 @@ impl ManagedActorAuthoringService {
     pub(crate) async fn accept_control_rotation(
         &self,
         prepared: &PreparedControlRotation,
-        commit: &RealmCommit,
+        commit: &StreamCommit,
         station_key: &PublicKeyMaterial,
     ) -> Result<()> {
         commit.validate_content_address()?;
@@ -380,7 +380,7 @@ impl ManagedActorAuthoringService {
         arkret::signatures::detached_object::verify_detached_object_signature(
             &commit.signature,
             &arkret::canonical::unsigned_value(commit, &["signature"])?,
-            arkret::DetachedSignatureContext::RealmCommit,
+            arkret::DetachedSignatureContext::StreamCommit,
             station_key,
         )
         .map_err(|e| invalid(e.to_string()))?;
@@ -609,7 +609,7 @@ fn prepare_successor(
         arkret_wire::event_spec::RealmActorControlUpdate,
     >::new(
         arkret::ScopeRef::RealmControl {
-            realm_id: reference.stream_ref.realm_id().clone(),
+            realm_id: reference.stream_ref.require_realm_id()?.clone(),
         },
         actor.clone(),
         payload,
@@ -683,8 +683,8 @@ mod tests {
         });
         let reference = arkret::CommittedEventRef {
             event_id: event.clone(),
-            commit_id: arkret::RealmCommitId::from_digest([2; 32]),
-            stream_ref: arkret::CommitStreamRef::RealmControl { realm_id: realm },
+            commit_id: arkret::StreamCommitId::from_digest([2; 32]),
+            stream_ref: arkret::StreamRef::RealmControl { realm_id: realm },
             stream_position: 2,
         };
         let current = RealmActorControlValue {
@@ -807,7 +807,7 @@ mod tests {
         };
         let accepted_reference = arkret::CommittedEventRef {
             event_id: prepared.event.event_id().clone(),
-            commit_id: arkret::RealmCommitId::from_digest([3; 32]),
+            commit_id: arkret::StreamCommitId::from_digest([3; 32]),
             stream_position: 3,
             ..reference
         };
@@ -877,7 +877,7 @@ mod tests {
         };
         let reference = arkret::CommittedEventRef {
             event_id: retired.event.event_id().clone(),
-            commit_id: arkret::RealmCommitId::from_digest([4; 32]),
+            commit_id: arkret::StreamCommitId::from_digest([4; 32]),
             stream_position: 4,
             ..accepted_reference
         };

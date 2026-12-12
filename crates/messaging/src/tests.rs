@@ -139,7 +139,7 @@ fn extraction_reads_spec_shaped_payloads() {
         build_message_create_payload(STRAND_ID, content, vec![att.blob_ref.clone()]).unwrap();
 
     assert_eq!(extract_plain_body(&payload).unwrap(), "look at this");
-    assert_eq!(extract_strand_id(&payload), STRAND_ID);
+    assert_eq!(extract_strand_id(&payload), Some(STRAND_ID));
     let extracted = extract_attachment(&payload).unwrap().expect("attachment");
     assert_eq!(extracted.blob_ref, att.blob_ref);
     assert_eq!(extracted.media_type.as_deref(), Some("image/png"));

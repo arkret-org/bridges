@@ -15,7 +15,7 @@ impl ManagedDeviceRuntime {
         let digest = arkret::Hash::new(canonical_sha256(&request)?)?;
         let route = self
             .edge
-            .realm_route(record.authorization.scope_ref.realm_id())
+            .realm_route(record.authorization.scope_ref.require_realm_id()?)
             .await?;
         let requester = ActorId::service(self.edge.service_actor_id().clone());
         let verified = route

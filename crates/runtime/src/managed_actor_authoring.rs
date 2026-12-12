@@ -431,7 +431,7 @@ impl ManagedActorAuthoringService {
                 .clone(),
         )?;
         let realm = crate::managed_authoring::authoring_scope(request)
-            .realm_id_opt()
+            .realm_id()
             .ok_or_else(|| BridgeError::App("creation requires a Realm".into()))?;
         let actor = arkret::ActorId::realm(arkret::RealmActorId {
             realm_id: realm.clone(),
@@ -509,7 +509,7 @@ impl ManagedActorAuthoringService {
             ));
         }
         let realm = crate::managed_authoring::authoring_scope(request)
-            .realm_id_opt()
+            .realm_id()
             .ok_or_else(|| BridgeError::App("authoring requires an owning Realm".into()))?;
         let route = self.edge.realm_route(realm).await?;
         // A fresh authoring request must come from the current governor.
@@ -913,7 +913,7 @@ impl ManagedActorAuthoringService {
             }
         };
         let realm = crate::managed_authoring::authoring_scope(request)
-            .realm_id_opt()
+            .realm_id()
             .ok_or_else(|| BridgeError::App("creation requires a Realm".into()))?;
         let method = DidUrl::new(format!(
             "{}#managed-controller",
@@ -1140,7 +1140,7 @@ impl ManagedActorAuthoringService {
                 .ghost_actor_id
                 .as_realm_actor_id()
                 .map(|id| &id.realm_id)
-                != basis.effective_scope.realm_id_opt()
+                != basis.effective_scope.realm_id()
             || external.protocol != basis.external_ref.protocol
             || external.instance_id != basis.external_ref.instance_id
             || external.external_id != basis.external_ref.external_id
@@ -1194,11 +1194,11 @@ fn managed_actor_subject_key(request: &AppletManagedActorAuthoringRequest) -> Re
     let material = match &request.basis {
         arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) => json!({
             "purpose": request.purpose, "applet_id": basis.applet_id,
-            "realm_id": basis.effective_scope.realm_id_opt(), "request_id": basis.request_id,
+            "realm_id": basis.effective_scope.realm_id(), "request_id": basis.request_id,
         }),
         arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(basis) => json!({
             "purpose": request.purpose, "applet_id": basis.applet_id,
-            "realm_id": basis.effective_scope.realm_id_opt(), "external_ref": basis.external_ref,
+            "realm_id": basis.effective_scope.realm_id(), "external_ref": basis.external_ref,
         }),
     };
     Ok(canonical_sha256(&material)?)
@@ -1717,9 +1717,9 @@ mod ghost_bundle_tests {
                 .await
                 .is_err()
         );
-        for request in [
-            bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa"),
-        ] {
+        for request in [bot_request(
+            "ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa",
+        )] {
             let subject = managed_actor_subject_key(&request).unwrap();
             let identity = service
                 .identity_for(&subject, &request, &archive_public)

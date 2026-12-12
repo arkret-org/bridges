@@ -4,7 +4,11 @@ use super::*;
 impl ManagedDeviceRuntime {
     /// Freeze and publish a native successor, then obtain the original acceptance.
     /// An unknown result retains the same signed Event and both control keys.
-    pub async fn rotate_control(&self, actor: &ActorId, operation_id: &str) -> Result<RealmCommit> {
+    pub async fn rotate_control(
+        &self,
+        actor: &ActorId,
+        operation_id: &str,
+    ) -> Result<StreamCommit> {
         if operation_id.is_empty() || operation_id.len() > 128 {
             return Err(invalid("control rotation requires a bounded operation ID"));
         }
@@ -42,7 +46,7 @@ impl ManagedDeviceRuntime {
         actor: &ActorId,
         operation_id: &str,
         target_did: &arkret::Did,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         if operation_id.is_empty() || operation_id.len() > 128 {
             return Err(invalid(
                 "control relocation requires a bounded operation ID",
@@ -58,7 +62,7 @@ impl ManagedDeviceRuntime {
         actor: &ActorId,
         operation_id: &str,
         retire_method: Option<&arkret::DidUrl>,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         self.control_transition_at(actor, operation_id, retire_method, None)
             .await
     }
@@ -69,7 +73,7 @@ impl ManagedDeviceRuntime {
         operation_id: &str,
         retire_method: Option<&arkret::DidUrl>,
         target_did: Option<&arkret::Did>,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         let prepared = match self
             .authoring
             .retained_control_rotation(actor, operation_id)
@@ -118,7 +122,7 @@ impl ManagedDeviceRuntime {
         let digest = arkret::Hash::new(canonical_sha256(&request)?)?;
         let route = self
             .edge
-            .realm_route(prepared.event.scope_ref.realm_id())
+            .realm_route(prepared.event.scope_ref.require_realm_id()?)
             .await?;
         let requester = ActorId::service(self.edge.service_actor_id().clone());
         let result = route

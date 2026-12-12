@@ -130,7 +130,7 @@ impl ManagedActorManagerService {
     pub async fn complete_management_transfer(
         &self,
         plan: &ManagementTransferPlan,
-    ) -> Result<arkret::RealmCommit> {
+    ) -> Result<arkret::StreamCommit> {
         let archive = self.recover_archive_acceptance(plan).await?;
         let runtime =
             crate::managed_device::ManagedDeviceRuntime::new(self.authoring.edge.clone())?;

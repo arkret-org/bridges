@@ -443,7 +443,7 @@ impl ManagedActorManagerService {
     fn inventory_original_commits<'a>(
         manifest: &'a RealmActorArchiveInventoryManifest,
         route: &RealmRoute,
-    ) -> Result<Vec<&'a arkret::RealmCommit>> {
+    ) -> Result<Vec<&'a arkret::StreamCommit>> {
         use arkret_models_integration::RealmActorArchiveInventoryEntry;
         let mut originals = std::collections::BTreeMap::new();
         for entry in &manifest.entries {
@@ -470,7 +470,7 @@ impl ManagedActorManagerService {
                     commit.signature.verification_method.as_str(),
                 )
                 .map_err(|error| invalid(error.to_string()))?;
-                if commit.realm_id != manifest.realm_actor_id.realm_id
+                if commit.realm_id() != Some(&manifest.realm_actor_id.realm_id)
                     || &arkret::project_did_to_core_id(&did)
                         .map_err(|error| invalid(error.to_string()))?
                         != expected

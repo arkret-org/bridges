@@ -13,7 +13,7 @@
 //! A host injects a durable [`crate::AuthoringJournal`] so retries retain the
 //! exact signed Event bytes and the exact committed reference without requiring
 //! diesel. The producer side holds no predecessor, position, or basis: the
-//! Station's `RealmCommit` is the only ordering fact.
+//! Station's `StreamCommit` is the only ordering fact.
 
 use std::sync::Arc;
 
@@ -227,7 +227,9 @@ impl ArkretEdge {
                 "creation targets another Applet Service".into(),
             ));
         }
-        let route = self.realm_route(&body.create_event.realm_id).await?;
+        let route = self
+            .realm_route(&body.create_event.require_realm_id()?)
+            .await?;
         let context = arkret::ProducerVerificationContext {
             actor: ActorId::service(self.service_actor_id.clone()),
             verification_method: self.service_verification_method()?,
@@ -739,7 +741,7 @@ impl ArkretEdge {
         {
             return Err(service_actor_required());
         }
-        let key = scope_key(&event.realm_id, &event.actor_id)?;
+        let key = scope_key(&event.require_realm_id()?, &event.actor_id)?;
         let (stored_scope, operation) = self
             .journal
             .operation_for_event(event.event_id())
@@ -784,14 +786,14 @@ impl ArkretEdge {
             record
                 .actor_id
                 .as_realm_actor_id()
-                .is_some_and(|actor| actor.realm_id == event.realm_id)
+                .is_some_and(|actor| event.realm_id().as_ref() == Some(&actor.realm_id))
         } else {
             false
         };
         if matches!(event.actor_id, ActorId::Service { .. })
             && (!matches!(event.scope_ref, ScopeRef::RealmControl { .. }) || native_series)
         {
-            let route = self.realm_route(&event.realm_id).await?;
+            let route = self.realm_route(&event.require_realm_id()?).await?;
             let transaction =
                 AppletTransactionRequestBody::Events(arkret::AppletEventTransactionRequestBody {
                     applet_id: AppletId::new(self.applet_id())?,
@@ -863,7 +865,7 @@ impl ArkretEdge {
         let request = arkret::VerifiedSubmission::verify(request, |_| Ok(producer.clone()))
             .map_err(|error| BridgeError::Arkret(error.to_string()))?;
         let options = ClientRequestOptions::new().idempotency_key(event.event_id().as_str());
-        let route = self.realm_route(&event.realm_id).await?;
+        let route = self.realm_route(&event.require_realm_id()?).await?;
         let outcome = route
             .client
             .submit_to_realm_authority(&request, &options)
@@ -1139,7 +1141,7 @@ fn retained_managed_actor(
         (
             &commit.signature,
             arkret::canonical::unsigned_value(commit, &["signature"])?,
-            arkret::DetachedSignatureContext::RealmCommit,
+            arkret::DetachedSignatureContext::StreamCommit,
             &roots.commit_public_key,
         ),
     ] {
@@ -1291,8 +1293,8 @@ mod tests {
     use std::sync::Mutex;
 
     use arkret_wire::{
-        Base64UrlString, CommitStreamRef, DetachedObjectSignature, DetachedSignatureAlgorithm,
-        DetachedSignatureContext, RealmCommit, RealmCommitAuthorityRef, event_spec,
+        Base64UrlString, DetachedObjectSignature, DetachedSignatureAlgorithm,
+        DetachedSignatureContext, StreamCommit, StreamCommitAuthorityRef, StreamRef, event_spec,
     };
 
     use super::*;
@@ -1489,23 +1491,22 @@ mod tests {
     fn accepted(event: &AuthoredEvent, position: u64) -> AuthoritySubmitResponseBody {
         AuthoritySubmitResponseBody::Accepted {
             status: arkret_wire::AuthorityCommitStatus::Committed,
-            commit: RealmCommit {
-                commit_id: arkret::RealmCommitId::from_digest([position as u8 + 1; 32]),
-                realm_id: event.realm_id.clone(),
-                stream_ref: CommitStreamRef::Realm {
-                    realm_id: event.realm_id.clone(),
+            commit: StreamCommit {
+                commit_id: arkret::StreamCommitId::from_digest([position as u8 + 1; 32]),
+                stream_ref: StreamRef::Realm {
+                    realm_id: event.require_realm_id().unwrap(),
                 },
                 stream_position: position,
                 previous_commit_ref: (position > 0)
-                    .then(|| arkret::RealmCommitId::from_digest([position as u8; 32])),
+                    .then(|| arkret::StreamCommitId::from_digest([position as u8; 32])),
                 event_ref: event.event_id().clone(),
                 governance_generation: 1,
-                authority_ref: RealmCommitAuthorityRef::GenesisOrChangeEvent(
+                authority_ref: StreamCommitAuthorityRef::GenesisOrChangeEvent(
                     arkret::EventId::from_digest(DigestSuite::Sha256, [7; 32]),
                 ),
                 committed_at: "2026-09-16T00:00:00Z".parse().unwrap(),
                 producer_signer_fact_digest: None,
-                signature: commit_signature(DetachedSignatureContext::RealmCommit),
+                signature: commit_signature(DetachedSignatureContext::StreamCommit),
             },
         }
     }
@@ -1632,7 +1633,7 @@ mod tests {
         assert_eq!(committed.stream_position, 0);
         assert_eq!(
             committed.stream_ref,
-            CommitStreamRef::Realm {
+            StreamRef::Realm {
                 realm_id: realm.clone()
             }
         );

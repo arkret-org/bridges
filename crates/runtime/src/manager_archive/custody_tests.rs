@@ -61,8 +61,8 @@ fn subject() -> RealmActorId {
 fn local_reference(byte: u8) -> CommittedEventRef {
     CommittedEventRef {
         event_id: arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [byte; 32]),
-        commit_id: arkret::RealmCommitId::from_digest([byte.wrapping_add(1); 32]),
-        stream_ref: arkret::CommitStreamRef::RealmControl {
+        commit_id: arkret::StreamCommitId::from_digest([byte.wrapping_add(1); 32]),
+        stream_ref: arkret::StreamRef::RealmControl {
             realm_id: subject().realm_id,
         },
         stream_position: u64::from(byte),
@@ -142,7 +142,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
     let series_commit = series.source.commit.clone();
     let genesis = &fixture["native_source"]["governance_history"]["genesis"];
     let genesis_event: arkret::Event = serde_json::from_value(genesis["event"].clone()).unwrap();
-    let original_commit: arkret::RealmCommit =
+    let original_commit: arkret::StreamCommit =
         serde_json::from_value(genesis["commit"].clone()).unwrap();
     let resolution: arkret::AuthenticatedServiceResolution = serde_json::from_value(
         fixture["native_source"]["governance_history"]["genesis_resolution"].clone(),
@@ -222,12 +222,12 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
     let authorities = |genesis_at| {
         let mut commit = original_commit.clone();
         commit.committed_at = genesis_at;
-        commit.commit_id = arkret::RealmCommitId::from_digest(arkret::canonical::sha256_bytes(
+        commit.commit_id = arkret::StreamCommitId::from_digest(arkret::canonical::sha256_bytes(
             commit.canonical_id_bytes().unwrap(),
         ));
         commit.signature = sign_detached_object(
             &arkret::canonical::unsigned_value(&commit, &["signature"]).unwrap(),
-            DetachedSignatureContext::RealmCommit,
+            DetachedSignatureContext::StreamCommit,
             original_commit.signature.verification_method.clone(),
             genesis_at,
             &governor,
@@ -241,7 +241,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
         };
         let nonce = arkret::Base64UrlString::new(arkret::base64url_encode([31; 32])).unwrap();
         let mut assertion = RealmAuthorityCurrentAssertion {
-            realm_id: genesis_event.realm_id.clone(),
+            realm_id: genesis_event.require_realm_id().unwrap(),
             current_generation: 0,
             current_service_id: resolution.service_id.clone(),
             last_handoff_ref: None,
@@ -259,7 +259,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
         )
         .unwrap();
         let bundle = RealmAuthorityBundle {
-            realm_id: genesis_event.realm_id.clone(),
+            realm_id: genesis_event.require_realm_id().unwrap(),
             genesis_event: genesis_event.clone(),
             genesis_commit: commit,
             producer_signer_fact: None,

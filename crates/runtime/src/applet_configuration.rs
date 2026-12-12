@@ -45,7 +45,7 @@ fn storage_key(intent: &Intent) -> Result<String> {
         "applet-configuration/v1/{}",
         arkret::canonical::canonical_sha256(&(
             &intent.applet_id,
-            intent.effective_scope.realm_id(),
+            intent.effective_scope.require_realm_id()?,
             &intent.request_id,
         ))?
     ))
@@ -98,7 +98,7 @@ impl AppletConfigurationService {
         }
         let route = self
             .edge
-            .realm_route(request.intent.effective_scope.realm_id())
+            .realm_route(request.intent.effective_scope.require_realm_id()?)
             .await?;
         if route.authority.current_service_id() != &request.governance_station_id
             || route.authority.current_generation() != request.governance_generation
@@ -479,7 +479,7 @@ impl AppletConfigurationRecovery {
         let candidate = crate::managed_authoring::creation_payload(event)?;
         let route = self
             .edge
-            .realm_route(intent.effective_scope.realm_id())
+            .realm_route(intent.effective_scope.require_realm_id()?)
             .await?;
         let requester = ActorId::service(intent.service_id.clone());
         let selector = arkret::CurrentSelector::RealmActorIdentity {
@@ -593,7 +593,7 @@ mod tests {
             "effective_scope": {"kind": "realm", "realm_id": realm},
             "registration_ref": {
                 "event_id": event,
-                "commit_id": arkret::RealmCommitId::from_digest([2; 32]),
+                "commit_id": arkret::StreamCommitId::from_digest([2; 32]),
                 "stream_ref": {"kind": "realm", "realm_id": realm},
                 "stream_position": 1
             },
@@ -820,19 +820,15 @@ mod tests {
             crate::service_identity::commitment(edge.config()).unwrap()
         );
         let value = serde_json::to_value(description).unwrap();
-        assert!(
-            value
-                .to_string()
-                .contains(arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_SERVICE_RESOLUTION_V1)
-        );
+        assert!(value.to_string().contains(
+            arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_SERVICE_RESOLUTION_V1
+        ));
         assert!(!value.to_string().contains("signing_key_seed_hex"));
         let resolution_url = format!(
             "https://applet.example{}",
             arkret::canonical_service_resolution_path(&identity.service_id)
         );
-        let mut response = TestClient::get(resolution_url.clone())
-            .send(&router)
-            .await;
+        let mut response = TestClient::get(resolution_url.clone()).send(&router).await;
         assert_eq!(response.status_code, Some(salvo::http::StatusCode::OK));
         assert!(!response.headers().contains_key("arkret-operation"));
         let published: arkret::AuthenticatedServiceResolution = response.take_json().await.unwrap();

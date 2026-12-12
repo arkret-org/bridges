@@ -331,7 +331,6 @@ mod tests {
             authority: "applet.example".into(),
             path: "/_arkret/edge/applet/transactions".into(),
             headers: vec![
-
                 (
                     "source-service-id".into(),
                     "ak:did_core:webvh:zstation".into(),
@@ -441,7 +440,6 @@ mod tests {
     fn canonical_body_operation_source_destination_and_key_are_reverified() {
         let (request, key) = signature_request(b"{}", NOW);
         for (name, value) in [
-
             ("source-service-id", "ak:did_core:webvh:zother"),
             ("destination-service-id", "ak:did_core:webvh:zother"),
             ("content-encoding", "identity"),

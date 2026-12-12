@@ -333,7 +333,7 @@ impl MessageStore {
 
         if actor_id.as_realm_actor_id().map(|id| &id.realm_id) != Some(realm_id)
             || creation_ref.stream_ref
-                != (arkret::CommitStreamRef::RealmControl {
+                != (arkret::StreamRef::RealmControl {
                     realm_id: realm_id.clone(),
                 })
             || actor_id.signing_principal_id() != &arkret::project_did_to_core_id(actor_did)?
@@ -699,8 +699,8 @@ mod tests {
         ));
         let creation = CommittedEventRef {
             event_id: arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [3; 32]),
-            commit_id: arkret::RealmCommitId::from_digest([4; 32]),
-            stream_ref: arkret::CommitStreamRef::RealmControl {
+            commit_id: arkret::StreamCommitId::from_digest([4; 32]),
+            stream_ref: arkret::StreamRef::RealmControl {
                 realm_id: realm.clone(),
             },
             stream_position: 0,

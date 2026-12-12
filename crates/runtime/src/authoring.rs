@@ -3,7 +3,7 @@
 //! The journal keeps exactly one frozen, producer-signed Event per stable
 //! upstream operation id, plus the exact [`CommittedEventRef`] the current
 //! governance Station returned for it. It carries no predecessor, position,
-//! or basis: Event order is fixed by the Station's `RealmCommit` in one
+//! or basis: Event order is fixed by the Station's `StreamCommit` in one
 //! independent stream and is never reconstructed from producer-side state.
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -406,7 +406,7 @@ impl PublicationRecord {
         self.authored.verify_identity()?;
         let realm = event
             .scope_ref
-            .realm_id_opt()
+            .realm_id()
             .ok_or_else(|| BridgeError::Database("publication has no Realm".into()))?;
         if scope_key(realm, &event.actor_id)? != scope
             || !self.intent.matches_authored_event(event)
@@ -465,9 +465,9 @@ pub(crate) fn publication_outcome(
                     "publication remains pending: the commit does not cover this Event".into(),
                 ));
             }
-            if commit.stream_ref.realm_id() != &event.realm_id {
+            if commit.stream_ref != event.stream_ref()? {
                 return Err(BridgeError::Arkret(
-                    "publication remains pending: the commit belongs to another Realm".into(),
+                    "publication remains pending: the commit belongs to another stream".into(),
                 ));
             }
             Ok(Some(CommittedEventRef {
@@ -491,7 +491,7 @@ pub(crate) fn publication_outcome(
 }
 
 /// A transaction response is an authenticated operation result, not a fabricated
-/// RealmCommit. Preserve its exact registered reference and its original carrier.
+/// StreamCommit. Preserve its exact registered reference and its original carrier.
 pub(crate) fn applet_publication_outcome(
     event: &AuthoredEvent,
     outcome: &arkret::AppletTransactionResponseBody,
@@ -501,7 +501,7 @@ pub(crate) fn applet_publication_outcome(
         && refs.len() == 1
         && outcome.rejections().is_empty()
         && refs[0].event_id == *event.event_id()
-        && refs[0].stream_ref == arkret::CommitStreamRef::from_scope(&event.scope_ref, None)?
+        && refs[0].stream_ref == arkret::StreamRef::from_scope(&event.scope_ref, None)?
     {
         return Ok(Some(refs[0].clone()));
     }

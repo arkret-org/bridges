@@ -86,8 +86,8 @@ pub fn extract_plain_body(payload: &MessageCreatePayload) -> Result<String> {
 }
 
 /// The `strand_id` carried by a typed `ak.message.create` payload.
-pub fn extract_strand_id(payload: &MessageCreatePayload) -> &str {
-    payload.strand_id.as_str()
+pub fn extract_strand_id(payload: &MessageCreatePayload) -> Option<&str> {
+    payload.strand_id.as_ref().map(StrandId::as_str)
 }
 
 /// Extract a media attachment from a typed `ak.message.create` payload.

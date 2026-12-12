@@ -6,7 +6,7 @@ use arkret::EventPayloadExt as _;
 use arkret::mls::ArkretMlsGroup;
 use arkret_event_draft::EventContentEnvelopesExt as _;
 use arkret_models_crypto::{ContentRootBackupEntry, ContentRootContext, ContentRootItemKind};
-use arkret_wire::{CommittedEventFullView, EventId, Hash, MlsWelcomeRecipientEndpoint};
+use arkret_wire::{CommittedEventFullView, EndpointId, EventId, Hash};
 use garth::{SecureKeyStore, SecureKeyStoreBackendInfo, SecureKeyStoreError, SecureKeyStoreResult};
 
 use super::*;
@@ -140,7 +140,7 @@ impl ManagedDeviceRuntime {
     ) -> Result<Vec<garth::mls::content_roots::NativeRootPublicationHistory>> {
         let reader = self.open_reader(device).await?;
         let store = self.content_root_store(device)?;
-        let endpoint = MlsWelcomeRecipientEndpoint::Device {
+        let endpoint = EndpointId::Device {
             device_id: device.device_id.clone(),
         };
         let vault =
@@ -180,7 +180,7 @@ impl ManagedDeviceRuntime {
             ));
         }
         let store = self.content_root_store(device)?;
-        let endpoint = MlsWelcomeRecipientEndpoint::Device {
+        let endpoint = EndpointId::Device {
             device_id: device.device_id.clone(),
         };
         let vault =
@@ -202,10 +202,10 @@ impl ManagedDeviceRuntime {
         let signing_key = SigningKey::from_bytes(&seed(&record.device_seed)?);
         let route = self
             .edge
-            .realm_route(device.effective_scope.realm_id())
+            .realm_route(device.effective_scope.require_realm_id()?)
             .await?;
         let store = self.content_root_store(device)?;
-        let endpoint = MlsWelcomeRecipientEndpoint::Device {
+        let endpoint = EndpointId::Device {
             device_id: device.device_id.clone(),
         };
         let vault =
@@ -261,7 +261,7 @@ impl ManagedDeviceRuntime {
         group
             .verify_installed_historical_base(accepted, &accepted.event.event_id)
             .map_err(invalid)?;
-        let realm = device.effective_scope.realm_id();
+        let realm = device.effective_scope.require_realm_id()?;
         let create_id = EventId::from_digest(
             realm.digest_suite_code().digest_suite(),
             realm.digest_bytes(),
@@ -280,7 +280,7 @@ impl ManagedDeviceRuntime {
         };
         let original = &original.event;
         if original.kind != arkret::EventKind::RealmCreate
-            || original.realm_id != *realm
+            || original.require_realm_id()? != *realm
             || original.event_id != create_id
             || original.scope_ref != ScopeRef::RealmGenesis
         {
@@ -342,7 +342,7 @@ impl ManagedDeviceRuntime {
             return Ok(());
         }
         let store = self.content_root_store(device)?;
-        let endpoint = MlsWelcomeRecipientEndpoint::Device {
+        let endpoint = EndpointId::Device {
             device_id: device.device_id.clone(),
         };
         let vault =

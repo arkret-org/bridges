@@ -1,5 +1,5 @@
 //! Portal discovery uses currently admitted originals, never a Service read.
-use arkret::{CommitStreamRef, CurrentSelector, CurrentState, StrandId};
+use arkret::{CurrentSelector, CurrentState, StrandId, StreamRef};
 use serde_json::Value;
 
 use super::*;
@@ -38,17 +38,23 @@ impl ManagedDeviceRuntime {
         }
         let device = self.device_for_actor(actor).await?;
         let scope = &device.effective_scope;
-        if scope.realm_id() != realm || !matches!(scope, ScopeRef::Realm { .. }) {
+        if scope.require_realm_id()? != realm || !matches!(scope, ScopeRef::Realm { .. }) {
             return Err(invalid(
                 "portal discovery requires this exact Realm Device scope",
             ));
         }
         self.ensure_realm_membership(&device).await?;
         let reader = self.open_reader(&device).await?;
-        let response = reader.client().snapshot_head(realm).await?;
+        let response = reader
+            .client()
+            .snapshot_head(&arkret::StreamRef::from_scope(
+                &device.effective_scope,
+                None,
+            )?)
+            .await?;
         let current = garth::own_station_results::consume_own_station_device_snapshot(&response)
             .map_err(|e| invalid(e.to_string()))?;
-        let stream = CommitStreamRef::from_scope(scope, None)?;
+        let stream = StreamRef::from_scope(scope, None)?;
         let cap = current
             .visible_stream_heads
             .iter()

@@ -5,9 +5,9 @@ use arkret::identity::{
 };
 use arkret::signatures::detached_object::sign_detached_object;
 use arkret::{
-    Base64UrlString, CommitStreamHead, CommitStreamRef, DetachedSignatureContext, EventId,
-    RealmActorMaterialRequestBody, RealmAuthorityBundle, RealmAuthorityCurrentAssertion,
-    RealmCommitAuthorityRef, RealmCommitId, ScopeRef,
+    Base64UrlString, CommitStreamHead, DetachedSignatureContext, EventId,
+    RealmActorMaterialRequestBody, RealmAuthorityBundle, RealmAuthorityCurrentAssertion, ScopeRef,
+    StreamCommitAuthorityRef, StreamCommitId, StreamRef,
 };
 use arkret_test_kit::service_identity::ServiceIdentityFixture;
 
@@ -41,13 +41,13 @@ fn seed(value: &Value) -> SigningKey {
     )
 }
 
-fn seal_commit(commit: &mut RealmCommit, station: &ServiceIdentityFixture) {
-    commit.commit_id = RealmCommitId::from_digest(arkret_canonical::sha256_bytes(
+fn seal_commit(commit: &mut StreamCommit, station: &ServiceIdentityFixture) {
+    commit.commit_id = StreamCommitId::from_digest(arkret_canonical::sha256_bytes(
         commit.canonical_id_bytes().unwrap(),
     ));
     commit.signature = sign_detached_object(
         &arkret_canonical::unsigned_value(commit, &["signature"]).unwrap(),
-        DetachedSignatureContext::RealmCommit,
+        DetachedSignatureContext::StreamCommit,
         station.verification_method.clone(),
         commit.committed_at,
         &station.signing_key,
@@ -78,16 +78,16 @@ impl Fixture {
             at - chrono::Duration::hours(1),
         )
         .unwrap();
-        let mut genesis_commit = arkret_wire::test_support::structural_realm_commit_at(
+        let mut genesis_commit = arkret_wire::test_support::structural_stream_commit_at(
             &genesis,
-            genesis.realm_id.clone(),
+            genesis.require_realm_id().unwrap(),
             0,
             station.verification_method.clone(),
             genesis.created_at,
         );
         genesis_commit.previous_commit_ref = None;
         genesis_commit.authority_ref =
-            RealmCommitAuthorityRef::GenesisOrChangeEvent(genesis.event_id.clone());
+            StreamCommitAuthorityRef::GenesisOrChangeEvent(genesis.event_id.clone());
         seal_commit(&mut genesis_commit, &station);
         let head = CommitStreamHead {
             stream_ref: genesis_commit.stream_ref.clone(),
@@ -96,7 +96,7 @@ impl Fixture {
         };
         let nonce = Base64UrlString::new("AAAAAAAAAAAAAAAAAAAAAA").unwrap();
         let mut assertion = RealmAuthorityCurrentAssertion {
-            realm_id: genesis.realm_id.clone(),
+            realm_id: genesis.require_realm_id().unwrap(),
             current_generation: 0,
             current_service_id: station.service_id.clone(),
             last_handoff_ref: None,
@@ -114,7 +114,7 @@ impl Fixture {
         )
         .unwrap();
         let bundle = RealmAuthorityBundle {
-            realm_id: genesis.realm_id.clone(),
+            realm_id: genesis.require_realm_id().unwrap(),
             genesis_event: genesis.clone(),
             genesis_commit,
             producer_signer_fact: None,
@@ -138,17 +138,17 @@ impl Fixture {
         let mut actor: ActorId =
             serde_json::from_value(kat["cases"][0]["candidate"]["actor_id"].clone()).unwrap();
         let mut actor_json = serde_json::to_value(&actor).unwrap();
-        actor_json["realm_actor_id"]["realm_id"] = json!(genesis.realm_id);
+        actor_json["realm_actor_id"]["realm_id"] = json!(genesis.require_realm_id().unwrap());
         actor = serde_json::from_value(actor_json).unwrap();
-        let stream = CommitStreamRef::RealmControl {
-            realm_id: genesis.realm_id.clone(),
+        let stream = StreamRef::RealmControl {
+            realm_id: genesis.require_realm_id().unwrap(),
         };
         // These signed coordinates model an authority's exact private read.
         // Source existence is the Station's obligation; the host must still
         // reject contradictions between independently authenticated reads.
         let before = CommittedEventRef {
             event_id: EventId::from_digest(crate::PRODUCER_DIGEST_SUITE, [0x41; 32]),
-            commit_id: RealmCommitId::from_digest([0x42; 32]),
+            commit_id: StreamCommitId::from_digest([0x42; 32]),
             stream_ref: stream.clone(),
             stream_position: 4,
         };
@@ -185,7 +185,7 @@ impl Fixture {
             arkret_wire::event_spec::RealmActorRecoveryBegin,
         >::new(
             ScopeRef::RealmControl {
-                realm_id: genesis.realm_id.clone(),
+                realm_id: genesis.require_realm_id().unwrap(),
             },
             ActorId::service(station.service_id.clone()),
             payload,
@@ -261,7 +261,7 @@ impl Fixture {
             arkret_wire::event_spec::RealmActorControlUpdate,
         >::new(
             ScopeRef::RealmControl {
-                realm_id: genesis.realm_id.clone(),
+                realm_id: genesis.require_realm_id().unwrap(),
             },
             actor.clone(),
             control_payload,
@@ -324,12 +324,12 @@ impl Fixture {
             })
             .collect::<Vec<_>>();
         let current = serde_json::from_value(json!({
-            "realm_id":genesis.realm_id,"actor_id":actor,"purpose":"current",
+            "realm_id":genesis.require_realm_id().unwrap(),"actor_id":actor,"purpose":"current",
             "request_digest":Hash::new(canonical_sha256(&entries).unwrap()).unwrap(),
             "request_nonce":"BBBBBBBBBBBBBBBBBBBBBB",
             "requester_actor_id":ActorId::service(station.service_id.clone()),
             "governance_generation":"0","authority_ref":genesis.event_id,
-            "control_stream_head":{"stream_ref":stream,"commit_id":RealmCommitId::from_digest([0x45;32]),"stream_position":10},
+            "control_stream_head":{"stream_ref":stream,"commit_id":StreamCommitId::from_digest([0x45;32]),"stream_position":10},
             "issued_at":arkret_canonical::format_timestamp_canonical(at),
             "expires_at":arkret_canonical::format_timestamp_canonical(at+chrono::Duration::seconds(60)),
             "material":{"entries":entries},"signature":bundle.current_assertion.signature
@@ -464,7 +464,7 @@ impl Fixture {
 
 fn with_revision(
     current: &RealmActorMaterialResponseBody,
-    commit_id: RealmCommitId,
+    commit_id: StreamCommitId,
     position: u64,
 ) -> RealmActorMaterialResponseBody {
     let mut value = serde_json::to_value(current).unwrap();
@@ -503,7 +503,7 @@ fn signed_fork_or_regression_cannot_release_recovery_or_rotation() {
                     .check(
                         with_revision(
                             &fixture.current,
-                            RealmCommitId::from_digest([0x51; 32]),
+                            StreamCommitId::from_digest([0x51; 32]),
                             position
                         ),
                         rotation
@@ -525,7 +525,7 @@ fn exact_unknown_without_a_changed_scalar_guard_preserves_both_originals() {
 #[test]
 fn changed_commit_at_a_later_position_with_subsequent_exact_unknown_closes_both() {
     let fixture = Fixture::new();
-    let advanced = with_revision(&fixture.current, RealmCommitId::from_digest([0x52; 32]), 5);
+    let advanced = with_revision(&fixture.current, StreamCommitId::from_digest([0x52; 32]), 5);
     for rotation in [false, true] {
         fixture.check(advanced.clone(), rotation).unwrap();
     }
@@ -534,7 +534,7 @@ fn changed_commit_at_a_later_position_with_subsequent_exact_unknown_closes_both(
 #[test]
 fn conflicting_signed_head_coordinates_do_not_establish_a_subsequent_cut() {
     let fixture = Fixture::new();
-    let advanced = with_revision(&fixture.current, RealmCommitId::from_digest([0x53; 32]), 5);
+    let advanced = with_revision(&fixture.current, StreamCommitId::from_digest([0x53; 32]), 5);
     for rotation in [false, true] {
         for position in [9, 11] {
             let mut outcome = fixture.outcome(&advanced, rotation);
@@ -551,7 +551,7 @@ fn conflicting_signed_head_coordinates_do_not_establish_a_subsequent_cut() {
         }
         let mut fork = fixture.outcome(&advanced, rotation);
         fork.control_stream_head.as_mut().unwrap().commit_id =
-            RealmCommitId::from_digest([0x54; 32]);
+            StreamCommitId::from_digest([0x54; 32]);
         assert!(
             fixture
                 .check_pair(advanced.clone(), fork, rotation)
@@ -563,12 +563,12 @@ fn conflicting_signed_head_coordinates_do_not_establish_a_subsequent_cut() {
 #[test]
 fn a_truly_subsequent_head_and_exact_replayed_outcome_keep_the_original_digest() {
     let fixture = Fixture::new();
-    let advanced = with_revision(&fixture.current, RealmCommitId::from_digest([0x55; 32]), 5);
+    let advanced = with_revision(&fixture.current, StreamCommitId::from_digest([0x55; 32]), 5);
     for rotation in [false, true] {
         let mut outcome = fixture.outcome(&advanced, rotation);
         let head = outcome.control_stream_head.as_mut().unwrap();
         head.stream_position += 1;
-        head.commit_id = RealmCommitId::from_digest([0x56; 32]);
+        head.commit_id = StreamCommitId::from_digest([0x56; 32]);
         fixture
             .check_pair(advanced.clone(), outcome.clone(), rotation)
             .unwrap();
@@ -595,7 +595,7 @@ fn a_truly_subsequent_head_and_exact_replayed_outcome_keep_the_original_digest()
 #[test]
 fn a_missing_required_current_row_never_becomes_a_first_write() {
     let fixture = Fixture::new();
-    let mut partial = with_revision(&fixture.current, RealmCommitId::from_digest([0x57; 32]), 5);
+    let mut partial = with_revision(&fixture.current, StreamCommitId::from_digest([0x57; 32]), 5);
     let RealmActorMaterial::Current { entries, .. } = &mut partial.material else {
         unreachable!()
     };

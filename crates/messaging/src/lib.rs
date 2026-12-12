@@ -1187,7 +1187,10 @@ impl<M: MessageBridge> MessageAdapter<M> {
         {
             return Ok(());
         }
-        let realm_id = event.realm_id.to_string();
+        let arkret::ScopeRef::Realm { realm_id } = &event.scope_ref else {
+            return Ok(());
+        };
+        let realm_id = realm_id.to_string();
         let Some(channel_realm) = self
             .ctx
             .store
@@ -1214,7 +1217,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
                 .as_message_create()
                 .map_err(|error| BridgeError::Arkret(error.to_string()))?,
         };
-        if extract_strand_id(&payload) != portal_strand.as_str() {
+        if extract_strand_id(&payload) != Some(portal_strand.as_str()) {
             tracing::debug!(
                 realm = %realm_id,
                 portal_strand = %portal_strand,

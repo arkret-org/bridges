@@ -8,7 +8,7 @@ impl ManagedDeviceRuntime {
         &self,
         actor: &ActorId,
         operation_id: &str,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         self.recover_control_intent(actor, operation_id, None).await
     }
 
@@ -19,7 +19,7 @@ impl ManagedDeviceRuntime {
         actor: &ActorId,
         operation_id: &str,
         replaces: &arkret::CommittedEventRef,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         self.recover_control_intent(actor, operation_id, Some(replaces))
             .await
     }
@@ -29,7 +29,7 @@ impl ManagedDeviceRuntime {
         actor: &ActorId,
         operation_id: &str,
         replaces: Option<&arkret::CommittedEventRef>,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         let mut prepared = match self
             .authoring
             .retained_recovery(actor, operation_id)
@@ -299,7 +299,7 @@ impl ManagedDeviceRuntime {
         let request = SelfAuthoritySubmitRequestBody::Event(EventAdmissionSubmission::new(
             event.event().clone(),
         ));
-        let route = self.edge.realm_route(&event.realm_id).await?;
+        let route = self.edge.realm_route(&event.require_realm_id()?).await?;
         route
             .material(
                 &arkret::RealmActorMaterialRequestBody::RequestStatus {
@@ -340,7 +340,7 @@ impl ManagedDeviceRuntime {
         };
         let request = arkret::VerifiedSubmission::verify(request, |_| Ok(producer.clone()))
             .map_err(|e| invalid(e.to_string()))?;
-        let route = self.edge.realm_route(&event.realm_id).await?;
+        let route = self.edge.realm_route(&event.require_realm_id()?).await?;
         let result = route
             .client
             .submit_to_realm_authority(
@@ -359,11 +359,11 @@ impl ManagedDeviceRuntime {
         actor: &ActorId,
         expected: &AuthoredEvent,
         target: &arkret::CommittedEventRef,
-    ) -> Result<(RealmCommit, PublicKeyMaterial)> {
+    ) -> Result<(StreamCommit, PublicKeyMaterial)> {
         if target.event_id != *expected.event_id() {
             return Err(invalid("recovery outcome refers to another original"));
         }
-        let route = self.edge.realm_route(&expected.realm_id).await?;
+        let route = self.edge.realm_route(&expected.require_realm_id()?).await?;
         let result = route
             .material(
                 &arkret::RealmActorMaterialRequestBody::Event {
@@ -395,7 +395,7 @@ impl ManagedDeviceRuntime {
         Ok((commit.clone(), key))
     }
 }
-fn recovery_reference(commit: &RealmCommit) -> arkret::CommittedEventRef {
+fn recovery_reference(commit: &StreamCommit) -> arkret::CommittedEventRef {
     arkret::CommittedEventRef {
         event_id: commit.event_ref.clone(),
         commit_id: commit.commit_id.clone(),

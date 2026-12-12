@@ -60,7 +60,7 @@ impl OwnerStatusIntent {
         Ok(())
     }
 
-    fn receipt(&self) -> Result<Option<RealmCommit>> {
+    fn receipt(&self) -> Result<Option<StreamCommit>> {
         let Some(material) = &self.accepted else {
             return Ok(None);
         };
@@ -70,8 +70,8 @@ impl OwnerStatusIntent {
         if event != self.event.event()
             || commit.event_ref != *self.event.event_id()
             || commit.stream_ref
-                != (arkret::CommitStreamRef::RealmControl {
-                    realm_id: self.event.realm_id.clone(),
+                != (arkret::StreamRef::RealmControl {
+                    realm_id: self.event.require_realm_id()?,
                 })
             || material.actor_id != self.event.actor_id
         {
@@ -89,7 +89,7 @@ impl ManagedDeviceRuntime {
         actor: &ActorId,
         operation_id: &str,
         state: RealmActorStatusSetPayloadState,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         if operation_id.is_empty() || operation_id.len() > 128 {
             return Err(invalid("owner status requires a bounded operation ID"));
         }

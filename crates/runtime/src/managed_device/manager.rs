@@ -160,7 +160,7 @@ impl ManagedDeviceRuntime {
         &self,
         plan: &ManagementTransferPlan,
         signature: &arkret::DetachedObjectSignature,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         self.management_source_current(&plan.actor_id).await?;
         let operation = self
             .authoring
@@ -174,7 +174,7 @@ impl ManagedDeviceRuntime {
     pub(crate) async fn release_management_native(
         &self,
         plan: &ManagementTransferPlan,
-        accepted: &RealmCommit,
+        accepted: &StreamCommit,
     ) -> Result<Vec<serde_json::Value>> {
         let current = self.management_source_current(&plan.actor_id).await?;
         if row(
@@ -290,7 +290,7 @@ impl ManagedDeviceRuntime {
     pub(crate) async fn complete_management_transfer(
         &self,
         plan: &ManagementTransferPlan,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         if let Some(full) = self.authoring.retained_manager_receipt(plan).await? {
             return Ok(full.commit);
         }

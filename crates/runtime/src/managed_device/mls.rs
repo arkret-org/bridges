@@ -209,7 +209,7 @@ fn inventory(record: &DeviceRecord, scope: &ScopeRef) -> Result<LocalMlsKeyPacka
             let entry = LocalMlsKeyPackageInventoryEntry {
                 publication_owner: Some(arkret_wire::MlsJoinSigner {
                     actor_id: record.plan.actor_id.clone(),
-                    endpoint: arkret_wire::MlsWelcomeRecipientEndpoint::Device {
+                    endpoint: arkret_wire::EndpointId::Device {
                         device_id: payload(record)?.device_id,
                     },
                     authorization_event_ref: record.authorization.event_id().clone(),

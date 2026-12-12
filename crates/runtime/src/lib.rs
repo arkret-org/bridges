@@ -9,7 +9,7 @@
 //! - **Native content consumption**: managed Devices retain authenticated content and deliver it to
 //!   adapters through their native content sink.
 //! - **Authority-commit publishing**: a producer Event is authored, signed, and handed to the
-//!   current governance Station, which returns the authority-signed `RealmCommit` that fixes the
+//!   current governance Station, which returns the authority-signed `StreamCommit` that fixes the
 //!   Event's position in exactly one independent commit stream. The durable [`AuthoringJournal`]
 //!   retains the exact signed bytes and the exact committed reference across retries; see
 //!   [`arkret_edge::ArkretEdge`] (`service_intent`, `author_and_sign`, `submit_event`).

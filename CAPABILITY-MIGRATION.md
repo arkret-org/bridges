@@ -10,10 +10,10 @@ deleted.
 
 - [x] Producer `Event` carries no predecessor, ordering, basis, Seal, or Cell field.
 - [x] Every shared durable Realm Event is submitted to the current governance
-  Station, which returns the authority-signed `RealmCommit`.
+  Station, which returns the authority-signed `StreamCommit`.
 - [x] `EventCommitSubmission { event }` is the only Event submission DTO on the
   outbound edge.
-- [x] Only `RealmCommit` carries `previous_commit_ref`, and only within one stream.
+- [x] Only `StreamCommit` carries `previous_commit_ref`, and only within one stream.
 - [x] Realm and each Sidecar are independent commit streams. Nothing
   in this repository merges them or compares positions across them.
 - [x] The bridge retains the exact `CommittedEventRef` of an accepted publication

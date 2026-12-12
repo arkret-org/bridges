@@ -14,7 +14,7 @@ const RETIRED_PREFIX: &str = "managed-retired-device/v1/";
 #[serde(deny_unknown_fields)]
 struct RetiredDevice {
     authorization: AuthoredEvent,
-    authorization_commit: RealmCommit,
+    authorization_commit: StreamCommit,
     terminal: RealmActorMaterialResponseBody,
 }
 
@@ -32,15 +32,15 @@ struct Revocation {
     reason: Option<String>,
     device_operation: String,
     authorization: AuthoredEvent,
-    authorization_commit: RealmCommit,
+    authorization_commit: StreamCommit,
     event: AuthoredEvent,
     control_ref: CommittedEventRef,
     controller_key: PublicKeyMaterial,
-    proposal: Option<RealmCommit>,
+    proposal: Option<StreamCommit>,
     material: Option<RealmActorMaterialResponseBody>,
 }
 
-fn reference(event: &AuthoredEvent, commit: &RealmCommit) -> CommittedEventRef {
+fn reference(event: &AuthoredEvent, commit: &StreamCommit) -> CommittedEventRef {
     CommittedEventRef {
         event_id: event.event_id().clone(),
         commit_id: commit.commit_id.clone(),
@@ -216,7 +216,7 @@ impl ManagedDeviceRuntime {
             }))?;
             let intent = TypedEventDraft::<event_spec::DeviceRevoke>::new(
                 ScopeRef::RealmControl {
-                    realm_id: device.effective_scope.realm_id().clone(),
+                    realm_id: device.effective_scope.require_realm_id()?.clone(),
                 },
                 device.actor_id.clone(),
                 payload,
@@ -288,7 +288,7 @@ impl ManagedDeviceRuntime {
             }
             let route = self
                 .edge
-                .realm_route(saved.event.scope_ref.realm_id())
+                .realm_route(saved.event.scope_ref.require_realm_id()?)
                 .await?;
             if saved.proposal.is_none() {
                 // The governor may have accepted the original before the host
@@ -506,7 +506,7 @@ impl ManagedDeviceRuntime {
             .iter()
             .map(|entry| entry.effective_scope.clone())
         {
-            let route = self.edge.realm_route(scope.realm_id()).await?;
+            let route = self.edge.realm_route(scope.require_realm_id()?).await?;
             let signing_key = SigningKey::from_bytes(&seed(&record.device_seed)?);
             let fingerprint =
                 arkret::ed25519_pubkey_to_did_key_multibase(signing_key.verifying_key().as_bytes());

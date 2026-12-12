@@ -9,7 +9,7 @@ use arkret::signatures::{
 };
 use arkret::{
     ActorId, AppletManagedDeviceMetadata, AuthoredEvent, DeviceId, Did, EventAdmissionSubmission,
-    RealmCommit, ScopeRef,
+    ScopeRef, StreamCommit,
 };
 use arkret_event_draft::TypedEventDraft;
 use arkret_models_collaboration::authority_commit::{
@@ -78,7 +78,7 @@ struct DeviceRecord {
     authorization: AuthoredEvent,
     controller_method: arkret::DidUrl,
     controller_public_key: PublicKeyMaterial,
-    creation_commit: RealmCommit,
+    creation_commit: StreamCommit,
     outcome: Option<AuthoritySubmitResponseBody>,
     accepted_station_key: Option<PublicKeyMaterial>,
     #[serde(default)]
@@ -90,7 +90,7 @@ pub struct ManagedDevice {
     pub actor_id: ActorId,
     pub device_id: DeviceId,
     pub authorization_event_id: arkret::EventId,
-    pub authorization_commit: RealmCommit,
+    pub authorization_commit: StreamCommit,
     pub governance_generation: u64,
     pub governance_station: arkret::DidCoreId,
     client: Client,
@@ -488,10 +488,9 @@ impl ManagedDeviceRuntime {
             || canonical_json_bytes(scopes)? != canonical_json_bytes(&record.plan.scopes)?
             || p.not_before != record.plan.not_before
             || p.expires_at != Some(Some(record.plan.expires_at))
-            || record.authorization.realm_id != record.creation_commit.realm_id
             || record.authorization.scope_ref
                 != (ScopeRef::RealmControl {
-                    realm_id: record.creation_commit.realm_id.clone(),
+                    realm_id: record.creation_commit.require_realm_id()?.clone(),
                 })
             || record.authorization.kind != arkret::EventKind::DeviceAuthorize
             || record.authorization.executed_by.is_some()
@@ -548,7 +547,7 @@ impl ManagedDeviceRuntime {
     fn verify_commit(
         &self,
         record: &DeviceRecord,
-        commit: &RealmCommit,
+        commit: &StreamCommit,
         station_key: &PublicKeyMaterial,
     ) -> Result<()> {
         commit.validate_content_address()?;
@@ -563,7 +562,7 @@ impl ManagedDeviceRuntime {
         arkret::signatures::detached_object::verify_detached_object_signature(
             &commit.signature,
             &arkret::canonical::unsigned_value(commit, &["signature"])?,
-            DetachedSignatureContext::RealmCommit,
+            DetachedSignatureContext::StreamCommit,
             station_key,
         )
         .map_err(|e| invalid(e.to_string()))

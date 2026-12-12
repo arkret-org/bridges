@@ -38,7 +38,7 @@ fn source_request(
     AppletAuthorityMaterialRequestBody,
     Option<(arkret::EventId, arkret::Hash)>,
 )> {
-    if scope.realm_id() != creation_scope.realm_id() {
+    if scope.require_realm_id()? != creation_scope.require_realm_id()? {
         return Err(invalid(
             "installation source must stay in the actor's Realm",
         ));
@@ -280,7 +280,7 @@ impl ManagedDeviceRuntime {
             effective_scope: scope.clone(),
             grant_ids: vec![id.clone()],
         };
-        let route = self.edge.realm_route(scope.realm_id()).await?;
+        let route = self.edge.realm_route(scope.require_realm_id()?).await?;
         let material = route
             .client
             .applet_authority_material(self.edge.applet_identifier(), &request)

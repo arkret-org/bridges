@@ -97,7 +97,7 @@ impl TryFrom<UserMappingRow> for UserMapping {
         let creation_ref: CommittedEventRef = serde_json::from_str(&row.creation_ref)?;
         if actor_id.as_realm_actor_id().map(|id| &id.realm_id) != Some(&realm_id)
             || creation_ref.stream_ref
-                != (arkret::CommitStreamRef::RealmControl {
+                != (arkret::StreamRef::RealmControl {
                     realm_id: realm_id.clone(),
                 })
             || actor_id.signing_principal_id() != &arkret::project_did_to_core_id(&actor_did)?

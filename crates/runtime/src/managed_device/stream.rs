@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use arkret_wire::{
-    CommitStreamHead, CommitStreamRef, CommittedEventView, EventKind, RealmStateSnapshot,
+    CommitStreamHead, CommittedEventView, EventKind, RealmStateSnapshot, StreamRef,
     StreamScanDirection, StreamScanRequestBody,
 };
 
@@ -50,11 +50,11 @@ fn state<'a>(record: &'a DeviceRecord, device: &ManagedDevice) -> Result<Option<
 }
 
 fn validate_state(saved: &ScopeStream, scope: &ScopeRef) -> Result<()> {
-    let stream = CommitStreamRef::from_scope(scope, None)?;
+    let stream = StreamRef::from_scope(scope, None)?;
     if saved.scope != *scope
         || saved.head.stream_ref != stream
         || saved.processed_through.stream_ref != stream
-        || saved.current.realm_id != *scope.realm_id()
+        || saved.current.realm_id.as_ref() != Some(scope.require_realm_id()?)
         || saved.processed_through.stream_position > saved.head.stream_position
         || saved.pending.len() > MAX_PENDING_EVENTS
     {
@@ -145,7 +145,10 @@ impl ManagedDeviceRuntime {
         reader.check_device(device)?;
         let response = reader
             .client()
-            .snapshot_head(device.effective_scope.realm_id())
+            .snapshot_head(&arkret::StreamRef::from_scope(
+                &device.effective_scope,
+                None,
+            )?)
             .await?;
         let current = garth::own_station_results::consume_own_station_device_snapshot(&response)
             .map_err(|error| invalid(error.to_string()))?;
@@ -241,7 +244,10 @@ impl ManagedDeviceRuntime {
         }
         let response = reader
             .client()
-            .snapshot_head(device.effective_scope.realm_id())
+            .snapshot_head(&arkret::StreamRef::from_scope(
+                &device.effective_scope,
+                None,
+            )?)
             .await
             .map_err(|error| invalid(format!("native stream current read: {error}")))?;
         let current = garth::own_station_results::consume_own_station_device_snapshot(&response)
@@ -278,7 +284,6 @@ impl ManagedDeviceRuntime {
                 None
             } else {
                 let request = StreamScanRequestBody {
-                    realm_id: device.effective_scope.realm_id().clone(),
                     stream_ref: expected.stream_ref.clone(),
                     direction: StreamScanDirection::After(Some(expected.stream_position)),
                     limit: limit as u16,
@@ -505,7 +510,10 @@ impl ManagedDeviceRuntime {
         };
         let current = reader
             .client()
-            .snapshot_head(device.effective_scope.realm_id())
+            .snapshot_head(&arkret::StreamRef::from_scope(
+                &device.effective_scope,
+                None,
+            )?)
             .await?;
         current.value()?;
         let original = garth::own_station_results::consume_own_station_device_event(

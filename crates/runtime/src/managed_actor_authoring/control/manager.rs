@@ -131,7 +131,7 @@ pub(crate) fn continuous_publication(
         previous
     })
 }
-pub(crate) fn reference(commit: &RealmCommit) -> CommittedEventRef {
+pub(crate) fn reference(commit: &StreamCommit) -> CommittedEventRef {
     CommittedEventRef {
         event_id: commit.event_ref.clone(),
         commit_id: commit.commit_id.clone(),
@@ -726,7 +726,7 @@ impl ManagedActorAuthoringService {
     pub(crate) async fn release_manager_native(
         &self,
         plan: &ManagementTransferPlan,
-        accepted: &RealmCommit,
+        accepted: &StreamCommit,
     ) -> Result<Vec<Value>> {
         let (out_raw, mut outgoing) = self.outgoing(plan).await?;
         if let Some(entries) = outgoing.release {
@@ -1075,7 +1075,7 @@ impl ManagedActorAuthoringService {
         &self,
         plan: &ManagementTransferPlan,
         verified: &arkret::identity::VerifiedRealmActorMaterial,
-    ) -> Result<RealmCommit> {
+    ) -> Result<StreamCommit> {
         let (raw, mut incoming) = self.incoming(plan).await?;
         let RealmActorMaterial::Event { event, commit, .. } = &verified.material().material else {
             return Err(invalid("manager acceptance original missing"));

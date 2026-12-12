@@ -197,7 +197,7 @@ pub(crate) fn validate_archive_commit_tenures(
         let did = arkret::verification_method_did(commit.signature.verification_method.as_str())
             .map_err(invalid)?;
         let station = arkret::project_did_to_core_id(&did)?;
-        if &commit.realm_id != authority.realm_id()
+        if commit.realm_id() != Some(authority.realm_id())
             || authority.authority_service_at(commit.governance_generation) != Some(&station)
             || !authority.authorizes_issuer_at(
                 &station,
@@ -215,7 +215,7 @@ pub(crate) fn validate_archive_commit_tenures(
 
 fn archive_commits(
     manifest: &arkret_models_integration::RealmActorArchiveInventoryManifest,
-) -> Vec<&arkret::RealmCommit> {
+) -> Vec<&arkret::StreamCommit> {
     use arkret_models_integration::RealmActorArchiveInventoryEntry;
 
     let mut commits = Vec::new();
@@ -249,7 +249,7 @@ pub(crate) fn validate_archive_commit_coordinates(
 }
 
 fn validate_commit_key_times(
-    commit: &arkret::RealmCommit,
+    commit: &arkret::StreamCommit,
     keys: &dyn RealmAuthorityKeyDirectory,
 ) -> Result<()> {
     let method = &commit.signature.verification_method;
@@ -615,16 +615,16 @@ mod tests {
             .iter()
             .find(|entry| entry["kind"] == "series")
             .unwrap();
-        let mut commit: arkret::RealmCommit =
+        let mut commit: arkret::StreamCommit =
             serde_json::from_value(original["source"]["commit"].clone()).unwrap();
         let sign =
-            |commit: &mut arkret::RealmCommit, signed_at, signing: &ed25519_dalek::SigningKey| {
-                commit.commit_id = arkret::RealmCommitId::from_digest(
+            |commit: &mut arkret::StreamCommit, signed_at, signing: &ed25519_dalek::SigningKey| {
+                commit.commit_id = arkret::StreamCommitId::from_digest(
                     arkret::canonical::sha256_bytes(commit.canonical_id_bytes().unwrap()),
                 );
                 commit.signature = arkret_signatures::detached_object::sign_detached_object(
                     &arkret::canonical::unsigned_value(commit, &["signature"]).unwrap(),
-                    arkret::DetachedSignatureContext::RealmCommit,
+                    arkret::DetachedSignatureContext::StreamCommit,
                     fixture.method.clone(),
                     signed_at,
                     signing,
@@ -634,7 +634,7 @@ mod tests {
                 arkret_signatures::detached_object::verify_detached_object_signature(
                     &commit.signature,
                     &arkret::canonical::unsigned_value(commit, &["signature"]).unwrap(),
-                    arkret::DetachedSignatureContext::RealmCommit,
+                    arkret::DetachedSignatureContext::StreamCommit,
                     &keys.public_key_at(&fixture.method, signed_at).unwrap(),
                 )
                 .unwrap();

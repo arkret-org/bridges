@@ -594,8 +594,8 @@ mod tests {
         .unwrap();
         let reference = CommittedEventRef {
             event_id: arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [4; 32]),
-            commit_id: arkret::RealmCommitId::from_digest([5; 32]),
-            stream_ref: arkret::CommitStreamRef::RealmControl {
+            commit_id: arkret::StreamCommitId::from_digest([5; 32]),
+            stream_ref: arkret::StreamRef::RealmControl {
                 realm_id: actor(1).realm_id,
             },
             stream_position: 1,

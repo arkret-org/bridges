@@ -194,7 +194,7 @@ fn check_page(page: &DeviceMessagesGetResponseBody, device: &ManagedDevice) -> R
             garth::mls::admit_welcome(
                 mls_welcome,
                 &garth::LocalMlsEndpoint::device(
-                    mls_welcome.realm_id.clone(),
+                    mls_welcome.effective_scope.clone(),
                     device.actor_id.clone(),
                     device.device_id.clone(),
                 ),
@@ -356,7 +356,10 @@ impl ManagedDeviceRuntime {
             })
             .await?;
         let outcome = outcome.value()?.clone();
-        let route = self.edge.realm_route(&delivery.realm_id).await?;
+        let route = self
+            .edge
+            .realm_route(delivery.effective_scope.require_realm_id()?)
+            .await?;
         let roster = self.read_received_roster(device, reader, &accepted).await?;
         // The frozen Add closure carries the original issuer's native history.
         // A current governor's key or a live fetch from the former Station
@@ -366,7 +369,7 @@ impl ManagedDeviceRuntime {
         let claim = garth::mls::verify_welcome_claim(
             delivery,
             &garth::LocalMlsEndpoint::device(
-                delivery.realm_id.clone(),
+                delivery.effective_scope.clone(),
                 device.actor_id.clone(),
                 device.device_id.clone(),
             ),
@@ -489,7 +492,8 @@ impl ManagedDeviceRuntime {
         let transition =
             garth::mls::accepted_artifact::accepted_mls_transition(accepted).map_err(invalid)?;
         let request = MlsMemberRosterAuthorityReadRequestBody {
-            realm_id: accepted.event.realm_id.clone(),
+            installation_nonce: None,
+            full_manifest_digest: None,
             effective_scope: device.effective_scope.clone(),
             mls_group_id: transition.mls_group_id,
             target_commit_event_ref: accepted.event.event_id.clone(),

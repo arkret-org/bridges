@@ -246,7 +246,7 @@ impl ManagedDeviceRuntime {
             ));
         }
         let metadata = BlobUploadMetadata {
-            realm_id: Some(scope.realm_id().clone()),
+            scope_ref: Some(scope.clone()),
             content_digest: None,
             size_bytes: saved.ciphertext.len() as u64,
             media_type: Some("application/octet-stream".into()),

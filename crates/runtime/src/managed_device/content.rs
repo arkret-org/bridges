@@ -175,7 +175,7 @@ impl NativeContent {
                     .map_err(|error| invalid(error.to_string()))?;
                 arkret_models_collaboration::events_payloads::validate_mentions_in_realm(
                     &content,
-                    &event.realm_id,
+                    &event.require_realm_id()?,
                 )
                 .map_err(|error| invalid(error.to_string()))?;
                 message.metadata = metadata_bytes
@@ -261,7 +261,10 @@ impl NativeContentRecipient {
 
     pub async fn validate_current(&self) -> Result<()> {
         self.check_incarnation()?;
-        let current = self.client.snapshot_head(self.scope.realm_id()).await?;
+        let current = self
+            .client
+            .snapshot_head(&arkret::StreamRef::from_scope(&self.scope, None)?)
+            .await?;
         current.value()?;
         let original = garth::own_station_results::consume_own_station_device_event(
             &self.client,
