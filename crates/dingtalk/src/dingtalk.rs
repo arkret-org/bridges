@@ -7,8 +7,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkret_bridge_messaging::runtime::Result;
 use arkret_bridge_messaging::runtime::cache::TokenCache;
+use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppMessageRef, InboundAppMessage, MessageBridge, MessageContext, OutboundAppMessage,
     SenderRenderStyle, VendorTokenCheck, fetch_vendor_token, non_empty_owned,
@@ -127,22 +127,20 @@ impl MessageBridge for DingTalkApp {
         Ok(AppMessageRef { app_message_id })
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         let app_secret = self.app_secret.clone();
         let body_hmac_secret = self.webhook_body_hmac_secret.clone();
         if app_secret.trim().is_empty() || body_hmac_secret.trim().is_empty() {
-            return None;
+            return Err(BridgeError::Config(
+                "DingTalk app_secret and webhook_body_hmac_secret are required".into(),
+            ));
         }
         // BRG-SEC-002: `dingtalk_body_signature_ok` uses `unix_timestamp_is_fresh`
         // (|now-ts| <= window), so the acceptance window spans 2*window
         // (past+future). The replay TTL must cover that whole window or a captured
         // body+signature could be replayed in the off-window gap.
         let replay_window = ctx.replay_window(2 * DINGTALK_BODY_SIGNATURE_WINDOW);
-        Some(
+        Ok(Some(
             salvo::Router::with_path("webhooks/dingtalk")
                 .hoop(affix_state::inject(DingTalkWebhookState {
                     ctx,
@@ -151,7 +149,7 @@ impl MessageBridge for DingTalkApp {
                     replay_window,
                 }))
                 .post(dingtalk_delivery),
-        )
+        ))
     }
 }
 

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkret_bridge_messaging::runtime::Result;
+use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppMessageRef, InboundAppMessage, MessageBridge, MessageContext, OutboundAppMessage,
     SenderRenderStyle, non_empty_owned, send_json_expect_status, webhook,
@@ -90,21 +90,19 @@ impl MessageBridge for IMessageApp {
         })
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         let secret = self.webhook_secret.clone();
         if secret.trim().is_empty() {
-            return None;
+            return Err(BridgeError::Config(
+                "iMessage webhook_secret is required".into(),
+            ));
         }
         // BRG-SEC-002: `unix_timestamp_is_fresh` accepts |now-ts| <= skew, so the
         // acceptance window spans 2*skew (past+future). The replay TTL must cover
         // that full window or a captured delivery could be replayed in the
         // off-window gap.
         let replay = ctx.replay_window(2 * IMESSAGE_DELIVERY_MAX_SKEW);
-        Some(
+        Ok(Some(
             salvo::Router::with_path("webhooks/imessage")
                 .hoop(affix_state::inject(IMessageWebhookState {
                     ctx,
@@ -112,7 +110,7 @@ impl MessageBridge for IMessageApp {
                     replay,
                 }))
                 .post(imessage_delivery),
-        )
+        ))
     }
 }
 

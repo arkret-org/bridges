@@ -123,16 +123,14 @@ impl MessageBridge for WhatsAppApp {
         Ok(AppMessageRef { app_message_id })
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         if self.verify_token.trim().is_empty() || self.app_secret.trim().is_empty() {
-            return None;
+            return Err(BridgeError::Config(
+                "WhatsApp verify_token and app_secret are required".into(),
+            ));
         }
         let replay = ctx.replay_window(WHATSAPP_REPLAY_TTL);
-        Some(
+        Ok(Some(
             salvo::Router::with_path("webhooks/whatsapp")
                 .hoop(affix_state::inject(WhatsAppWebhookState {
                     app: self,
@@ -141,7 +139,7 @@ impl MessageBridge for WhatsAppApp {
                 }))
                 .get(whatsapp_verify)
                 .post(whatsapp_delivery),
-        )
+        ))
     }
 }
 

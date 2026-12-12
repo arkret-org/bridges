@@ -88,17 +88,13 @@ impl MessageBridge for QqApp {
         })
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         let signing_secret = self.signing_secret.clone();
         if signing_secret.trim().is_empty() {
-            return None;
+            return Err(BridgeError::Config("QQ signing_secret is required".into()));
         }
         let replay = ctx.replay_window(QQ_REPLAY_TTL);
-        Some(
+        Ok(Some(
             salvo::Router::with_path("webhooks/qq")
                 .hoop(affix_state::inject(QqWebhookState {
                     ctx,
@@ -106,7 +102,7 @@ impl MessageBridge for QqApp {
                     replay,
                 }))
                 .post(qq_delivery),
-        )
+        ))
     }
 }
 

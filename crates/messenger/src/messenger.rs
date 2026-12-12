@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkret_bridge_messaging::runtime::Result;
+use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppMessageRef, ExternalMediaRequest, InboundAppMessage, MessageBridge, MessageContext,
     OutboundAppMessage, SenderRenderStyle, send_json_expect_status, webhook,
@@ -98,16 +98,14 @@ impl MessageBridge for MessengerApp {
         })
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         if self.verify_token.trim().is_empty() || self.app_secret.trim().is_empty() {
-            return None;
+            return Err(BridgeError::Config(
+                "Messenger verify_token and app_secret are required".into(),
+            ));
         }
         let replay = ctx.replay_window(MESSENGER_REPLAY_TTL);
-        Some(
+        Ok(Some(
             salvo::Router::with_path("webhooks/messenger")
                 .hoop(affix_state::inject(MessengerWebhookState {
                     app: self,
@@ -116,7 +114,7 @@ impl MessageBridge for MessengerApp {
                 }))
                 .get(messenger_verify)
                 .post(messenger_delivery),
-        )
+        ))
     }
 }
 

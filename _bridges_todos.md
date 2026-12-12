@@ -14,6 +14,8 @@
 
 ## Changelog(已落地的共享层改动)
 
+- 2026-12-12：runtime/messaging 的 webhook 路由改用单一 `Result<Option<Router>>` 合同；删除额外布尔声明，各回调适配器直接返回具体配置错误，后台任务启动前完成校验。
+
 - 2026-10-23：runtime/messaging 的 Diesel 执行迁移至 horme 0.4，普通查询按需借用连接，CAS、token 替换等原子写继续使用显式事务；同步 SDK 存储契约由独立 Tokio executor 驱动，SQLite 通过 upstream SyncConnectionWrapper 执行。验证结果见协调仓 Horme 实施任务。
 
 | 日期 | 改动面 | 摘要 |

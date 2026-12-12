@@ -164,18 +164,14 @@ impl MessageBridge for TeamsApp {
         Ok(())
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         let replay = ctx.replay_window(TEAMS_REPLAY_TTL);
         let state = TeamsWebhookState {
             ctx,
             inbound_jwt: self.inbound_jwt.clone(),
             replay,
         };
-        Some(
+        Ok(Some(
             salvo::Router::new()
                 .push(
                     salvo::Router::with_path("api/messages")
@@ -187,7 +183,7 @@ impl MessageBridge for TeamsApp {
                         .hoop(affix_state::inject(state))
                         .post(teams_delivery),
                 ),
-        )
+        ))
     }
 }
 

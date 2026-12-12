@@ -7,8 +7,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkret_bridge_messaging::runtime::Result;
 use arkret_bridge_messaging::runtime::cache::TokenCache;
+use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppMessageRef, InboundAppMessage, MessageBridge, MessageContext, OutboundAppMessage,
     SenderRenderStyle, VendorTokenCheck, fetch_vendor_token, send_json_expect, webhook,
@@ -126,36 +126,32 @@ impl MessageBridge for FeishuApp {
         })
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         // Fail closed: without an Encrypt Key, Feishu sends neither an encrypted
         // body nor the `X-Lark-Signature` over each delivery, so there is no
         // per-delivery source signature to verify. Refuse to mount the webhook at
         // all rather than accept plaintext callbacks authenticated only by a
         // static verification token (which the bridge contract forbids as a
         // substitute for per-delivery verification).
-        let Some(encrypt_key) = self.encrypt_key.clone() else {
-            tracing::error!(
-                "Feishu inbound webhook disabled: encrypt_key is required so every \
-                 delivery carries an X-Lark-Signature; plaintext callback mode is not \
-                 permitted (per-delivery source verification is mandatory)"
-            );
-            return None;
-        };
-        if self.verification_token.is_empty() {
-            tracing::error!(
-                "Feishu inbound webhook disabled: verification_token is required (fail closed)"
-            );
-            return None;
+        let encrypt_key = self
+            .encrypt_key
+            .clone()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| {
+                BridgeError::Config(
+                    "Feishu encrypt_key is required for per-delivery signatures".into(),
+                )
+            })?;
+        if self.verification_token.trim().is_empty() {
+            return Err(BridgeError::Config(
+                "Feishu verification_token is required".into(),
+            ));
         }
         let verification_token = self.verification_token.clone();
         // Derive the AES-256 key once: key = SHA256(encrypt_key).
         let encrypt_aes_key = webhook::sha256_bytes(encrypt_key.as_bytes());
         let replay = ctx.replay_window(2 * FEISHU_DELIVERY_MAX_SKEW);
-        Some(
+        Ok(Some(
             salvo::Router::with_path("webhooks/feishu")
                 .hoop(affix_state::inject(FeishuWebhookState {
                     ctx,
@@ -170,7 +166,7 @@ impl MessageBridge for FeishuApp {
                     replay,
                 }))
                 .post(feishu_delivery),
-        )
+        ))
     }
 }
 

@@ -95,16 +95,14 @@ impl MessageBridge for LineApp {
         Ok(AppMessageRef { app_message_id })
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         if self.channel_secret.trim().is_empty() {
-            return None;
+            return Err(BridgeError::Config(
+                "LINE channel_secret is required".into(),
+            ));
         }
         let replay = ctx.replay_window(LINE_REPLAY_TTL);
-        Some(
+        Ok(Some(
             salvo::Router::with_path("webhooks/line")
                 .hoop(affix_state::inject(LineWebhookState {
                     app: self,
@@ -112,7 +110,7 @@ impl MessageBridge for LineApp {
                     replay,
                 }))
                 .post(line_delivery),
-        )
+        ))
     }
 }
 
@@ -378,3 +376,6 @@ mod tests {
         assert_eq!(delete.reason, AppDeleteReason::AppRecall);
     }
 }
+
+#[cfg(all(test, feature = "sqlite"))]
+mod startup_tests;

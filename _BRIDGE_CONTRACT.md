@@ -49,10 +49,8 @@ pub trait MessageBridge: Send + Sync + 'static {
     ) -> Result<()> { Err(BridgeError::App("outbound deletion is not supported by this adapter".into())) }
     // 静态能力声明;默认 text_only,共享出站守卫会先把附件降级为文本再交给 adapter
     fn capabilities(&self) -> MessageBridgeCapabilities { MessageBridgeCapabilities::default() }
-    // 声明本桥入站面就是 webhook_router;为 true 时 webhook_router 返回 None 会启动期 fail-fast
-    fn expects_webhook_inbound(&self) -> bool { false }
-    // 纯 HTTP 桥重写此项,返回入站 webhook 路由(由 runtime web 服务挂载);默认 None
-    fn webhook_router(self: Arc<Self>, _ctx: Arc<MessageContext>) -> Option<salvo::Router> { None }
+    // No webhook: Ok(None). Callback ready: Ok(Some(router)). Missing config: Err.
+    fn webhook_router(self: Arc<Self>, _ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> { Ok(None) }
 }
 ```
 

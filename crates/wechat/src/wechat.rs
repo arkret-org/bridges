@@ -196,14 +196,12 @@ impl MessageBridge for WechatApp {
         })
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         let webhook_token = self.webhook_token.clone();
         if webhook_token.trim().is_empty() {
-            return None;
+            return Err(BridgeError::Config(
+                "WeChat webhook_token is required".into(),
+            ));
         }
         // BRG-SEC-002: `unix_timestamp_is_fresh` accepts |now-ts| <= window, so
         // the acceptance window spans 2*window (past+future). The replay TTL
@@ -211,7 +209,7 @@ impl MessageBridge for WechatApp {
         // the off-window gap.
         let replay_window =
             ctx.replay_window(Duration::from_secs(2 * WECHAT_TIMESTAMP_WINDOW_SECS as u64));
-        Some(
+        Ok(Some(
             salvo::Router::with_path("webhooks/wechat")
                 .hoop(affix_state::inject(WechatWebhookState {
                     ctx,
@@ -222,7 +220,7 @@ impl MessageBridge for WechatApp {
                 }))
                 .get(wechat_verify)
                 .post(wechat_delivery),
-        )
+        ))
     }
 }
 

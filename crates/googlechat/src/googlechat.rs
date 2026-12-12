@@ -162,13 +162,9 @@ impl MessageBridge for GoogleChatApp {
         })
     }
 
-    fn expects_webhook_inbound(&self) -> bool {
-        true
-    }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Option<salvo::Router> {
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         let replay = ctx.replay_window(GOOGLECHAT_REPLAY_TTL);
-        Some(
+        Ok(Some(
             salvo::Router::with_path("webhooks/googlechat")
                 .hoop(affix_state::inject(GoogleChatWebhookState {
                     ctx,
@@ -176,7 +172,7 @@ impl MessageBridge for GoogleChatApp {
                     replay,
                 }))
                 .post(googlechat_delivery),
-        )
+        ))
     }
 }
 
