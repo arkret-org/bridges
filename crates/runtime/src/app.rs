@@ -173,15 +173,10 @@ impl<A: BridgeApp> crate::managed_device::NativeContentSink for AppContentSink<A
     }
     async fn deliver(
         &self,
-        _recipient: &crate::managed_device::NativeContentRecipient,
+        recipient: &crate::managed_device::NativeContentRecipient,
         content: &crate::managed_device::NativeContent,
     ) -> Result<()> {
-        let key = content.original().event.require_realm_id()?.to_string();
-        self.ctx
-            .queue
-            .run(&key, || {
-                self.app.on_native_content(self.ctx.clone(), content)
-            })
-            .await
+        recipient.check_incarnation()?;
+        self.app.on_native_content(self.ctx.clone(), content).await
     }
 }

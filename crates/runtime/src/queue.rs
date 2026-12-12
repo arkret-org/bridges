@@ -35,24 +35,45 @@ impl ChannelQueue {
         F: FnOnce() -> Fut,
         Fut: Future<Output = T>,
     {
+        // Declared first so cancellation also drops the guard and local Arc
+        // before checking whether the map owns the last reference.
+        let _cleanup = IdleKey { queue: self, key };
         let lock = self.lock_for(key);
-        let result = {
-            let _guard = lock.lock().await;
-            task().await
-        };
-        // Lazily reclaim the per-key entry once no other task is using it. High
-        // cardinality keys (e.g. per-user channels on WhatsApp/Messenger) would
-        // otherwise grow the map unboundedly. We hold one `Arc` (`lock`); the map
-        // holds another. After dropping the guard, a strong_count of 2 means only
-        // we and the map reference it, so it is safe to remove.
+        let _guard = lock.lock().await;
+        task().await
+    }
+}
+
+struct IdleKey<'a> {
+    queue: &'a ChannelQueue,
+    key: &'a str,
+}
+
+impl Drop for IdleKey<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.queue.locks.lock();
+        if locks
+            .get(self.key)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
         {
-            let mut guard = self.locks.lock();
-            if let Some(entry) = guard.get(key)
-                && Arc::strong_count(entry) <= 2
-            {
-                guard.remove(key);
-            }
+            locks.remove(self.key);
         }
-        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_owner_and_waiter_release_the_key() {
+        let queue = ChannelQueue::new();
+        tokio::select! {
+            biased;
+            _ = queue.run("realm", std::future::pending::<()>) => unreachable!(),
+            _ = queue.run("realm", || async { panic!("second task entered") }) => unreachable!(),
+            () = std::future::ready(()) => {}
+        }
+        assert!(queue.locks.lock().is_empty());
     }
 }

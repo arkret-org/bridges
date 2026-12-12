@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -27,7 +27,7 @@ impl Drop for Worker {
 /// the other Devices behind its network operations.
 pub struct ManagedDeviceWorkers {
     runtime: Arc<ManagedDeviceRuntime>,
-    permits: Arc<Semaphore>,
+    limits: Arc<WorkerLimits>,
     workers: BTreeMap<String, Worker>,
     content_sink: Option<Arc<dyn NativeContentSink>>,
     configurations: Arc<crate::applet_configuration::AppletConfigurationRecovery>,
@@ -50,7 +50,7 @@ impl ManagedDeviceWorkers {
             ),
             configuration_recovery: None,
             runtime: Arc::new(ManagedDeviceRuntime::new(edge)?),
-            permits: Arc::new(Semaphore::new(8)),
+            limits: Arc::new(WorkerLimits::new()),
             workers: BTreeMap::new(),
             content_sink: None,
         })
@@ -167,7 +167,7 @@ impl ManagedDeviceWorkers {
                 self.runtime.clone(),
                 device.clone(),
                 reader.clone(),
-                self.permits.clone(),
+                self.limits.clone(),
                 self.content_sink.clone(),
             );
             self.workers.insert(
@@ -223,45 +223,225 @@ async fn cleanup(runtime: &ManagedDeviceRuntime, device: &ManagedDevice) -> Resu
     Ok(())
 }
 
+struct WorkerLimits {
+    receive: Semaphore,
+    output: Semaphore,
+    realms: crate::queue::ChannelQueue,
+}
+
+impl WorkerLimits {
+    fn new() -> Self {
+        Self {
+            receive: Semaphore::new(8),
+            output: Semaphore::new(8),
+            realms: crate::queue::ChannelQueue::new(),
+        }
+    }
+
+    async fn receive(&self, ready: &Notify, sync: impl Future<Output = Result<()>>) -> Result<()> {
+        {
+            let _permit = self
+                .receive
+                .acquire()
+                .await
+                .expect("receive pool stays open");
+            sync.await?;
+        }
+        // One coalesced wake per Device. The encrypted stream, not the wake,
+        // owns the pending item, including across cancellation and restart.
+        ready.notify_one();
+        Ok(())
+    }
+
+    async fn output(
+        &self,
+        realm: &str,
+        check_device: impl FnOnce() -> Result<()>,
+        send: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        self.realms
+            .run(realm, || async {
+                let _permit = self.output.acquire().await.expect("output pool stays open");
+                check_device()?;
+                send.await
+            })
+            .await
+    }
+}
+
 fn spawn_worker(
     runtime: Arc<ManagedDeviceRuntime>,
     device: Arc<ManagedDevice>,
     reader: Arc<ManagedDeviceReader>,
-    permits: Arc<Semaphore>,
+    limits: Arc<WorkerLimits>,
     sink: Option<Arc<dyn NativeContentSink>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let Ok(_permit) = permits.acquire().await else {
-                break;
-            };
-            if let Err(error) = cleanup(&runtime, &device).await {
-                tracing::warn!(account = %device.actor_id, %error, "native durable cleanup remains pending");
-                continue;
+        let ready = Notify::new();
+        let receive = async {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if reader.client().check_context().is_err() {
+                    break;
+                }
+                let result = limits
+                    .receive(&ready, async {
+                        cleanup(&runtime, &device).await?;
+                        reader.check_device(&device)?;
+                        if let Err(error) = runtime.poll_welcome_queue(&device, &reader).await {
+                            tracing::warn!(account = %device.actor_id, %error,
+                                "native recipient recovery remains pending");
+                        }
+                        if let Err(error) = runtime.poll_content_stream(&device, &reader).await {
+                            tracing::warn!(account = %device.actor_id, %error,
+                                "native stream recovery remains pending");
+                        }
+                        Ok(())
+                    })
+                    .await;
+                if let Err(error) = result {
+                    tracing::warn!(account = %device.actor_id, %error, "native durable cleanup remains pending");
+                }
             }
-            if reader.client().check_context().is_err() {
-                break;
-            }
-            match runtime.poll_welcome_queue(&device, &reader).await {
-                Ok(_) => {}
-                Err(error) => tracing::warn!(account = %device.actor_id, %error,
-                    "native recipient recovery remains pending"),
-            }
-            if let Err(error) = runtime.poll_content_stream(&device, &reader).await {
-                tracing::warn!(account = %device.actor_id, %error,
-                    "native stream recovery remains pending");
-            }
-            if let Some(sink) = sink.as_ref() {
-                if let Err(error) = sink.flush(&device, &reader).await {
+        };
+        let Some(sink) = sink else {
+            return receive.await;
+        };
+        let Ok(realm) = device.effective_scope.require_realm_id() else {
+            tracing::warn!(account = %device.actor_id, "native output requires a Realm");
+            return receive.await;
+        };
+        let output = async {
+            loop {
+                ready.notified().await;
+                let result = limits
+                    .output(realm.as_str(), || reader.check_device(&device), async {
+                        sink.flush(&device, &reader).await?;
+                        runtime
+                            .drain_content(&device, &reader, sink.as_ref())
+                            .await?;
+                        Ok(())
+                    })
+                    .await;
+                if let Err(error) = result {
                     tracing::warn!(actor = %device.actor_id, %error, "native adapter output remains pending");
                 }
-                if let Err(error) = runtime.drain_content(&device, &reader, sink.as_ref()).await {
-                    tracing::warn!(actor = %device.actor_id, %error, "native content delivery remains pending");
-                }
             }
+        };
+        // Keep both loops in this incarnation's single abortable task.
+        tokio::select! {
+            () = receive => {},
+            () = output => {},
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn eight_blocked_outputs_leave_receive_open_for_ninth_and_busy_devices() {
+        let limits = WorkerLimits::new();
+        let realms = (0..8).map(|i| format!("realm-{i}")).collect::<Vec<_>>();
+        let release = Notify::new();
+        let mut blocked = Vec::new();
+        for realm in &realms {
+            let ready = Notify::new();
+            limits.receive(&ready, async { Ok(()) }).await.unwrap();
+            ready.notified().await;
+            let mut output = Box::pin(limits.output(realm, || Ok(()), async {
+                release.notified().await;
+                Ok(())
+            }));
+            assert!(futures::poll!(&mut output).is_pending());
+            blocked.push(output);
+        }
+        assert_eq!(limits.output.available_permits(), 0);
+        assert_eq!(limits.receive.available_permits(), 8);
+
+        let ready = Notify::new();
+        let mut ninth = Box::pin(limits.receive(&ready, async { Ok(()) }));
+        assert!(matches!(
+            futures::poll!(&mut ninth),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        ready.notified().await;
+        let mut send = Box::pin(limits.output("ninth", || Ok(()), async { Ok(()) }));
+        assert!(futures::poll!(&mut send).is_pending());
+
+        // The same Device can still run cleanup. Ticks coalesce while output stalls.
+        for _ in 0..3 {
+            limits.receive(&ready, async { Ok(()) }).await.unwrap();
+        }
+        ready.notified().await;
+        assert!(futures::poll!(Box::pin(ready.notified())).is_pending());
+        release.notify_waiters();
+        for output in blocked {
+            output.await.unwrap();
+        }
+        send.await.unwrap();
+        assert_eq!(limits.output.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn same_realm_waiters_preserve_order_without_reserving_output_permits() {
+        let limits = WorkerLimits::new();
+        let release = Notify::new();
+        let mut busy = Box::pin(limits.output("shared", || Ok(()), async {
+            release.notified().await;
+            Ok(())
+        }));
+        assert!(futures::poll!(&mut busy).is_pending());
+        let next = Cell::new(0);
+        let mut queued = Vec::new();
+        for i in 0..10 {
+            let index = &next;
+            let mut send = Box::pin(limits.output("shared", || Ok(()), async move {
+                assert_eq!(index.get(), i);
+                index.set(i + 1);
+                Ok(())
+            }));
+            assert!(futures::poll!(&mut send).is_pending());
+            queued.push(send);
+        }
+        assert_eq!(limits.output.available_permits(), 7);
+        limits
+            .output("other", || Ok(()), async { Ok(()) })
+            .await
+            .unwrap();
+        release.notify_one();
+        busy.await.unwrap();
+        for send in queued {
+            send.await.unwrap();
+        }
+        assert_eq!(next.get(), 10);
+    }
+
+    #[tokio::test]
+    async fn retirement_while_waiting_fences_even_adapter_flush() {
+        let limits = WorkerLimits::new();
+        let permits = limits.output.acquire_many(8).await.unwrap();
+        let retired = Cell::new(false);
+        let mut send = Box::pin(limits.output(
+            "shared",
+            || {
+                if retired.get() {
+                    Err(invalid("retired"))
+                } else {
+                    Ok(())
+                }
+            },
+            async { panic!("retired Device must not start output") },
+        ));
+        assert!(futures::poll!(&mut send).is_pending());
+        retired.set(true);
+        drop(permits);
+        assert!(send.await.is_err());
+        assert_eq!(limits.output.available_permits(), 8);
+    }
 }

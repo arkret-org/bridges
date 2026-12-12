@@ -568,26 +568,101 @@ impl ManagedDeviceRuntime {
             content.without_attachment_bytes()
         };
         let recipient = super::content::NativeContentRecipient::new(device, reader, &view)?;
-        sink.deliver(&recipient, &view).await?;
-        for _ in 0..8 {
-            let (key, previous, mut record) = self.accepted_device_record(device).await?;
-            let saved = record
-                .mls
-                .streams
-                .get_mut(&stream_key(device)?)
-                .ok_or_else(|| invalid("native content checkpoint disappeared"))?;
-            let Some(pending) = &saved.delivery else {
-                return Ok(true);
-            };
-            if canonical_json_bytes(pending)? != canonical_json_bytes(&content)? {
-                return Err(invalid("native delivery changed during acknowledgement"));
-            }
-            saved.delivery = None;
-            let encrypted = self.authoring.encrypt_key_material(&key, &record)?;
-            if self.cas(&key, Some(previous), encrypted).await? {
-                return Ok(true);
-            }
+        deliver_and_acknowledge(
+            sink.deliver(&recipient, &view),
+            || reader.check_device(device),
+            || async {
+                let (key, previous, mut record) = self.accepted_device_record(device).await?;
+                let saved = record
+                    .mls
+                    .streams
+                    .get_mut(&stream_key(device)?)
+                    .ok_or_else(|| invalid("native content checkpoint disappeared"))?;
+                let Some(pending) = &saved.delivery else {
+                    return Ok(true);
+                };
+                if canonical_json_bytes(pending)? != canonical_json_bytes(&content)? {
+                    return Err(invalid("native delivery changed during acknowledgement"));
+                }
+                saved.delivery = None;
+                let encrypted = self.authoring.encrypt_key_material(&key, &record)?;
+                reader.check_device(device)?;
+                self.cas(&key, Some(previous), encrypted).await
+            },
+        )
+        .await
+    }
+}
+
+// A contended local checkpoint must never replay a successful adapter call.
+async fn deliver_and_acknowledge<F: Future<Output = Result<bool>>>(
+    deliver: impl Future<Output = Result<()>>,
+    check_device: impl Fn() -> Result<()>,
+    mut try_ack: impl FnMut() -> F,
+) -> Result<bool> {
+    deliver.await?;
+    for _ in 0..8 {
+        check_device()?;
+        if try_ack().await? {
+            return Ok(true);
         }
-        Err(invalid("native delivery acknowledgement contended"))
+    }
+    Err(invalid("native delivery acknowledgement contended"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_delivery_retries_without_ack_and_cas_retries_without_redelivery() {
+        let attempts = Cell::new(0);
+        let writes = Cell::new(0);
+        let delivered = || async {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                return Err(invalid("adapter unavailable"));
+            }
+            Ok(())
+        };
+        let acknowledge = || async {
+            writes.set(writes.get() + 1);
+            Ok(writes.get() == 2)
+        };
+        assert!(
+            deliver_and_acknowledge(delivered(), || Ok(()), acknowledge)
+                .await
+                .is_err()
+        );
+        assert_eq!(writes.get(), 0);
+        assert!(
+            deliver_and_acknowledge(delivered(), || Ok(()), acknowledge)
+                .await
+                .unwrap()
+        );
+        assert_eq!((attempts.get(), writes.get()), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn retirement_during_delivery_fences_acknowledgement() {
+        let retired = Cell::new(false);
+        let result = deliver_and_acknowledge(
+            async {
+                retired.set(true);
+                Ok(())
+            },
+            || {
+                if retired.get() {
+                    Err(invalid("retired"))
+                } else {
+                    Ok(())
+                }
+            },
+            || async { panic!("retired Device must not acknowledge") },
+        )
+        .await;
+        assert!(result.is_err());
     }
 }
