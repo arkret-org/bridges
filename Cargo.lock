@@ -684,6 +684,7 @@ dependencies = [
  "arkret-models-discovery",
  "arkret-models-identity",
  "arkret-models-integration",
+ "arkret-retry",
  "arkret-signatures",
  "arkret-wire",
  "chrono",
