@@ -238,15 +238,7 @@ impl AppletConfigurationService {
             ),
         };
         match route.client.management_review_request(&request).await {
-            Ok(outcome)
-                if outcome.request_id == request.request_id
-                    && outcome.target_digest == request.target.canonical_target_digest()? =>
-            {
-                Ok(())
-            }
-            Ok(_) => Err(invalid(
-                "configuration review response differs from the original candidate",
-            )),
+            Ok(outcome) => crate::arkret_edge::check_creation_review(&request, &outcome),
             // No review is created when Policy permits direct admission. The
             // governor still independently checks the candidate and Policy.
             Err(error)

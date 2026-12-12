@@ -15,6 +15,9 @@
 //! diesel. The producer side holds no predecessor, position, or basis: the
 //! Station's `StreamCommit` is the only ordering fact.
 
+#[cfg(feature = "managed-authoring")]
+mod ghost_review;
+
 use std::sync::Arc;
 
 #[cfg(any(feature = "web", test))]
@@ -63,6 +66,21 @@ use crate::managed_authoring::{
     ManagedAuthoringIdentity, ManagedAuthoringRoots, creation_payload,
     validate_managed_authoring_completion, validate_prepared_ghost_signer,
 };
+
+#[cfg(feature = "managed-authoring")]
+pub(crate) fn check_creation_review(
+    request: &arkret_models_integration::ManagementReviewRequestBody,
+    outcome: &arkret_models_integration::ManagementReviewResponseBody,
+) -> Result<()> {
+    if outcome.request_id == request.request_id
+        && outcome.target_digest == request.target.canonical_target_digest()?
+    {
+        return Ok(());
+    }
+    Err(BridgeError::App(
+        "Creation review response differs from the original candidate".into(),
+    ))
+}
 
 /// Digest suite used for producer Event identities authored by this bridge.
 ///
@@ -1484,31 +1502,60 @@ mod tests {
         assert_eq!(*store.0.lock().unwrap(), before);
     }
 
-    #[tokio::test]
-    async fn standing_ghost_grant_carries_the_frozen_service_event_in_a_transaction() {
+    fn ghost_payload(
+        edge: &ArkretEdge,
+    ) -> arkret_models_collaboration::events_payloads::realm::RealmGhostCreatePayload {
         use arkret_models_collaboration::events_payloads::realm::{
             GhostExternalRef, RealmGhostCreatePayload,
         };
-        let edge = test_edge(Arc::new(MemoryAuthoringStore::default()));
-        let realm = RealmId::new("ak:realm:ATv-vc4S1M4y2UKNOZKUnGUsh_44w_q2QJ5JjDBYjZw5").unwrap();
         let grant = arkret::GrantId::from_event_id(
             &arkret::EventId::new("ak:event:AdkQ-RmB1a8zyc52yl9GWAsodQ_EUle1WAVZqbO7pc19").unwrap(),
         );
+        RealmGhostCreatePayload {
+            applet_id: edge.applet_id.clone(),
+            authorization_ref: grant,
+            external_ref: GhostExternalRef {
+                protocol: "slack".into(),
+                instance_id: "T123".into(),
+                external_user_id: "U123".into(),
+            },
+            display_name: "Alice".into(),
+            avatar_blob_ref: None,
+        }
+    }
+
+    #[cfg(feature = "managed-authoring")]
+    #[tokio::test]
+    async fn reviewed_ghost_keeps_its_original_across_restart_outside_the_delivery_queue() {
+        let store = Arc::new(MemoryAuthoringStore::default());
+        let edge = test_edge(store.clone());
+        let realm = RealmId::new("ak:realm:ATv-vc4S1M4y2UKNOZKUnGUsh_44w_q2QJ5JjDBYjZw5").unwrap();
+        let id =
+            arkret_wire::RequestId::new("ak:request:0195be74-0000-7000-8000-000000000001").unwrap();
+        let first = edge
+            .freeze_ghost_review(&realm, &id, ghost_payload(&edge))
+            .await
+            .unwrap();
+        let restarted = test_edge(store);
+        let retry = restarted
+            .freeze_ghost_review(&realm, &id, ghost_payload(&restarted))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(retry).unwrap()
+        );
+        assert!(restarted.journal.pending_events().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn standing_ghost_grant_carries_the_frozen_service_event_in_a_transaction() {
+        let edge = test_edge(Arc::new(MemoryAuthoringStore::default()));
+        let realm = RealmId::new("ak:realm:ATv-vc4S1M4y2UKNOZKUnGUsh_44w_q2QJ5JjDBYjZw5").unwrap();
+        let payload = ghost_payload(&edge);
+        let grant = payload.authorization_ref.clone();
         let intent = edge
-            .service_intent::<event_spec::RealmGhostCreate>(
-                &realm,
-                RealmGhostCreatePayload {
-                    applet_id: edge.applet_id.clone(),
-                    authorization_ref: grant.clone(),
-                    external_ref: GhostExternalRef {
-                        protocol: "slack".into(),
-                        instance_id: "T123".into(),
-                        external_user_id: "U123".into(),
-                    },
-                    display_name: "Alice".into(),
-                    avatar_blob_ref: None,
-                },
-            )
+            .service_intent::<event_spec::RealmGhostCreate>(&realm, payload)
             .unwrap()
             .with_authorization_ref(grant.into());
         let signed = edge
