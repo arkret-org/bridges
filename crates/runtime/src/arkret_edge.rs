@@ -544,10 +544,16 @@ impl ArkretEdge {
     where
         K: EventSpec,
     {
-        Ok(TypedEventDraft::<K>::new(
-            ScopeRef::Realm {
+        let scope = match K::KIND {
+            arkret::EventKind::RealmGhostCreate => ScopeRef::RealmControl {
                 realm_id: realm_id.clone(),
             },
+            _ => ScopeRef::Realm {
+                realm_id: realm_id.clone(),
+            },
+        };
+        Ok(TypedEventDraft::<K>::new(
+            scope,
             arkret::ActorId::service(self.service_actor_id.clone()),
             content,
         )?
@@ -719,6 +725,54 @@ impl ArkretEdge {
         Ok(durable.committed)
     }
 
+    // A standing Ghost grant is consumed by the Applet transaction. Per-item
+    // approval belongs to the approving user's client, never this transport.
+    fn service_transaction(
+        &self,
+        event: &AuthoredEvent,
+    ) -> Result<Option<AppletTransactionRequestBody>> {
+        let native_series = if event.kind == arkret::EventKind::KeyBackupActiveSeries
+            && matches!(event.scope_ref, ScopeRef::RealmControl { .. })
+        {
+            let record: arkret_models_collaboration::events_payloads::KeyBackupActiveSeries =
+                serde_json::from_value(serde_json::to_value(&event.payload)?)?;
+            record
+                .actor_id
+                .as_realm_actor_id()
+                .is_some_and(|actor| event.realm_id().as_ref() == Some(&actor.realm_id))
+        } else {
+            false
+        };
+        if event.kind == arkret::EventKind::RealmGhostCreate {
+            use arkret_event_draft::EventPayloadExt as _;
+            let payload = event.event().as_realm_ghost_create()?;
+            if event.actor_id != ActorId::service(self.service_actor_id.clone())
+                || !matches!(event.scope_ref, ScopeRef::RealmControl { .. })
+                || payload.applet_id != self.applet_id
+                || event.applet_id.as_ref() != Some(&self.applet_id)
+                || event.authorization_ref.as_ref().map(|r| r.as_str())
+                    != Some(payload.authorization_ref.as_str())
+                || event.executed_by.is_some()
+            {
+                return Err(BridgeError::App(
+                    "Ghost creation requires its signed installation and grant".into(),
+                ));
+            }
+        } else if !matches!(event.actor_id, ActorId::Service { .. })
+            || (matches!(event.scope_ref, ScopeRef::RealmControl { .. }) && !native_series)
+        {
+            return Ok(None);
+        }
+        Ok(Some(AppletTransactionRequestBody::Events(
+            arkret::AppletEventTransactionRequestBody {
+                applet_id: self.applet_id.clone(),
+                source_id: self.service_actor_id.clone(),
+                events: vec![event.event().clone()],
+                signals: vec![],
+            },
+        )))
+    }
+
     /// Hand one exact signed Event to the current governance Station and return
     /// its event id once the Station's authority-signed commit covers it.
     ///
@@ -778,30 +832,8 @@ impl ArkretEdge {
                 return Err(BridgeError::Runtime("publication retry contention".into()));
             }
         }
-        let native_series = if event.kind == arkret::EventKind::KeyBackupActiveSeries
-            && matches!(event.scope_ref, ScopeRef::RealmControl { .. })
-        {
-            let record: arkret_models_collaboration::events_payloads::KeyBackupActiveSeries =
-                serde_json::from_value(serde_json::to_value(&event.payload)?)?;
-            record
-                .actor_id
-                .as_realm_actor_id()
-                .is_some_and(|actor| event.realm_id().as_ref() == Some(&actor.realm_id))
-        } else {
-            false
-        };
-        if matches!(event.actor_id, ActorId::Service { .. })
-            && (!matches!(event.scope_ref, ScopeRef::RealmControl { .. }) || native_series)
-        {
+        if let Some(transaction) = self.service_transaction(event)? {
             let route = self.realm_route(&event.require_realm_id()?).await?;
-            let transaction =
-                AppletTransactionRequestBody::Events(arkret::AppletEventTransactionRequestBody {
-                    applet_id: AppletId::new(self.applet_id())?,
-                    source_id: self.service_actor_id.clone(),
-                    events: vec![event.event().clone()],
-
-                    signals: vec![],
-                });
             let producer = self.publication_producer_context(&original.authored)?;
             let transaction =
                 arkret::VerifiedSubmission::verify(transaction, |_| Ok(producer.clone()))
@@ -1450,6 +1482,55 @@ mod tests {
             .is_err()
         );
         assert_eq!(*store.0.lock().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn standing_ghost_grant_carries_the_frozen_service_event_in_a_transaction() {
+        use arkret_models_collaboration::events_payloads::realm::{
+            GhostExternalRef, RealmGhostCreatePayload,
+        };
+        let edge = test_edge(Arc::new(MemoryAuthoringStore::default()));
+        let realm = RealmId::new("ak:realm:ATv-vc4S1M4y2UKNOZKUnGUsh_44w_q2QJ5JjDBYjZw5").unwrap();
+        let grant = arkret::GrantId::from_event_id(
+            &arkret::EventId::new("ak:event:AdkQ-RmB1a8zyc52yl9GWAsodQ_EUle1WAVZqbO7pc19").unwrap(),
+        );
+        let intent = edge
+            .service_intent::<event_spec::RealmGhostCreate>(
+                &realm,
+                RealmGhostCreatePayload {
+                    applet_id: edge.applet_id.clone(),
+                    authorization_ref: grant.clone(),
+                    external_ref: GhostExternalRef {
+                        protocol: "slack".into(),
+                        instance_id: "T123".into(),
+                        external_user_id: "U123".into(),
+                    },
+                    display_name: "Alice".into(),
+                    avatar_blob_ref: None,
+                },
+            )
+            .unwrap()
+            .with_authorization_ref(grant.into());
+        let signed = edge
+            .author_and_sign(&realm, "slack/T123/U123", intent)
+            .await
+            .unwrap();
+        let tx = edge.service_transaction(&signed).unwrap().unwrap();
+        let context = edge.publication_producer_context(&signed).unwrap();
+        let verified = arkret::VerifiedSubmission::verify(tx, |_| Ok(context.clone())).unwrap();
+        let AppletTransactionRequestBody::Events(batch) = verified.wire() else {
+            panic!("expected Event transaction")
+        };
+        batch.validate().unwrap();
+        assert_eq!(batch.source_id, edge.service_actor_id);
+        assert_eq!(
+            batch.events.as_slice(),
+            std::slice::from_ref(signed.event())
+        );
+        assert_eq!(
+            batch.events[0].scope_ref,
+            ScopeRef::RealmControl { realm_id: realm }
+        );
     }
 
     fn message_intent(edge: &ArkretEdge, realm: &RealmId, text: &str) -> EventIntent {
