@@ -97,7 +97,9 @@ fn source_grant(
         service_id,
     } = &material.current_binding
     else {
-        return Err(invalid("exact Applet installation is inactive"));
+        return Err(BridgeError::App(
+            "exact Applet installation is inactive".into(),
+        ));
     };
     let payload: AppletRegistrationPayload =
         serde_json::from_value(serde_json::to_value(&material.registration.event.payload)?)?;
@@ -153,7 +155,9 @@ fn source_grant(
         || bindings.len() != 1
         || bindings[0].registration_epoch.as_ref() != Some(registration_epoch)
     {
-        return Err(invalid("installation source grant is not active"));
+        return Err(BridgeError::App(
+            "installation source grant is not active".into(),
+        ));
     }
     Ok(row.value.clone())
 }
@@ -276,53 +280,71 @@ impl ManagedDeviceRuntime {
         id: &arkret::GrantId,
         registration: Option<(&arkret::EventId, &arkret::Hash)>,
     ) -> Result<CapabilityGrant> {
-        let request = AppletAuthorityMaterialRequestBody {
-            effective_scope: scope.clone(),
-            grant_ids: vec![id.clone()],
-        };
         let route = self.edge.realm_route(scope.require_realm_id()?).await?;
-        let material = route
-            .client
-            .applet_authority_material(self.edge.applet_identifier(), &request)
-            .await?;
-        let commits: Vec<_> = std::iter::once(&material.registration.commit)
-            .chain(material.grant_events.iter().map(|pair| &pair.commit))
-            .collect();
-        let keys = garth::historical_station_keys::fetch_historical_station_keys_for_commits(
-            &route.client,
-            &route.bundle,
-            &commits,
-        )
-        .await
-        .map_err(|error| invalid(error.to_string()))?;
-        for original in std::iter::once(&material.registration).chain(&material.grant_events) {
-            route
-                .authority
-                .verify_committed_item(
-                    &arkret::CommittedEventFullView {
-                        event: original.event.clone(),
-                        commit: original.commit.clone(),
-                    },
-                    &keys,
-                )
-                .map_err(|error| invalid(error.to_string()))?;
-        }
-        if material.current_states.iter().any(|row| {
-            !matches!(row, ExactCurrentStateReadResponseBody::Present { governance_generation, .. }
-                if *governance_generation == route.authority.current_generation())
-        }) {
-            return Err(invalid(
-                "installation current belongs to another governance cut",
-            ));
-        }
-        source_grant(
-            &arkret::AppletId::new(self.edge.applet_id())?,
-            self.edge.service_actor_id(),
-            &request,
-            &material,
-            registration,
-        )
+        verified_source_grant(&self.edge, &route, scope, id, registration).await
     }
+}
+
+pub(crate) async fn verified_source_grant(
+    edge: &crate::ArkretEdge,
+    route: &crate::realm_governance::RealmRoute,
+    scope: &ScopeRef,
+    id: &arkret::GrantId,
+    registration: Option<(&arkret::EventId, &arkret::Hash)>,
+) -> Result<CapabilityGrant> {
+    let request = AppletAuthorityMaterialRequestBody {
+        effective_scope: scope.clone(),
+        grant_ids: vec![id.clone()],
+    };
+
+    let material = route
+        .client
+        .applet_authority_material(edge.applet_identifier(), &request)
+        .await
+        .map_err(|error| match error {
+            arkret::http_client::Error::Api {
+                status: 401 | 403 | 404,
+                ..
+            } => BridgeError::App("installation not visible".into()),
+            other => BridgeError::from(other),
+        })?;
+    let commits: Vec<_> = std::iter::once(&material.registration.commit)
+        .chain(material.grant_events.iter().map(|pair| &pair.commit))
+        .collect();
+    let keys = garth::historical_station_keys::fetch_historical_station_keys_for_commits(
+        &route.client,
+        &route.bundle,
+        &commits,
+    )
+    .await
+    .map_err(|error| invalid(error.to_string()))?;
+    for original in std::iter::once(&material.registration).chain(&material.grant_events) {
+        route
+            .authority
+            .verify_committed_item(
+                &arkret::CommittedEventFullView {
+                    event: original.event.clone(),
+                    commit: original.commit.clone(),
+                },
+                &keys,
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    if material.current_states.iter().any(|row| {
+        !matches!(row, ExactCurrentStateReadResponseBody::Present { governance_generation, .. }
+                if *governance_generation == route.authority.current_generation())
+    }) {
+        return Err(invalid(
+            "installation current belongs to another governance cut",
+        ));
+    }
+    source_grant(
+        &arkret::AppletId::new(edge.applet_id())?,
+        edge.service_actor_id(),
+        &request,
+        &material,
+        registration,
+    )
 }
 
 #[cfg(test)]

@@ -104,6 +104,13 @@ fn pending_key(scope: &str, operation: &str) -> Result<String> {
     ))
 }
 
+fn ghost_key(realm: &RealmId, protocol: &str, instance: &str, user: &str) -> Result<String> {
+    Ok(format!(
+        "ghost/{}",
+        serde_json::to_string(&(realm, protocol, instance, user))?
+    ))
+}
+
 fn event_key(event: &arkret::EventId) -> String {
     format!("event/{event}")
 }
@@ -122,6 +129,34 @@ impl AuthoringJournal {
         let scope = scope.to_owned();
         let operation = operation.to_owned();
         crate::run_blocking(move || load_operation(store.as_ref(), &scope, &operation)).await
+    }
+
+    pub(crate) async fn accepted_ghost(
+        &self,
+        query: &arkret_models_integration::ThirdPartyUserQuery,
+    ) -> Result<AuthoredEvent> {
+        let key = ghost_key(
+            &query.realm_id,
+            &query.protocol,
+            &query.instance_id,
+            &query.external_id,
+        )?;
+        let store = self.store.clone();
+        crate::run_blocking(move || {
+            let missing = || BridgeError::Database("accepted Ghost original unavailable".into());
+            let id: arkret::EventId =
+                serde_json::from_str(&store.load(&key)?.ok_or_else(missing)?)?;
+            let (scope, operation): (String, String) =
+                serde_json::from_str(&store.load(&event_key(&id))?.ok_or_else(missing)?)?;
+            let record = load_operation(store.as_ref(), &scope, &operation)?.ok_or_else(missing)?;
+            if record.committed.as_ref().map(|r| &r.event_id) != Some(&id)
+                || !matches!(record.outcome, Some(StationAnswer::Applet(_)))
+            {
+                return Err(missing());
+            }
+            Ok(record.authored)
+        })
+        .await
     }
 
     pub(crate) async fn operation_for_event(
@@ -264,11 +299,11 @@ impl AuthoringJournal {
                     "observation/{}",
                     serde_json::to_string(&(&scope, &operation, count))?
                 );
-                let expected = vec![
+                let mut expected = vec![
                     (result_row.clone(), record.result_raw.clone()),
                     (observation_row.clone(), None),
                 ];
-                let writes = vec![
+                let mut writes = vec![
                     (
                         result_row,
                         Some(serde_json::to_string(&RecordedResult {
@@ -288,6 +323,29 @@ impl AuthoringJournal {
                     // unavailability is settled by the caller re-opening it.
                     (pending_row, None),
                 ];
+                // Index the actual Service-signed creation in the same CAS as acceptance.
+                if committed.is_some()
+                    && record.authored.kind == arkret::EventKind::RealmGhostCreate
+                {
+                    use arkret_event_draft::EventPayloadExt as _;
+                    let payload = record.authored.event().as_realm_ghost_create()?;
+                    let external = &payload.external_ref;
+                    let key = ghost_key(
+                        &record.authored.require_realm_id()?,
+                        &external.protocol,
+                        &external.instance_id,
+                        &external.external_user_id,
+                    )?;
+                    let value = serde_json::to_string(record.authored.event_id())?;
+                    let prior = store.load(&key)?;
+                    if prior.as_ref().is_some_and(|id| id != &value) {
+                        return Err(BridgeError::Database(
+                            "conflicting accepted Ghost mapping".into(),
+                        ));
+                    }
+                    expected.push((key.clone(), prior));
+                    writes.push((key, Some(value)));
+                }
                 let changed = store.compare_exchange_batch(&expected, &writes)?;
                 if changed || committed.is_none() {
                     return Ok(changed);

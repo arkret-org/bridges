@@ -1096,45 +1096,21 @@ async fn applet_third_party_user(req: &mut Request, depot: &mut Depot, res: &mut
             Some(&route),
         )
         .map_err(|error| BridgeError::App(error.message))?;
-        // Retained identities are verified local custody, never a remote search.
-        let edge = state.edge.clone();
-        let originals = run_blocking(move || {
-            edge.managed_actor_ids()?
-                .into_iter()
-                .map(|actor| edge.retained_actor_creation(&actor))
-                .collect::<Result<Vec<_>>>()
-        })
-        .await?;
-        for original in originals {
-            let creation = crate::managed_authoring::creation_payload(&original.event)?;
-            if creation
-                .actor_id
-                .as_realm_actor_id()
-                .is_some_and(|id| id.realm_id == query.realm_id)
-                && creation.applet_id == query.applet_id
-                && creation.external_ref.as_ref() == Some(&query.external_ref())
-            {
-                managed_actor_view(req, state, &creation.actor_id).await?;
-                let response = AppletThirdPartyUserLookupResponseBody {
-                    exists: true,
-                    actor_id: Some(creation.actor_id),
-                    external_ref: creation.external_ref,
-                };
-                response.validate_for_query(&query)?;
-                return Ok(response);
-            }
-        }
-        Ok(AppletThirdPartyUserLookupResponseBody {
-            exists: false,
-            actor_id: None,
-            external_ref: None,
-        })
+        state.edge.lookup_ghost(&route, &query).await
     }
     .await;
     match result {
         Ok(response) => res.render(Json(response)),
         Err(error) => {
-            tracing::warn!(%error, "Managed mapping lookup remains unavailable");
+            if error.is_retriable() {
+                applet_error(
+                    res,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "mapping evidence unavailable",
+                );
+                return;
+            }
             applet_error(res, StatusCode::NOT_FOUND, "not_found", "mapping not found");
         }
     }

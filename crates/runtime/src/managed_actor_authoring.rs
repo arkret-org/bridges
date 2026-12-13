@@ -11,8 +11,8 @@ use arkret::signatures::{Ed25519DetachedJwsVerifier, PublicKeyMaterial};
 use arkret::{
     AppletId, AppletManagedActorAuthoringRequest, AppletManagedActorPurpose, Did,
     DidBindingEvidenceKind, DidBindingEvidenceReceipt, DidBindingMethodProof, DidCoreId, Event,
-    GhostPreviewRequestBody, Hash, ResolutionCommitment, ResolutionMethodEvidenceBoundary,
-    ResolutionMethodHistoryEvidence, project_did_to_core_id,
+    Hash, ResolutionCommitment, ResolutionMethodEvidenceBoundary, ResolutionMethodHistoryEvidence,
+    project_did_to_core_id,
 };
 #[cfg(feature = "web")]
 use arkret::{AppletManagedActorAuthorRequestBody, AppletManagedActorAuthorResponseBody};
@@ -254,15 +254,6 @@ impl ManagedActorAuthoringService {
         content_backup_public_key: &[u8; 32],
     ) -> Result<PreparedManagedActor> {
         self.validate_request(request, false).await?;
-        if request
-            .basis
-            .ghost()
-            .is_some_and(|basis| basis.existing_managed_actor.is_some())
-        {
-            return Err(BridgeError::App(
-                "Ghost reuse does not create another creation Event".into(),
-            ));
-        }
         let subject_key = managed_actor_subject_key(request)?;
         let request_digest = request.canonical_digest()?.to_string();
         let request_json = String::from_utf8(canonical_json_bytes(request)?).map_err(|error| {
@@ -506,6 +497,11 @@ impl ManagedActorAuthoringService {
             return Err(BridgeError::App(
                 "managed actor authoring request coordinates do not match this Applet service"
                     .into(),
+            ));
+        }
+        if purpose != AppletManagedActorPurpose::ProvisionBot {
+            return Err(BridgeError::App(
+                "only a managed Bot can enter independent identity custody".into(),
             ));
         }
         let realm = crate::managed_authoring::authoring_scope(request)
@@ -1872,38 +1868,29 @@ mod ghost_bundle_tests {
 
     #[test]
     fn custody_uses_realm_applet_and_subject_across_governor_changes() {
-        let original = ghost_request();
-        let original_key = managed_actor_subject_key(&original).unwrap();
-        let mut moved = original.clone();
-        let arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(basis) = &mut moved.basis
-        else {
+        let bot = bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa");
+        let original_key = managed_actor_subject_key(&bot).unwrap();
+        let mut moved = bot.clone();
+        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut moved.basis else {
             unreachable!()
         };
         basis.target_station_id = core_id("did:webvh:znewstation:new.example");
+        basis.service_id = core_id("did:webvh:zother:other.example");
         assert_eq!(original_key, managed_actor_subject_key(&moved).unwrap());
-        let arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(basis) = &mut moved.basis
-        else {
+        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut moved.basis else {
             unreachable!()
         };
         basis.effective_scope = arkret::ScopeRef::Realm {
             realm_id: arkret::RealmId::from_event_id(&event_id(67)),
         };
         assert_ne!(original_key, managed_actor_subject_key(&moved).unwrap());
-        let mut different = original.clone();
-        let arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(basis) = &mut different.basis
-        else {
-            unreachable!()
-        };
-        basis.external_ref.external_id.push('2');
-        assert_ne!(original_key, managed_actor_subject_key(&different).unwrap());
-        let mut different = original;
-        let arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(basis) = &mut different.basis
+        let mut different = bot.clone();
+        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut different.basis
         else {
             unreachable!()
         };
         basis.applet_id = AppletId::new("ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbc").unwrap();
         assert_ne!(original_key, managed_actor_subject_key(&different).unwrap());
-        let bot = bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa");
         let other_bot = bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaab");
         assert_ne!(
             managed_actor_subject_key(&bot).unwrap(),

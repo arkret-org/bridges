@@ -167,8 +167,8 @@ impl AppletConfigurationService {
                             .applet_bot_preview(
                                 &record.intent.applet_id,
                                 &arkret::AppletBotPreviewRequestBody {
-                                    service_id: record.intent.service_id.clone(),
                                     effective_scope: record.intent.effective_scope.clone(),
+                                    service_id: record.intent.service_id.clone(),
                                     request_id: record.preview_request_id()?,
                                     display_name: display_name.clone(),
                                 },
