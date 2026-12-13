@@ -131,9 +131,10 @@ impl AuthoringJournal {
         crate::run_blocking(move || load_operation(store.as_ref(), &scope, &operation)).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn accepted_ghost(
         &self,
-        query: &arkret_models_integration::ThirdPartyUserQuery,
+        query: &arkret_models_integration::AppletGhostLookupQuery,
     ) -> Result<AuthoredEvent> {
         let key = ghost_key(
             &query.realm_id,

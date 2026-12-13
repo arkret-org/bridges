@@ -37,7 +37,6 @@ mod content_roots;
 mod control;
 mod inbox;
 mod installation_source;
-pub(crate) use installation_source::verified_source_grant;
 mod manager;
 mod mls;
 pub use crate::managed_actor_authoring::{ManagementTransferOffer, ManagementTransferPlan};

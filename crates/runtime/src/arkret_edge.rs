@@ -743,59 +743,13 @@ impl ArkretEdge {
         Ok(durable.committed)
     }
 
-    pub(crate) async fn lookup_ghost(
-        &self,
-        route: &crate::realm_governance::RealmRoute,
-        query: &arkret_models_integration::ThirdPartyUserQuery,
-    ) -> Result<arkret_models_integration::AppletThirdPartyUserLookupResponseBody> {
-        use arkret_event_draft::EventPayloadExt as _;
-        use arkret_models_collaboration::governance::grant_constraint::{
-            CapabilitySubject, GrantConstraintKind, GrantConstraintSubkind,
-        };
-        let (response, original) = self.retained_ghost_mapping(query).await?;
-        let payload = original.event().as_realm_ghost_create()?;
-        let scope = ScopeRef::Realm {
-            realm_id: query.realm_id.clone(),
-        };
-        let grant = crate::managed_device::verified_source_grant(
-            self,
-            route,
-            &scope,
-            &payload.authorization_ref,
-            None,
-        )
-        .await?;
-        let service = ActorId::service(self.service_actor_id.clone());
-        if !matches!(&grant.subject, CapabilitySubject::Actor(actor) if actor == &service)
-            || grant.actions.as_slice() != ["ak.realm.ghost.create"]
-            || grant.resources
-                != [arkret_wire::WireResourceSelector::realm(
-                    query.realm_id.clone(),
-                )]
-            || !grant.constraints.iter().any(|c| {
-                c.constraint_kind == GrantConstraintKind::AuthorityControl
-                    && c.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority)
-                    && c.executed_by.as_ref() == Some(&service)
-                    && c.applet_id.as_ref() == Some(&query.applet_id)
-                    && c.ghost_external_namespace.as_ref().is_some_and(|ns| {
-                        ns.protocol == query.protocol && ns.instance_id == query.instance_id
-                    })
-            })
-        {
-            return Err(BridgeError::App("mapping not visible".into()));
-        }
-        Ok(response)
-    }
-
     // The journal proves a local acceptance only. A missing entry is never
     // proof of absence, particularly after review or a change of bridge.
+    #[cfg(test)]
     async fn retained_ghost_mapping(
         &self,
-        query: &arkret_models_integration::ThirdPartyUserQuery,
-    ) -> Result<(
-        arkret_models_integration::AppletThirdPartyUserLookupResponseBody,
-        AuthoredEvent,
-    )> {
+        query: &arkret_models_integration::AppletGhostLookupQuery,
+    ) -> Result<arkret_wire::RealmGhostId> {
         use arkret_event_draft::EventPayloadExt as _;
         query.validate()?;
         let original = self.journal.accepted_ghost(query).await?;
@@ -813,13 +767,10 @@ impl ArkretEdge {
             original.require_realm_id()?,
             original.event_id(),
         );
-        let response = arkret_models_integration::AppletThirdPartyUserLookupResponseBody {
-            exists: true,
-            actor_id: Some(arkret_wire::GhostActorId::new(id)),
-            external_ref: Some((&payload.external_ref).into()),
-        };
-        response.validate_for_query(query)?;
-        Ok((response, original))
+        if query.realm_id != id.realm_id || query.external_ref() != (&payload.external_ref).into() {
+            return Err(BridgeError::App("retained Ghost differs from query".into()));
+        }
+        Ok(id)
     }
 
     // A standing Ghost grant is consumed by the Applet transaction. Per-item
@@ -1684,22 +1635,21 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let query = arkret_models_integration::ThirdPartyUserQuery {
+        let query = arkret_models_integration::AppletGhostLookupQuery {
             applet_id: edge.applet_id.clone(),
             realm_id: realm.clone(),
             protocol: "slack".into(),
             instance_id: "T123".into(),
             external_id: "U123".into(),
         };
-        let (hit, _) = test_edge(store)
+        let hit = test_edge(store)
             .retained_ghost_mapping(&query)
             .await
             .unwrap();
         assert_eq!(
-            hit.actor_id.unwrap().realm_ghost_id(),
+            &hit,
             &arkret_wire::RealmGhostId::from_creation(realm, signed.event_id())
         );
-        assert_eq!(hit.external_ref.unwrap(), query.external_ref());
     }
 
     fn message_intent(edge: &ArkretEdge, realm: &RealmId, text: &str) -> EventIntent {

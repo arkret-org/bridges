@@ -480,14 +480,6 @@ fn applet_routes() -> Router {
                 ))
                 .get(applet_protocol),
         )
-        // Exact accepted user mappings share the native manager boundary.
-        .push(
-            Router::with_path("third-party/users")
-                .hoop(OperationBinding(
-                    ServiceOperationId::EDGE_APPLET_THIRD_PARTY_USERS_READ_LIST_V1,
-                ))
-                .get(applet_third_party_user),
-        )
         .push(
             Router::with_path("third-party/locations")
                 .hoop(OperationBinding(
@@ -1042,77 +1034,6 @@ async fn managed_actor_view(
             display_name: None,
             external_ref: None,
         })
-    }
-}
-
-#[handler]
-async fn applet_third_party_user(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    use arkret_models_integration::{AppletThirdPartyUserLookupResponseBody, ThirdPartyUserQuery};
-    let Some(state) = applet_state(depot, res) else {
-        return;
-    };
-    let pairs = url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
-        .into_owned()
-        .collect::<Vec<_>>();
-    let fields = pairs
-        .iter()
-        .cloned()
-        .collect::<std::collections::BTreeMap<_, _>>();
-    if pairs.len() != 5 || fields.len() != 5 {
-        applet_error(
-            res,
-            StatusCode::BAD_REQUEST,
-            "param_invalid",
-            "five unique exact tuple fields required",
-        );
-        return;
-    }
-    let query: ThirdPartyUserQuery = match serde_json::from_value::<ThirdPartyUserQuery>(
-        serde_json::to_value(fields).expect("query map"),
-    ) {
-        Ok(query) if query.validate().is_ok() => query,
-        _ => {
-            applet_error(
-                res,
-                StatusCode::BAD_REQUEST,
-                "param_invalid",
-                "exact external tuple required",
-            );
-            return;
-        }
-    };
-    let result: Result<AppletThirdPartyUserLookupResponseBody> = async {
-        if query.applet_id.as_str() != state.edge.applet_id() {
-            return Err(BridgeError::App("unknown managed mapping".into()));
-        }
-        let route = state.edge.realm_route(&query.realm_id).await?;
-        verify_http_applet_request(
-            req,
-            &collect_headers(req),
-            &[],
-            &state.config,
-            state.did_authority.bindings(),
-            false,
-            Some(&route),
-        )
-        .map_err(|error| BridgeError::App(error.message))?;
-        state.edge.lookup_ghost(&route, &query).await
-    }
-    .await;
-    match result {
-        Ok(response) => res.render(Json(response)),
-        Err(error) => {
-            if error.is_retriable() {
-                applet_error(
-                    res,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    "mapping evidence unavailable",
-                );
-                return;
-            }
-            applet_error(res, StatusCode::NOT_FOUND, "not_found", "mapping not found");
-        }
     }
 }
 
@@ -1695,8 +1616,12 @@ mod tests {
         let service = salvo::Service::new(applet_routes());
         for (path, operation) in [
             (
+                "third-party/users",
+                ServiceOperationId::EDGE_APPLET_GHOST_READ_RESOLVE_V1,
+            ),
+            (
                 "third_party/users",
-                ServiceOperationId::EDGE_APPLET_THIRD_PARTY_USERS_READ_LIST_V1,
+                ServiceOperationId::EDGE_APPLET_GHOST_READ_RESOLVE_V1,
             ),
             (
                 "third_party/locations",
