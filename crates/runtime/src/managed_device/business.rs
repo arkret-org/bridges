@@ -683,7 +683,11 @@ impl ManagedDeviceRuntime {
             .submit_content::<event_spec::StrandCreate, _>(
                 actor,
                 scope,
-                StrandCreatePayload { object },
+                StrandCreatePayload {
+                    object,
+                    participant_authority_digest: None,
+                    audience_revision: None,
+                },
                 external,
                 true,
             )
