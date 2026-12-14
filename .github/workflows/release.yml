@@ -13,15 +13,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  containers:
-    uses: ./.github/workflows/docker.yml
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-    secrets:
-      CI_REPO_TOKEN: ${{ secrets.CI_REPO_TOKEN }}
-
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -86,11 +77,12 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build, containers]
+    needs: build
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/download-artifact@v5
         with:
@@ -107,3 +99,9 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           files: release-assets/*
+
+      # GITHUB_TOKEN-created releases do not trigger release.published workflows.
+      - name: Publish images for the completed GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run docker.yml -R "$GITHUB_REPOSITORY" --ref main -f "release_tag=$GITHUB_REF_NAME"

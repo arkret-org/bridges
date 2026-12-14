@@ -280,3 +280,10 @@ runtime 不自动扩 scope，也不为这四个 subject-only non-Event 动作铸
 worker绑定完整Realm Actor／Device／authorization／scope、有限授权窗口与当前host实例。队列页先耐久保存；Welcome须验证实际accepted Commit、原历史producer、本人claim receipt、完整signed roster和Genesis材料，才由SDK用本地私有包加入。群状态、scope私有identity与原签consume同一加密CAS落盘后才发送consume／累计ACK；丢响应重投相同签名请求，重启恢复原游标。补包同步刷新同一群provider，防止冷恢复丢失新私有包。host退出立即退休reader，各Device网络周期最多八路并发。扩scope或续期仍须合法replacement authorize，不自动改写原授权。
 
 worker 消费已有正式 scope 的 Welcome 和内容 stream，附件按消费者需要解密；已有群的重新加入、完整 MLS 发起端与 Principal rotation 继续独立验收。群内容不发往管理 base_url。
+
+## Container images
+
+Before the first stable release or to follow `main`, run `docker pull ghcr.io/arkret-org/arkret-bridge-discord:edge` (or use `:main`).
+Only the highest stable release marked Latest on GitHub can update `:latest`.
+Pin deployments to `ghcr.io/arkret-org/arkret-bridge-discord@sha256:<digest>` from the release notes.
+[Tag matrix, registries and token rotation](docs/container-images.md)
