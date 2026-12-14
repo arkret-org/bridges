@@ -1,51 +1,84 @@
 name: Docker Images
 
 on:
+  release:
+    types: [published]
   push:
     branches: [main]
-  workflow_call:
-    secrets:
-      CI_REPO_TOKEN:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published release tag (empty for a branch snapshot)
+        type: string
         required: false
+        default: ''
 
 permissions:
   contents: read
 
+concurrency:
+  group: docker-${{ github.event_name }}-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
 
 jobs:
-  containers:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      short: ${{ steps.source.outputs.short }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+      - name: Test image policy
+        run: python3 .ci/test_image_policy.py
+      - name: Require Docker Hub credentials for releases
+        if: env.RELEASE_TAG != ''
+        env:
+          USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -z "$USERNAME" || -z "$TOKEN" ]]; then
+            echo "::error::DOCKERHUB_USERNAME and DOCKERHUB_TOKEN are required"
+            exit 1
+          fi
+      - name: Validate release and resolve source commit
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .ci/image_policy.py prepare
+
+  image:
+    needs: [prepare, build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     permissions:
       contents: read
-      id-token: write
       packages: write
-    needs: build
-    name: Container images
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        bridge:
-          - dingtalk
-          - discord
-          - feishu
-          - googlechat
-          - imessage
-          - line
-          - messenger
-          - qq
-          - slack
-          - teams
-          - telegram
-          - wechat
-          - whatsapp
-          - zulip
-
+        arch: [amd64, arm64]
+        image: [arkret-bridge-dingtalk, arkret-bridge-discord, arkret-bridge-feishu, arkret-bridge-googlechat, arkret-bridge-imessage, arkret-bridge-line, arkret-bridge-messenger, arkret-bridge-qq, arkret-bridge-slack, arkret-bridge-teams, arkret-bridge-telegram, arkret-bridge-wechat, arkret-bridge-whatsapp, arkret-bridge-zulip]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      IMAGE: ${{ matrix.image }}
     steps:
       - name: Checkout bridges
         uses: actions/checkout@v6
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           path: bridges
 
       - name: Download verified Linux binary bundles
@@ -63,84 +96,161 @@ jobs:
           mkdir -p native-binaries/amd64 native-binaries/arm64
           tar -xzf native-bundles/bridges-*-x86_64-unknown-linux-gnu.tar.gz --strip-components=1 -C native-binaries/amd64
           tar -xzf native-bundles/bridges-*-aarch64-unknown-linux-gnu.tar.gz --strip-components=1 -C native-binaries/arm64
-          test -x "native-binaries/amd64/arkret-bridge-${{ matrix.bridge }}"
-          test -x "native-binaries/arm64/arkret-bridge-${{ matrix.bridge }}"
+          test -x "native-binaries/amd64/${{ matrix.image }}"
+          test -x "native-binaries/arm64/${{ matrix.image }}"
           mkdir -p image-binaries/amd64 image-binaries/arm64
-          cp "native-binaries/amd64/arkret-bridge-${{ matrix.bridge }}" image-binaries/amd64/arkret-bridge
-          cp "native-binaries/arm64/arkret-bridge-${{ matrix.bridge }}" image-binaries/arm64/arkret-bridge
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+          cp "native-binaries/amd64/${{ matrix.image }}" image-binaries/amd64/arkret-bridge
+          cp "native-binaries/arm64/${{ matrix.image }}" image-binaries/arm64/arkret-bridge
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/arkret-bridge-${{ matrix.bridge }}
-          tags: |
-            type=ref,event=tag
-            type=sha,format=long,prefix=sha-
-
-      - name: Login to GHCR
-        if: github.event_name == 'push'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build image
-        id: image
-        uses: docker/build-push-action@v6
-        with:
-          context: image-binaries
-          file: bridges/.ci/Dockerfile.release
-          push: ${{ github.event_name == 'push' }}
-          labels: ${{ steps.meta.outputs.labels }}
-          tags: ${{ steps.meta.outputs.tags }}
-          platforms: linux/amd64,linux/arm64
-          cache-from: type=gha,scope=${{ matrix.bridge }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.bridge }}
-
       - name: Generate source SBOM
+        if: matrix.arch == 'amd64'
         uses: anchore/sbom-action@v0
         with:
           path: bridges
           format: cyclonedx-json
-          output-file: sbom-arkret-bridge-${{ matrix.bridge }}.cyclonedx.json
+          output-file: sbom-${{ matrix.image }}.cyclonedx.json
           upload-artifact: false
           upload-release-assets: false
 
       - name: Checksum SBOM
+        if: matrix.arch == 'amd64'
         shell: bash
-        run: sha256sum "sbom-arkret-bridge-${{ matrix.bridge }}.cyclonedx.json" > "sbom-arkret-bridge-${{ matrix.bridge }}.cyclonedx.json.sha256"
+        run: sha256sum "sbom-${{ matrix.image }}.cyclonedx.json" > "sbom-${{ matrix.image }}.cyclonedx.json.sha256"
 
       - name: Upload SBOM
+        if: matrix.arch == 'amd64'
         uses: actions/upload-artifact@v4
         with:
-          name: release-sbom-arkret-bridge-${{ matrix.bridge }}
+          name: release-sbom-${{ matrix.image }}
           path: |
-            sbom-arkret-bridge-${{ matrix.bridge }}.cyclonedx.json
-            sbom-arkret-bridge-${{ matrix.bridge }}.cyclonedx.json.sha256
+            sbom-${{ matrix.image }}.cyclonedx.json
+            sbom-${{ matrix.image }}.cyclonedx.json.sha256
 
-      - name: Install cosign
-        if: github.event_name == 'push'
-        uses: sigstore/cosign-installer@v3
+      - name: Log in to Docker Hub
+        if: env.RELEASE_TAG != ''
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
 
-      - name: Sign image
-        if: github.event_name == 'push'
-        shell: bash
+      - name: Select local or registry exporter
+        id: export
         env:
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/arkret-bridge-${{ matrix.bridge }}
+          HUB: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
-          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          cosign sign --yes "${IMAGE_REPOSITORY}@${IMAGE_DIGEST}"
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            echo "output=type=docker,name=local/$IMAGE:test" >> "$GITHUB_OUTPUT"
+          else
+            names="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE"
+            if [[ -n $RELEASE_TAG ]]; then names="$names,docker.io/$HUB/$IMAGE"; fi
+            echo "output=type=image,\"name=$names\",push-by-digest=true,name-canonical=true,push=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build native image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: image-binaries
+          file: bridges/.ci/Dockerfile.release
+          platforms: linux/${{ matrix.arch }}
+          outputs: ${{ steps.export.outputs.output }}
+          provenance: ${{ github.event_name != 'pull_request' && 'mode=max' || 'false' }}
+          sbom: ${{ github.event_name != 'pull_request' }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+      - name: Smoke test local image
+        if: github.event_name == 'pull_request'
+        run: docker run --rm --pull=never "local/$IMAGE:test" --version
+
+      - name: Record digest
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          mkdir -p "digests/$IMAGE"
+          echo "$DIGEST" > "digests/$IMAGE/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: digests/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: [prepare, image]
+    runs-on: ubuntu-24.04
+    # Re-evaluate floating tags only after acquiring the publication lock.
+    concurrency:
+      group: docker-publish-${{ github.event_name == 'release' || inputs.release_tag != '' }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: actions/download-artifact@v5
+        if: env.RELEASE_TAG != ''
+        with:
+          pattern: release-sbom-*
+          path: sboms
+          merge-multiple: true
+      - name: Attach verified SBOMs
+        if: env.RELEASE_TAG != ''
+        working-directory: sboms
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check ./*.sha256
+          gh release upload "$RELEASE_TAG" ./* --clobber -R "$GITHUB_REPOSITORY"
+      - uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+      - name: Log in to Docker Hub
+        if: env.RELEASE_TAG != ''
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Publish, verify and document manifests
+        env:
+          IMAGES: arkret-bridge-dingtalk arkret-bridge-discord arkret-bridge-feishu arkret-bridge-googlechat arkret-bridge-imessage arkret-bridge-line arkret-bridge-messenger arkret-bridge-qq arkret-bridge-slack arkret-bridge-teams arkret-bridge-telegram arkret-bridge-wechat arkret-bridge-whatsapp arkret-bridge-zulip
+          GH_TOKEN: ${{ github.token }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: bash .ci/publish-images.sh
 
   build:
+    needs: prepare
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -162,6 +272,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           path: arkret-org/bridges
+          ref: ${{ needs.prepare.outputs.sha }}
       - name: Checkout arkret-rust-sdk
         uses: actions/checkout@v6
         with:
