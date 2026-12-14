@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 
-use arkret::{ActorId, AppletId, CommittedEventRef, Did, RealmId};
+use arkret::{AppletId, CommittedEventRef, GhostActorId, RealmId};
+use arkret_wire::GhostId;
 use arkret_bridge_runtime::app::{AppletResolver, ResolvedActor, ResolvedRealm};
 use arkret_bridge_runtime::db::DatabaseManager;
 use arkret_bridge_runtime::{BridgeError, Result, run_blocking};
@@ -323,26 +324,26 @@ impl MessageStore {
         protocol: &str,
         tenant: &str,
         external_user_id: &str,
-        actor_id: &ActorId,
-        actor_did: &Did,
+        actor_id: &GhostActorId,
         creation_ref: &CommittedEventRef,
         display: Option<&str>,
     ) -> Result<()> {
         self.db.block_on(async {
         use schema::user_mappings::dsl;
 
-        if actor_id.as_realm_actor_id().map(|id| &id.realm_id) != Some(realm_id)
+        let ghost = actor_id.realm_ghost_id();
+        if ghost.realm_id != *realm_id
+            || ghost.ghost_id != GhostId::from_event_id(&creation_ref.event_id)
             || creation_ref.stream_ref
                 != (arkret::StreamRef::RealmControl {
                     realm_id: realm_id.clone(),
                 })
-            || actor_id.signing_principal_id() != &arkret::project_did_to_core_id(actor_did)?
         {
             return Err(BridgeError::Database(
-                "Ghost mapping requires its exact Realm identity, DID and creation".to_owned(),
+                "Ghost mapping requires its exact Realm identity and creation".to_owned(),
             ));
         }
-        let actor_key = actor_id.to_string();
+        let actor_key = arkret::canonical::canonical_json_string(actor_id)?;
         let mut conn = self.db.queries();
         let creation = serde_json::to_string(creation_ref)?;
         let inserted = diesel::insert_into(dsl::user_mappings)
@@ -353,7 +354,6 @@ impl MessageStore {
                 tenant,
                 external_user_id,
                 arkret_actor_id: &actor_key,
-                arkret_actor_did: actor_did.as_str(),
                 creation_ref: &creation,
                 display_name: display,
                 created_at: now_ts(),
@@ -373,7 +373,6 @@ impl MessageStore {
                         .filter(dsl::tenant.eq(tenant))
                         .filter(dsl::external_user_id.eq(external_user_id))
                         .filter(dsl::arkret_actor_id.eq(&actor_key))
-                        .filter(dsl::arkret_actor_did.eq(actor_did.as_str()))
                         .filter(dsl::creation_ref.eq(&creation)),
                 )
                 .set(dsl::display_name.eq(display))
@@ -415,14 +414,20 @@ impl MessageStore {
         })
     }
 
-    /// Reverse lookup for ghost resolution: find the user row by stable Arkret actor identity.
-    pub fn user_by_actor(&self, actor_id: &ActorId) -> Result<Option<UserMapping>> {
+    /// Reverse lookup for ghost resolution: find the user row by stable Arkret ghost identity.
+    pub fn user_by_actor(&self, actor_id: &GhostActorId) -> Result<Option<UserMapping>> {
+        let actor_key = arkret::canonical::canonical_json_string(actor_id)?;
+        self.user_by_actor_json(&actor_key)
+    }
+
+    /// Reverse lookup by serialized actor JSON.
+    pub fn user_by_actor_json(&self, actor_json: &str) -> Result<Option<UserMapping>> {
         self.db.block_on(async {
             use schema::user_mappings::dsl;
 
             let mut conn = self.db.queries();
             let row = dsl::user_mappings
-                .filter(dsl::arkret_actor_id.eq(actor_id.to_string()))
+                .filter(dsl::arkret_actor_id.eq(actor_json))
                 .first::<UserMappingRow>(&mut conn)
                 .await
                 .optional()?;
@@ -531,8 +536,7 @@ impl MessageStore {
         protocol: String,
         tenant: String,
         external_user_id: String,
-        actor_id: ActorId,
-        actor_did: Did,
+        actor_id: GhostActorId,
         creation_ref: CommittedEventRef,
         display: Option<String>,
     ) -> Result<()> {
@@ -544,7 +548,6 @@ impl MessageStore {
                 &tenant,
                 &external_user_id,
                 &actor_id,
-                &actor_did,
                 &creation_ref,
                 display.as_deref(),
             )
@@ -574,9 +577,16 @@ impl MessageStore {
 
     pub async fn user_by_actor_async(
         self: Arc<Self>,
-        actor_id: ActorId,
+        actor_id: GhostActorId,
     ) -> Result<Option<UserMapping>> {
         run_blocking(move || self.user_by_actor(&actor_id)).await
+    }
+
+    pub async fn user_by_actor_json_async(
+        self: Arc<Self>,
+        actor_json: String,
+    ) -> Result<Option<UserMapping>> {
+        run_blocking(move || self.user_by_actor_json(&actor_json)).await
     }
 }
 
@@ -686,33 +696,30 @@ mod tests {
         );
     }
 
-    fn identity(realm_seed: u8) -> (AppletId, RealmId, ActorId, Did, CommittedEventRef) {
+    fn identity(seed: u8) -> (AppletId, RealmId, GhostActorId, CommittedEventRef) {
         let applet = AppletId::new("ak:applet:01904100-0000-7000-8000-000000000001").unwrap();
         let realm = RealmId::from_event_id(&arkret::EventId::from_digest(
             arkret::DigestSuite::Sha256,
-            [realm_seed; 32],
-        ));
-        let did = Did::new("did:webvh:z6mkghost:ghost.example").unwrap();
-        let actor = ActorId::realm(arkret::RealmActorId::new(
-            realm.clone(),
-            arkret::project_did_to_core_id(&did).unwrap(),
+            [seed; 32],
         ));
         let creation = CommittedEventRef {
-            event_id: arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [3; 32]),
+            event_id: arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [seed.wrapping_add(10); 32]),
             commit_id: arkret::StreamCommitId::from_digest([4; 32]),
             stream_ref: arkret::StreamRef::RealmControl {
                 realm_id: realm.clone(),
             },
             stream_position: 0,
         };
-        (applet, realm, actor, did, creation)
+        use arkret_wire::RealmGhostId;
+        let actor = GhostActorId::new(RealmGhostId::from_creation(realm.clone(), &creation.event_id));
+        (applet, realm, actor, creation)
     }
 
     #[test]
     fn ghost_mapping_is_realm_scoped_and_immutable() {
         let store = Arc::new(sqlite_store("ghost-realm-isolation").unwrap());
         for seed in [1, 2] {
-            let (applet, realm, actor, did, creation) = identity(seed);
+            let (applet, realm, actor, creation) = identity(seed);
             store
                 .upsert_user(
                     &applet,
@@ -721,7 +728,6 @@ mod tests {
                     "t",
                     "same-user",
                     &actor,
-                    &did,
                     &creation,
                     None,
                 )
@@ -734,7 +740,6 @@ mod tests {
                     "t",
                     "same-user",
                     &actor,
-                    &did,
                     &creation,
                     Some("new name"),
                 )
@@ -750,7 +755,6 @@ mod tests {
                         "t",
                         "same-user",
                         &actor,
-                        &did,
                         &changed,
                         None
                     )
@@ -772,23 +776,22 @@ mod tests {
                         "t",
                         "same-user",
                         &actor,
-                        &did,
                         &creation,
                         None
                     )
                     .is_err()
             );
+            let (_other_app, other_realm, _other_actor, other_creation) = identity(seed + 10);
             assert!(
                 store
                     .upsert_user(
                         &applet,
-                        &realm,
+                        &other_realm,
                         "p",
                         "t",
                         "same-user",
                         &actor,
-                        &Did::new("did:webvh:z6mkother:other.example").unwrap(),
-                        &creation,
+                        &other_creation,
                         None
                     )
                     .is_err()
@@ -800,26 +803,23 @@ mod tests {
                 .unwrap();
             assert_eq!(mapping.arkret_actor_id, actor);
             assert_eq!(mapping.creation_ref, creation);
-            let resolver = MessageResolver { store: reopened };
             assert_eq!(
-                resolver.resolve_actor(&actor.to_string()).unwrap().actor_id,
+                reopened.user_by_actor(&actor).unwrap().unwrap().arkret_actor_id,
                 actor
             );
-            assert!(
-                resolver
-                    .resolve_actor(actor.signing_principal_id().as_str())
-                    .is_none()
-            );
+            let resolver = MessageResolver { store: reopened };
+            let actor_json = arkret::canonical::canonical_json_string(&actor).unwrap();
+            assert!(resolver.resolve_actor(&actor_json).is_none());
         }
     }
 
     #[test]
     fn persisted_creation_cannot_change_realms() {
         let store = sqlite_store("ghost-invalid-creation").unwrap();
-        let (applet, realm, actor, did, creation) = identity(1);
+        let (applet, realm, actor, creation) = identity(1);
         store
             .upsert_user(
-                &applet, &realm, "p", "t", "user", &actor, &did, &creation, None,
+                &applet, &realm, "p", "t", "user", &actor, &creation, None,
             )
             .unwrap();
         store.db.block_on(async {
@@ -827,7 +827,7 @@ mod tests {
             diesel::update(schema::user_mappings::table)
                 .set(
                     schema::user_mappings::creation_ref
-                        .eq(serde_json::to_string(&identity(2).4).unwrap()),
+                        .eq(serde_json::to_string(&identity(2).3).unwrap()),
                 )
                 .execute(&mut conn)
                 .await
@@ -849,28 +849,10 @@ pub(crate) struct MessageResolver {
 }
 
 impl AppletResolver for MessageResolver {
-    fn resolve_actor(&self, actor_id: &str) -> Option<ResolvedActor> {
-        let actor_id: ActorId = serde_json::from_str(actor_id).ok()?;
-        actor_id.as_realm_actor_id()?;
-        let row = match self.store.user_by_actor(&actor_id) {
-            Ok(Some(row)) => row,
-            Ok(None) => return None,
-            Err(_) => {
-                tracing::error!("persisted messaging user mapping failed identity validation");
-                return None;
-            }
-        };
-        Some(ResolvedActor {
-            actor_id: row.arkret_actor_id,
-            display_name: row.display_name,
-            external_ref: Some(arkret::ExternalRef {
-                protocol: row.protocol,
-                external_id: row.external_user_id,
-                instance_id: Some(row.tenant),
-                display_name: None,
-                url: None,
-            }),
-        })
+    fn resolve_actor(&self, _actor_id: &str) -> Option<ResolvedActor> {
+        // Keyless Ghosts use `GhostActorId` (`ak.realm.ghost.create`); runtime
+        // `resolve_actor` probes only carry `ActorId` and fall back in `web.rs`.
+        None
     }
 
     fn resolve_realm(&self, realm_id_or_alias: &str) -> Option<ResolvedRealm> {

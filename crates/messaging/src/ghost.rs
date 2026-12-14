@@ -3,9 +3,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use arkret::{AppletId, Did, DidCoreId, RealmId};
+use arkret::{AppletId, DidCoreId, RealmId};
 use arkret_bridge_runtime::{BridgeError, PreparedGhost, Result};
 use arkret_models_integration::{AppletBridgeErrorClass, GhostExternalTuple};
+use arkret_wire::{GhostActorId, RealmGhostId};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -88,14 +89,15 @@ pub(crate) struct DeleteExternalRef {
     app_message_id: String,
 }
 
-/// Immutable accepted identity; business grants are acquired independently.
+/// Immutable accepted keyless Ghost identity; business delivery uses a
+/// Realm-scoped managed gateway Device.
 pub(crate) struct ProvisionedGhostActor {
-    pub(crate) did: Did,
-    pub(crate) actor_id: arkret::ActorId,
+    pub(crate) actor_id: GhostActorId,
+    pub(crate) realm_ghost_id: RealmGhostId,
     pub(crate) creation_ref: arkret::CommittedEventRef,
 }
 
-/// Local authoring input. The account's identity belongs to its Realm.
+/// Local authoring input. The Ghost identity belongs to its Realm and holds no keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GhostProvisionAuthoringRequest {
     pub applet_id: AppletId,
@@ -105,7 +107,7 @@ pub struct GhostProvisionAuthoringRequest {
     pub display_name: Option<String>,
 }
 
-/// The provider owns independent native DID custody and exact creation replay.
+/// The provider owns preparation of the standing-grant `ak.realm.ghost.create` Event.
 #[async_trait::async_trait]
 pub trait GhostProvisionRequestProvider: Send + Sync {
     async fn author_request(
@@ -182,7 +184,7 @@ pub(crate) async fn provision_ghost_actor(
         Some(request_json) => request_json,
         None => {
             let request = provider.author_request(&authoring_request).await?;
-            let _ = validate_authored_ghost_request(&authoring_request, &request, edge).await?;
+            let _ = validate_authored_ghost_request(&authoring_request, &request)?;
             let request_json = serde_json::to_string(&request).map_err(|error| {
                 BridgeError::App(format!("Ghost provision encode failed: {error}"))
             })?;
@@ -191,103 +193,65 @@ pub(crate) async fn provision_ghost_actor(
                 .await?
         }
     };
-    let request: PreparedGhost = serde_json::from_str(&request_json).map_err(|error| {
+    let prepared: PreparedGhost = serde_json::from_str(&request_json).map_err(|error| {
         BridgeError::Database(format!("stored Ghost creation invalid: {error}"))
     })?;
-    let did = validate_authored_ghost_request(&authoring_request, &request, edge).await?;
-    let (actor_id, creation_ref) = match &request {
-        PreparedGhost::Reuse { existing, .. } => (
-            existing.ghost_actor_id.clone(),
-            existing.creation_ref.clone(),
-        ),
-        PreparedGhost::Create(prepared) => {
-            let payload: arkret::RealmActorCreatePayload =
-                serde_json::from_value(serde_json::to_value(&prepared.create_event.payload)?)?;
-            let outcome = edge.submit_managed_creation(prepared).await?;
-            let arkret::AuthoritySubmitResponseBody::Accepted { commit, .. } = outcome else {
-                return Err(BridgeError::Arkret(
-                    "Ghost creation has not been accepted".into(),
-                ));
-            };
-            (
-                payload.actor_id,
-                arkret::CommittedEventRef {
-                    event_id: prepared.create_event.event_id.clone(),
-                    commit_id: commit.commit_id,
-                    stream_ref: commit.stream_ref,
-                    stream_position: commit.stream_position,
-                },
-            )
-        }
-    };
+    let realm_ghost_id = validate_authored_ghost_request(&authoring_request, &prepared)?;
+    let creation_ref = edge.submit_event_committed(&prepared.create_event).await?;
+    let actor_id = GhostActorId::new(realm_ghost_id.clone());
     Ok(ProvisionedGhostActor {
-        did,
         actor_id,
+        realm_ghost_id,
         creation_ref,
     })
 }
 
-async fn validate_authored_ghost_request(
+fn validate_authored_ghost_request(
     expected: &GhostProvisionAuthoringRequest,
     prepared: &PreparedGhost,
-    edge: &Arc<runtime::ArkretEdge>,
-) -> Result<Did> {
-    let request = match prepared {
-        PreparedGhost::Create(value) => &value.authoring_request,
-        PreparedGhost::Reuse {
-            authoring_request, ..
-        } => authoring_request,
-    };
-    request.validate_bindings()?;
-    let basis = request
-        .basis
-        .ghost()
-        .ok_or_else(|| BridgeError::Arkret("Ghost authoring requires a Ghost basis".into()))?;
-    if basis.applet_id != expected.applet_id
-        || basis.service_id != expected.service_id
-        || basis.effective_scope
-            != (arkret::ScopeRef::Realm {
-                realm_id: expected.realm_id.clone(),
-            })
-        || basis.external_ref != expected.external_ref
-    {
+) -> Result<RealmGhostId> {
+    use arkret_event_draft::EventPayloadExt as _;
+
+    if prepared.realm_id != expected.realm_id {
         return Err(BridgeError::Arkret(
-            "Ghost authoring coordinates differ".into(),
+            "Ghost creation Realm differs from expected coordinates".into(),
         ));
     }
-    match prepared {
-        PreparedGhost::Reuse { existing, .. } => {
-            runtime::managed_actor_authoring::ManagedActorAuthoringService::new(edge.clone())?
-                .reused_ghost_did(request, existing)
-                .await
-        }
-        PreparedGhost::Create(value) => {
-            let payload: arkret::RealmActorCreatePayload =
-                serde_json::from_value(serde_json::to_value(&value.create_event.payload)?)?;
-            payload.validate()?;
-            let external = payload.external_ref.as_ref().ok_or_else(|| {
-                BridgeError::Arkret("Ghost creation omits its external identity".into())
-            })?;
-            if value.create_event.kind != arkret_wire::event_kind_str::REALM_ACTOR_CREATE
-                || payload.applet_id != basis.applet_id
-                || payload.service_id != basis.service_id
-                || payload.creation_scope != basis.effective_scope
-                || payload.actor_id.as_realm_actor_id().map(|id| &id.realm_id)
-                    != Some(&expected.realm_id)
-                || payload.registration_ref != basis.registration_event_ref
-                || payload.creation_authorization_ref != basis.authorization_ref
-                || external.protocol != basis.external_ref.protocol
-                || external.instance_id != basis.external_ref.instance_id
-                || external.external_id != basis.external_ref.external_id
-            {
-                return Err(BridgeError::Arkret(
-                    "Ghost creation is bound to different identity or permission".into(),
-                ));
-            }
-            edge.validate_prepared_creation(value)?;
-            Ok(payload.initial_resolution.did)
-        }
+    prepared.create_event.verify_identity()?;
+    let service_actor = arkret::ActorId::service(expected.service_id.clone());
+    let expected_scope = arkret::ScopeRef::RealmControl {
+        realm_id: expected.realm_id.clone(),
+    };
+    if prepared.create_event.kind != arkret::EventKind::RealmGhostCreate
+        || prepared.create_event.actor_id != service_actor
+        || prepared.create_event.scope_ref != expected_scope
+        || prepared.create_event.executed_by.is_some()
+        || prepared.create_event.applet_id.as_ref() != Some(&expected.applet_id)
+    {
+        return Err(BridgeError::Arkret(
+            "Ghost creation envelope does not match ak.realm.ghost.create".into(),
+        ));
     }
+    let payload = prepared.create_event.event().as_realm_ghost_create()?;
+    payload.validate()?;
+    if payload.applet_id != expected.applet_id
+        || prepared
+            .create_event
+            .authorization_ref
+            .as_ref()
+            .map(|r| r.as_str())
+            != Some(payload.authorization_ref.as_str())
+        || GhostExternalTuple::from(&payload.external_ref) != expected.external_ref
+    {
+        return Err(BridgeError::Arkret(
+            "Ghost creation payload is bound to different Applet, grant, or external identity"
+                .into(),
+        ));
+    }
+    Ok(RealmGhostId::from_creation(
+        expected.realm_id.clone(),
+        prepared.create_event.event_id(),
+    ))
 }
 
 /// Map a `BridgeError` variant to a stable, plaintext-free `error_code` for the

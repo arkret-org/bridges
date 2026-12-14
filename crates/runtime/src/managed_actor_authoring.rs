@@ -1101,54 +1101,8 @@ fn decode_managed_actor_seed(name: &str, encoded: &str) -> Result<[u8; 32]> {
     })
 }
 
-/// Prepare one Realm-scoped Ghost using a signed current governance basis.
-/// The original creation and independent native DID custody remain unchanged
-/// across a later governance handoff.
-impl ManagedActorAuthoringService {
-    /// Match immutable creation and mapping facts retained by this custody owner.
-    pub async fn reused_ghost_did(
-        &self,
-        request: &AppletManagedActorAuthoringRequest,
-        existing: &arkret::ExistingManagedActor,
-    ) -> Result<Did> {
-        let basis = request
-            .basis
-            .ghost()
-            .ok_or_else(|| BridgeError::App("Ghost reuse requires a Ghost basis".into()))?;
-        let original = self.managed_creation(&existing.ghost_actor_id).await?;
-        let event = &original.event;
-        let commit = &original.commit;
-        let payload = crate::managed_authoring::creation_payload(event)?;
-        let expected = arkret::CommittedEventRef {
-            event_id: event.event_id.clone(),
-            commit_id: commit.commit_id.clone(),
-            stream_ref: commit.stream_ref.clone(),
-            stream_position: commit.stream_position,
-        };
-        let external = payload
-            .external_ref
-            .ok_or_else(|| BridgeError::App("reuse target is not a Ghost".into()))?;
-        if payload.applet_id != basis.applet_id
-            || basis.service_id != *self.edge.service_actor_id()
-            || payload.actor_id != existing.ghost_actor_id
-            || expected != existing.creation_ref
-            || existing
-                .ghost_actor_id
-                .as_realm_actor_id()
-                .map(|id| &id.realm_id)
-                != basis.effective_scope.realm_id()
-            || external.protocol != basis.external_ref.protocol
-            || external.instance_id != basis.external_ref.instance_id
-            || external.external_id != basis.external_ref.external_id
-        {
-            return Err(BridgeError::App(
-                "Ghost reuse differs from the original Realm identity and mapping".into(),
-            ));
-        }
-        Ok(payload.initial_resolution.did)
-    }
-}
-
+/// Prepare one keyless Realm-scoped Ghost using `ak.realm.ghost.create`
+/// under the standing Bridge installation Grant.
 impl ManagedActorManagerService {
     pub async fn prepare_ghost(
         &self,
@@ -1170,19 +1124,111 @@ impl ManagedActorManagerService {
 
     pub async fn prepare_ghost_in_scope(
         &self,
-        _applet_id: &AppletId,
+        applet_id: &AppletId,
         scope: &arkret::ScopeRef,
-        _external_ref: &arkret::GhostExternalTuple,
-        _display_name: Option<String>,
+        external_ref: &arkret::GhostExternalTuple,
+        display_name: Option<String>,
     ) -> Result<PreparedGhost> {
-        if !matches!(scope, arkret::ScopeRef::Realm { .. }) {
+        use arkret_models_collaboration::events_payloads::realm::{
+            GhostExternalRef, RealmGhostCreatePayload,
+        };
+        use arkret_models_collaboration::governance::grant_constraint::{
+            CapabilitySubject, GrantConstraintSubkind,
+        };
+
+        let arkret::ScopeRef::Realm { realm_id } = scope else {
             return Err(BridgeError::App(
                 "Ghost creation requires a Realm scope".into(),
             ));
+        };
+        let configured_applet = AppletId::new(self.authoring.config.arkret.applet_id.clone())?;
+        if *applet_id != configured_applet {
+            return Err(BridgeError::App(
+                "Ghost creation targets another Applet".into(),
+            ));
         }
-        Err(BridgeError::App(
-            "ghost_actor_preview is retired under AKP-0931; use ak.realm.ghost.create".into(),
-        ))
+        let service = arkret::ActorId::service(self.authoring.edge.service_actor_id().clone());
+        let operation_id = format!(
+            "ghost-create/{}",
+            canonical_sha256(&(applet_id, realm_id, external_ref))?
+        );
+        if let Some(create_event) = self
+            .authoring
+            .edge
+            .retained_publication(realm_id, &service, &operation_id)
+            .await?
+        {
+            return Ok(PreparedGhost {
+                realm_id: realm_id.clone(),
+                create_event,
+            });
+        }
+        let route = self.authoring.edge.realm_route(realm_id).await?;
+        let list = route.client.effective_grants(realm_id, &service).await?;
+        let mut grants: Vec<_> = list
+            .grants
+            .into_iter()
+            .map(|row| row.grant)
+            .filter(|grant| {
+                matches!(&grant.subject, CapabilitySubject::Actor(subject) if subject == &service)
+                    && grant.realm_id.as_ref() == Some(realm_id)
+                    && grant.resources.as_slice()
+                        == [arkret::WireResourceSelector::realm(realm_id.clone())]
+                    && grant
+                        .actions
+                        .iter()
+                        .any(|action| action == arkret_wire::CapabilityActionId::REALM_GHOST_CREATE)
+                    && grant.constraints.iter().any(|constraint| {
+                        constraint.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority)
+                            && constraint.applet_id.as_ref() == Some(applet_id)
+                            && constraint.executed_by.as_ref() == Some(&service)
+                            && constraint.ghost_external_namespace.as_ref().is_some_and(|ns| {
+                                ns.protocol == external_ref.protocol
+                                    && ns.instance_id == external_ref.instance_id
+                            })
+                    })
+            })
+            .collect();
+        grants.sort_by(|a, b| a.id.cmp(&b.id));
+        let grant = grants.into_iter().next().ok_or_else(|| {
+            BridgeError::App(
+                "no active standing ak.realm.ghost.create Grant covers this namespace".into(),
+            )
+        })?;
+        let resolved_display_name = display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&external_ref.external_id)
+            .to_owned();
+        let payload = RealmGhostCreatePayload {
+            applet_id: applet_id.clone(),
+            authorization_ref: grant.id.clone(),
+            external_ref: GhostExternalRef {
+                protocol: external_ref.protocol.clone(),
+                instance_id: external_ref.instance_id.clone(),
+                external_user_id: external_ref.external_id.clone(),
+            },
+            display_name: resolved_display_name,
+            avatar_blob_ref: None,
+        };
+        payload
+            .validate()
+            .map_err(|error| BridgeError::Arkret(error.to_string()))?;
+        let intent = self
+            .authoring
+            .edge
+            .service_intent::<arkret_wire::event_spec::RealmGhostCreate>(realm_id, payload)?
+            .with_authorization_ref(grant.id.into());
+        let create_event = self
+            .authoring
+            .edge
+            .author_and_sign(realm_id, &operation_id, intent)
+            .await?;
+        Ok(PreparedGhost {
+            realm_id: realm_id.clone(),
+            create_event,
+        })
     }
 }
 
@@ -1310,10 +1356,10 @@ async fn published_history(req: &mut Request, depot: &mut Depot, res: &mut Respo
 #[handler]
 async fn author_managed_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let Ok(state) = depot.get_typed::<ManagerWebState>() else {
-        render_author_error(
+        crate::web::applet_error(
             res,
             StatusCode::INTERNAL_SERVER_ERROR,
-            "authoring_state_missing",
+            arkret_wire::error_codes::ErrorCode::INTERNAL_ERROR,
             "managed actor authoring state is unavailable",
         );
         return;
@@ -1328,11 +1374,11 @@ impl ManagedActorManagerService {
         let body: AppletManagedActorAuthorRequestBody = match req.parse_json().await {
             Ok(body) => body,
             Err(error) => {
-                render_author_error(
+                crate::web::applet_error(
                     res,
                     StatusCode::BAD_REQUEST,
-                    "invalid_author_request",
-                    &format!("invalid managed actor author request: {error}"),
+                    arkret_wire::error_codes::ErrorCode::JSON_INVALID,
+                    format!("invalid managed actor author request: {error}"),
                 );
                 return;
             }
@@ -1342,35 +1388,58 @@ impl ManagedActorManagerService {
                 res.render(Json(AppletManagedActorAuthorResponseBody { create_event }))
             }
             Err(error) => {
-                let status = match &error {
-                    BridgeError::App(message) if message.contains("expired") => StatusCode::GONE,
-                    BridgeError::App(_) | BridgeError::Arkret(_) => StatusCode::BAD_REQUEST,
-                    BridgeError::Config(_) | BridgeError::Database(_) | BridgeError::Runtime(_) => {
-                        StatusCode::INTERNAL_SERVER_ERROR
+                let (status, code) = match &error {
+                    BridgeError::App(message) if message.contains("expired") => (
+                        StatusCode::GONE,
+                        arkret_wire::error_codes::ErrorCode::AUTHORING_REQUEST_EXPIRED,
+                    ),
+                    BridgeError::App(message)
+                        if message.contains("proof is invalid")
+                            || message.contains("in the future") =>
+                    {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            arkret_wire::error_codes::ErrorCode::SIGNATURE_INVALID,
+                        )
                     }
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                    BridgeError::App(message)
+                        if message.contains("outside the request registration epoch")
+                            || message.contains("previous governor")
+                            || message.contains("do not match this Applet service") =>
+                    {
+                        (
+                            StatusCode::FORBIDDEN,
+                            arkret_wire::error_codes::ErrorCode::APPLET_REGISTRATION_UNAUTHORIZED,
+                        )
+                    }
+                    BridgeError::App(message)
+                        if message.contains("conflict")
+                            || message.contains("different frozen") =>
+                    {
+                        (
+                            StatusCode::CONFLICT,
+                            arkret_wire::error_codes::ErrorCode::DUPLICATE_CONFLICT,
+                        )
+                    }
+                    BridgeError::App(_) | BridgeError::Arkret(_) => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        arkret_wire::error_codes::ErrorCode::SCHEMA_VIOLATION,
+                    ),
+                    BridgeError::Config(_) | BridgeError::Database(_) | BridgeError::Runtime(_) => {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            arkret_wire::error_codes::ErrorCode::INTERNAL_ERROR,
+                        )
+                    }
+                    _ => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        arkret_wire::error_codes::ErrorCode::INTERNAL_ERROR,
+                    ),
                 };
-                render_author_error(
-                    res,
-                    status,
-                    "managed_actor_authoring_failed",
-                    &error.to_string(),
-                );
+                crate::web::applet_error(res, status, code, error.to_string());
             }
         }
     }
-}
-
-#[cfg(feature = "web")]
-fn render_author_error(res: &mut Response, status: StatusCode, code: &str, detail: &str) {
-    res.status_code(status);
-    res.render(Json(json!({
-        "type": format!("https://arkret.org/problems/{code}"),
-        "title": "Managed actor authoring failed",
-        "status": status.as_u16(),
-        "detail": detail,
-        "code": code,
-    })));
 }
 
 #[cfg(test)]
@@ -1927,6 +1996,36 @@ mod ghost_bundle_tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[cfg(feature = "web")]
+    #[tokio::test]
+    async fn author_route_renders_registered_problem_details_envelope() {
+        use salvo::test::{ResponseExt, TestClient};
+
+        let router = Router::with_path("_arkret/edge/applet/managed-actors/author")
+            .post(author_managed_actor);
+        let service = salvo::Service::new(router);
+        let mut missing_state = TestClient::post("http://127.0.0.1/_arkret/edge/applet/managed-actors/author")
+            .json(&json!({}))
+            .send(&service)
+            .await;
+        assert_eq!(
+            missing_state.status_code,
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        let content_type = missing_state
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(content_type.contains("application/problem+json"), "{content_type}");
+        let body: Value = missing_state.take_json().await.unwrap();
+        assert_eq!(
+            body["type"],
+            json!("https://arkret.org/problems/internal_error")
         );
     }
 }

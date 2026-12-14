@@ -827,14 +827,33 @@ impl ArkretEdge {
     /// Only a publication already frozen in the durable journal can be sent: an
     /// arbitrary signed Event cannot bypass the authoring boundary.
     pub async fn submit_event(&self, event: &AuthoredEvent) -> Result<String> {
-        self.submit_to_station(event, true).await
+        Ok(self
+            .submit_to_station_committed(event, true)
+            .await?
+            .event_id
+            .to_string())
     }
 
-    async fn submit_to_station(
+    pub async fn submit_event_committed(
+        &self,
+        event: &AuthoredEvent,
+    ) -> Result<arkret::CommittedEventRef> {
+        self.submit_to_station_committed(event, true).await
+    }
+
+    async fn submit_to_station(&self, event: &AuthoredEvent, retry_rejected: bool) -> Result<String> {
+        Ok(self
+            .submit_to_station_committed(event, retry_rejected)
+            .await?
+            .event_id
+            .to_string())
+    }
+
+    async fn submit_to_station_committed(
         &self,
         event: &AuthoredEvent,
         retry_rejected: bool,
-    ) -> Result<String> {
+    ) -> Result<arkret::CommittedEventRef> {
         if !matches!(event.actor_id, ActorId::Service { .. })
             && matches!(
                 event.event().actual_signer(),
@@ -866,7 +885,7 @@ impl ArkretEdge {
         }
         // An accepted publication keeps its exact committed reference forever.
         if let Some(committed) = &original.committed {
-            return Ok(committed.event_id.to_string());
+            return Ok(committed.clone());
         }
         // An explicit retry of a Station-rejected delivery becomes replayable
         // again before transport. Its original bytes stay immutable.
@@ -923,14 +942,14 @@ impl ArkretEdge {
                 .accepted_publication_result(&key, &operation, committed.as_ref())
                 .await?
             {
-                return Ok(accepted.event_id.to_string());
+                return Ok(accepted);
             }
             if !recorded {
                 return Err(BridgeError::Runtime(
                     "Applet outcome persistence contended; retry original".into(),
                 ));
             }
-            return committed.map(|r| r.event_id.to_string()).ok_or_else(|| {
+            return committed.ok_or_else(|| {
                 BridgeError::App(format!(
                     "Applet Event {} rejected: {:?}",
                     event.event_id(),
@@ -985,7 +1004,7 @@ impl ArkretEdge {
             .accepted_publication_result(&key, &operation, committed.as_ref())
             .await?
         {
-            return Ok(accepted.event_id.to_string());
+            return Ok(accepted);
         }
         if !recorded {
             return Err(BridgeError::Runtime(
@@ -993,7 +1012,7 @@ impl ArkretEdge {
             ));
         }
         match committed {
-            Some(committed) => Ok(committed.event_id.to_string()),
+            Some(committed) => Ok(committed),
             None => Err(BridgeError::App(format!(
                 "governance Station rejected publication {}: {}",
                 event.event_id(),
@@ -1076,7 +1095,9 @@ pub struct BridgeAppletHandler {
     service_did: Did,
     trust_domain: arkret::TrustDomainId,
     transport_base_url: String,
+    development_mode: bool,
     service_resolution: Option<arkret::ResolutionCommitment>,
+    supported_operation_bundles: Vec<String>,
     resolver: Option<Arc<dyn AppletResolver>>,
     /// Inbound DID **binding store** (`did-usage-and-verification.md` §6).
     ///
@@ -1107,11 +1128,17 @@ impl BridgeAppletHandler {
             ));
         }
         let service_did = edge.service_did.clone();
+        let mut supported_operation_bundles = vec![
+            arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_SERVICE_RESOLUTION_V1.to_owned(),
+            arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_V1.to_owned(),
+        ];
+        supported_operation_bundles.sort();
         Ok(Self {
             applet_id: edge.applet_id.clone(),
             service_did: service_did.clone(),
             trust_domain: edge.config.arkret.trust_domain.clone(),
             transport_base_url: management_url.to_string(),
+            development_mode: edge.config.arkret.development_mode,
             service_resolution: edge
                 .config
                 .arkret
@@ -1119,9 +1146,17 @@ impl BridgeAppletHandler {
                 .as_ref()
                 .map(|_| crate::service_identity::commitment(&edge.config))
                 .transpose()?,
+            supported_operation_bundles,
             resolver,
             did_authority,
         })
+    }
+
+    pub(crate) fn with_supported_operation_bundles(mut self, mut bundles: Vec<String>) -> Self {
+        bundles.sort();
+        bundles.dedup();
+        self.supported_operation_bundles = bundles;
+        self
     }
 }
 
@@ -1276,17 +1311,24 @@ impl arkret::AppletHandler for BridgeAppletHandler {
     }
 
     fn describe(&self) -> std::result::Result<ServiceDescribe, WireError> {
+        if !self.development_mode && self.service_resolution.is_none() {
+            return Err(WireError::Protocol(
+                "applet service requires authenticated service_resolution when development_mode=false"
+                    .to_owned(),
+            ));
+        }
         let service_kind = arkret::ServiceKind::AppletService;
         let mut description = ServiceDescribe::development(
             self.service_did.clone(),
             self.trust_domain.clone(),
             service_kind,
-            Vec::new(),
+            self.supported_operation_bundles.clone(),
             vec![TransportBinding::HttpJson {
                 base_url: self.transport_base_url.clone(),
                 extension_profile_required: (),
             }],
         );
+        description.development_mode = self.development_mode;
         if let Some(resolution) = &self.service_resolution {
             description.service_resolution = resolution.clone();
         }
@@ -1438,7 +1480,10 @@ mod tests {
 
     #[test]
     fn development_descriptor_does_not_claim_unimplemented_applet_profile() {
-        let edge = test_edge(Arc::new(MemoryAuthoringStore::default()));
+        let mut edge = test_edge(Arc::new(MemoryAuthoringStore::default()));
+        let mut config = (*edge.config).clone();
+        config.arkret.development_mode = true;
+        edge.config = Arc::new(config);
         let handler = BridgeAppletHandler::new(
             &edge,
             None,
@@ -1447,8 +1492,24 @@ mod tests {
         .unwrap();
         let description = arkret::AppletHandler::describe(&handler).unwrap();
         description.validate().unwrap();
+        assert!(description.development_mode);
         assert!(description.supported_profiles.is_empty());
         assert_eq!(description.service_kind, arkret::ServiceKind::AppletService);
+    }
+
+    #[test]
+    fn production_descriptor_requires_service_resolution() {
+        let edge = test_edge(Arc::new(MemoryAuthoringStore::default()));
+        let handler = BridgeAppletHandler::new(
+            &edge,
+            None,
+            Arc::new(DidAuthority::new(edge.config.arkret.trust_domain.clone()).unwrap()),
+        )
+        .unwrap();
+        let error = arkret::AppletHandler::describe(&handler)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("service_resolution"), "{error}");
     }
 
     #[cfg(feature = "managed-authoring")]

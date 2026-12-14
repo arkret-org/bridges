@@ -153,6 +153,11 @@ pub struct ArkretConfig {
     /// the Service through a separately configured identity host.
     #[serde(default)]
     pub service_resolution: Option<arkret::AuthenticatedServiceResolution>,
+    /// Explicitly opt into development mode (`ServiceDescribe.development_mode=true`).
+    /// Defaults to `false` so production deployments fail closed without
+    /// authenticated `service_resolution`.
+    #[serde(default)]
+    pub development_mode: bool,
     /// Trust domain advertised by the applet service description.
     pub trust_domain: arkret::TrustDomainId,
     /// This bridge's applet id (`ak:applet:<uuidv7>`).
@@ -346,6 +351,7 @@ impl fmt::Debug for ArkretConfig {
         f.debug_struct("ArkretConfig")
             .field("server_url", &self.server_url)
             .field("service_did", &self.service_did)
+            .field("development_mode", &self.development_mode)
             .field("trust_domain", &self.trust_domain)
             .field("applet_id", &self.applet_id)
             .field("signing_key_seed_hex", &"<redacted>")

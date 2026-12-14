@@ -186,11 +186,14 @@ pub async fn serve(
         .push(applet);
     #[cfg(feature = "managed-authoring")]
     {
-        admin_router = admin_router.push(managed_applet_router(ctx.edge.clone())?);
+        admin_router = admin_router.push(crate::web::managed_applet_router_with_bundles(
+            ctx.edge.clone(),
+            true,
+        )?);
     }
     #[cfg(not(feature = "managed-authoring"))]
     {
-        admin_router = admin_router.push(service_description_router(&ctx.edge)?);
+        admin_router = admin_router.push(service_description_router(&ctx.edge, true)?);
     }
     if let Some(internal) = internal {
         admin_router = admin_router.push(internal);
@@ -497,16 +500,23 @@ struct ConfigurationWebState {
     did_authority: Arc<DidAuthority>,
 }
 
-fn service_description_router(edge: &crate::ArkretEdge) -> Result<Router> {
+fn service_description_router(
+    edge: &crate::ArkretEdge,
+    advertise_applet_bundle: bool,
+) -> Result<Router> {
     let identity = crate::service_identity::router(edge.config())?;
     let authority = Arc::new(DidAuthority::new(
         edge.config().arkret.trust_domain.clone(),
     )?);
-    let mut description = BridgeAppletHandler::new(edge, None, authority)?.describe()?;
-    description.supported_operation_bundles.push(
+    let mut bundles = vec![
         arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_SERVICE_RESOLUTION_V1.to_owned(),
-    );
-    description.supported_operation_bundles.sort();
+    ];
+    if advertise_applet_bundle {
+        bundles.push(arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_V1.to_owned());
+    }
+    let description = BridgeAppletHandler::new(edge, None, authority)?
+        .with_supported_operation_bundles(bundles)
+        .describe()?;
     description.validate()?;
     Ok(Router::new().push(identity).push(
         Router::with_path("_arkret/describe")
@@ -519,7 +529,21 @@ fn service_description_router(edge: &crate::ArkretEdge) -> Result<Router> {
 }
 
 #[handler]
-async fn service_describe(depot: &mut Depot, res: &mut Response) {
+async fn service_describe(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    if let Some(requested_kind) = req.query::<String>("service_kind")
+        && requested_kind != arkret::ServiceKind::AppletService.as_str()
+    {
+        applet_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            arkret_wire::error_codes::ErrorCode::PARAM_INVALID,
+            format!(
+                "service_kind `{requested_kind}` is not served by {}",
+                arkret::ServiceKind::AppletService.as_str()
+            ),
+        );
+        return;
+    }
     match depot.get_typed::<arkret_models_discovery::ServiceDescribe>() {
         Ok(description) => res.render(Json(description.clone())),
         Err(_) => internal_error(res, "Applet service description is unavailable"),
@@ -530,10 +554,18 @@ async fn service_describe(depot: &mut Depot, res: &mut Response) {
 /// hosts. Reverse proxies must expose its native DID publication paths too.
 #[cfg(feature = "managed-authoring")]
 pub fn managed_applet_router(edge: Arc<crate::ArkretEdge>) -> Result<Router> {
+    managed_applet_router_with_bundles(edge, false)
+}
+
+#[cfg(feature = "managed-authoring")]
+pub(crate) fn managed_applet_router_with_bundles(
+    edge: Arc<crate::ArkretEdge>,
+    advertise_applet_bundle: bool,
+) -> Result<Router> {
     let manager = Arc::new(
         crate::managed_actor_authoring::ManagedActorManagerService::open_deployment(edge.clone())?,
     );
-    managed_applet_router_with_manager(edge, manager)
+    managed_applet_router_with_manager_and_bundles(edge, manager, advertise_applet_bundle)
 }
 
 #[cfg(feature = "managed-authoring")]
@@ -541,7 +573,16 @@ pub fn managed_applet_router_with_manager(
     edge: Arc<crate::ArkretEdge>,
     author: Arc<crate::managed_actor_authoring::ManagedActorManagerService>,
 ) -> Result<Router> {
-    let description = service_description_router(&edge)?;
+    managed_applet_router_with_manager_and_bundles(edge, author, false)
+}
+
+#[cfg(feature = "managed-authoring")]
+fn managed_applet_router_with_manager_and_bundles(
+    edge: Arc<crate::ArkretEdge>,
+    author: Arc<crate::managed_actor_authoring::ManagedActorManagerService>,
+    advertise_applet_bundle: bool,
+) -> Result<Router> {
+    let description = service_description_router(&edge, advertise_applet_bundle)?;
     let completion = managed_completion_router(edge.clone())?;
     author.require_edge(&edge)?;
     let maintenance = author.start_maintenance()?;
@@ -603,7 +644,11 @@ pub fn managed_applet_host_router_with_manager(
         did_authority.clone(),
     )?);
     Ok(Router::new()
-        .push(managed_applet_router_with_manager(edge.clone(), manager)?)
+        .push(managed_applet_router_with_manager_and_bundles(
+            edge.clone(),
+            manager,
+            true,
+        )?)
         .push(applet_router(AppletWebState {
             edge,
             handler,
@@ -1614,20 +1659,7 @@ mod tests {
     #[tokio::test]
     async fn removed_applet_paths_do_not_select_or_dispatch() {
         let service = salvo::Service::new(applet_routes());
-        for (path, operation) in [
-            (
-                "third-party/users",
-                ServiceOperationId::EDGE_APPLET_GHOST_READ_RESOLVE_V1,
-            ),
-            (
-                "third_party/users",
-                ServiceOperationId::EDGE_APPLET_GHOST_READ_RESOLVE_V1,
-            ),
-            (
-                "third_party/locations",
-                ServiceOperationId::EDGE_APPLET_THIRD_PARTY_LOCATIONS_READ_LIST_V1,
-            ),
-        ] {
+        for path in ["third-party/users", "third_party/users", "third_party/locations"] {
             let response =
                 TestClient::get(format!("https://applet.example/_arkret/edge/applet/{path}"))
                     .send(&service)
@@ -1755,5 +1787,82 @@ mod tests {
         );
         let body: Value = response.take_json().await.expect("json body");
         assert_eq!(body["invalidated_bindings"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn service_describe_validates_service_kind_and_advertises_applet_bundle() {
+        let now = chrono::Utc::now();
+        let identity =
+            arkret_test_kit::service_identity::ServiceIdentityFixture::webvh_applet_service(
+                &"https://applet.example/".parse().unwrap(),
+                802,
+                [0x22; 32],
+                "key-1",
+                now - chrono::Duration::minutes(1),
+                now,
+            )
+            .unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "bridge": {"bridge_id": "web-describe-test"},
+            "arkret": {
+                "server_url": "https://station.example",
+                "applet_base_url": "https://applet.example",
+                "development_mode": false,
+                "service_did": identity.resolution.normalized_did_document.id,
+                "trust_domain": "ak:trust_domain:station.example",
+                "applet_id": "ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbb",
+                "signing_key_seed_hex": "22".repeat(32),
+                "verification_method_fragment": "#key-1",
+                "trusted_server_did": "did:webvh:zstationscid:station.example",
+                "applet_namespaces": {"realms": [], "handles": []},
+                "managed_actor_authoring": {
+                    "principal_endpoint": "https://applet.example/actors/test",
+                    "key_encryption_key_hex": "33".repeat(32)
+                }
+            }
+        }))
+        .unwrap();
+        config.arkret.service_resolution = Some(identity.resolution);
+        let db_path = std::env::temp_dir().join(format!(
+            "arkret-web-describe-{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let store: Arc<dyn crate::AuthoringStore> =
+            Arc::new(crate::FileAuthoringStore::new(db_path).unwrap());
+        let edge = crate::ArkretEdge::new(Arc::new(config), store).unwrap();
+        let router = service_description_router(&edge, true).unwrap();
+        let service = salvo::Service::new(router);
+
+        let mut ok_res = TestClient::get("http://127.0.0.1/_arkret/describe?service_kind=applet_service")
+            .send(&service)
+            .await;
+        assert_eq!(ok_res.status_code, Some(StatusCode::OK));
+        let ok_body: Value = ok_res.take_json().await.unwrap();
+        assert!(
+            ok_body["supported_operation_bundles"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(
+                    arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_V1
+                ))
+        );
+
+        let mut bad_res = TestClient::get("http://127.0.0.1/_arkret/describe?service_kind=station")
+            .send(&service)
+            .await;
+        assert_eq!(bad_res.status_code, Some(StatusCode::BAD_REQUEST));
+        let content_type = bad_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(content_type.contains("application/problem+json"), "{content_type}");
+        let bad_body: Value = bad_res.take_json().await.unwrap();
+        assert_eq!(
+            bad_body["type"],
+            json!("https://arkret.org/problems/param_invalid")
+        );
     }
 }

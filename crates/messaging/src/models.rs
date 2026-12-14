@@ -1,6 +1,7 @@
 //! Diesel row models for the messaging helper layer.
 
-use arkret::{ActorId, AppletId, CommittedEventRef, Did, RealmId};
+use arkret::{AppletId, CommittedEventRef, RealmId};
+use arkret_wire::{GhostActorId, GhostId, RealmGhostId};
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -61,15 +62,20 @@ pub struct UserMapping {
     pub protocol: String,
     pub tenant: String,
     pub external_user_id: String,
-    pub arkret_actor_id: ActorId,
-    pub arkret_actor_did: Did,
+    pub arkret_actor_id: GhostActorId,
     pub creation_ref: CommittedEventRef,
     pub display_name: Option<String>,
     pub created_at: i64,
 }
 
-/// Raw persistence boundary. Both actor identity columns are validated into
-/// [`UserMapping`] immediately after Diesel reads the row.
+impl UserMapping {
+    pub fn realm_ghost_id(&self) -> &RealmGhostId {
+        self.arkret_actor_id.realm_ghost_id()
+    }
+}
+
+/// Raw persistence boundary. Ghost identity and creation coordinates are
+/// validated into [`UserMapping`] immediately after Diesel reads the row.
 #[derive(Debug, Clone, Queryable, Selectable)]
 #[diesel(table_name = user_mappings)]
 pub(crate) struct UserMappingRow {
@@ -80,7 +86,6 @@ pub(crate) struct UserMappingRow {
     tenant: String,
     external_user_id: String,
     arkret_actor_id: String,
-    arkret_actor_did: String,
     creation_ref: String,
     display_name: Option<String>,
     created_at: i64,
@@ -90,20 +95,20 @@ impl TryFrom<UserMappingRow> for UserMapping {
     type Error = arkret_bridge_runtime::BridgeError;
 
     fn try_from(row: UserMappingRow) -> Result<Self, Self::Error> {
-        let actor_id: ActorId = serde_json::from_str(&row.arkret_actor_id)?;
-        let actor_did = Did::new(row.arkret_actor_did)?;
+        let ghost_actor_id: GhostActorId = serde_json::from_str(&row.arkret_actor_id)?;
         let applet_id = AppletId::new(row.applet_id)?;
         let realm_id = RealmId::new(row.realm_id)?;
         let creation_ref: CommittedEventRef = serde_json::from_str(&row.creation_ref)?;
-        if actor_id.as_realm_actor_id().map(|id| &id.realm_id) != Some(&realm_id)
+        let ghost = ghost_actor_id.realm_ghost_id();
+        if ghost.realm_id != realm_id
+            || ghost.ghost_id != GhostId::from_event_id(&creation_ref.event_id)
             || creation_ref.stream_ref
                 != (arkret::StreamRef::RealmControl {
                     realm_id: realm_id.clone(),
                 })
-            || actor_id.signing_principal_id() != &arkret::project_did_to_core_id(&actor_did)?
         {
             return Err(arkret_bridge_runtime::BridgeError::Database(
-                "stored Ghost identity or creation belongs to another Realm or DID".to_owned(),
+                "stored Ghost identity or creation belongs to another Realm or Event".to_owned(),
             ));
         }
         Ok(Self {
@@ -113,8 +118,7 @@ impl TryFrom<UserMappingRow> for UserMapping {
             protocol: row.protocol,
             tenant: row.tenant,
             external_user_id: row.external_user_id,
-            arkret_actor_id: actor_id,
-            arkret_actor_did: actor_did,
+            arkret_actor_id: ghost_actor_id,
             creation_ref,
             display_name: row.display_name,
             created_at: row.created_at,
@@ -131,7 +135,6 @@ pub struct NewUserMapping<'a> {
     pub tenant: &'a str,
     pub external_user_id: &'a str,
     pub arkret_actor_id: &'a str,
-    pub arkret_actor_did: &'a str,
     pub creation_ref: &'a str,
     pub display_name: Option<&'a str>,
     pub created_at: i64,

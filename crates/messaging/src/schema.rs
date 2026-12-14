@@ -29,7 +29,7 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// External protocol/user <-> Arkret actor DID mapping.
+    /// External protocol/user <-> keyless Arkret Ghost actor mapping.
     user_mappings (id) {
         id -> BigInt,
         applet_id -> Text,
@@ -38,7 +38,6 @@ diesel::table! {
         tenant -> Text,
         external_user_id -> Text,
         arkret_actor_id -> Text,
-        arkret_actor_did -> Text,
         creation_ref -> Text,
         display_name -> Nullable<Text>,
         created_at -> BigInt,

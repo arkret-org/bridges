@@ -19,12 +19,9 @@ pub struct PreparedManagedActor {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub enum PreparedGhost {
-    Create(Box<PreparedManagedActor>),
-    Reuse {
-        authoring_request: Box<AppletManagedActorAuthoringRequest>,
-        existing: Box<arkret::ExistingManagedActor>,
-    },
+pub struct PreparedGhost {
+    pub realm_id: arkret::RealmId,
+    pub create_event: arkret::AuthoredEvent,
 }
 
 #[derive(Clone, Debug)]

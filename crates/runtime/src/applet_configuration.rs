@@ -553,6 +553,7 @@ mod tests {
             "arkret": {
                 "server_url": "https://station.example",
                 "applet_base_url": "https://applet.example",
+                "development_mode": true,
                 "service_did": "did:webvh:zservicescid:applet.example",
                 "trust_domain": "ak:trust_domain:station.example",
                 "applet_id": "ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbb",

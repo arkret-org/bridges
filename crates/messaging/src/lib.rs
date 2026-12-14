@@ -692,7 +692,6 @@ impl MessageContext {
                                     tenant.clone(),
                                     external_actor_id.clone(),
                                     provisioned.actor_id.clone(),
-                                    provisioned.did.clone(),
                                     provisioned.creation_ref.clone(),
                                     Some(external_actor_id.clone()),
                                 )
@@ -714,16 +713,23 @@ impl MessageContext {
                                 })?
                         }
                     };
-                    let actor = &mapping.arkret_actor_id;
+                    let _ghost = &mapping.arkret_actor_id;
+                    let realm = arkret::RealmId::new(realm_for_submit.clone())?;
+                    let gateway_actor = managed_devices
+                        .local_actor_for_realm(&realm)
+                        .await?
+                        .ok_or_else(|| {
+                            BridgeError::App(
+                                "gateway delivery is waiting for an accepted Realm actor".into(),
+                            )
+                        })?;
                     let payload =
                         redaction_payload_for_app_delete(&target_event_id, delete.reason)?
                             .expect("delete reason was checked before queue submission");
                     let event_id = managed_devices
                         .submit_redaction(
-                            actor,
-                            &arkret::ScopeRef::Realm {
-                                realm_id: arkret::RealmId::new(realm_for_submit.clone())?,
-                            },
+                            &gateway_actor,
+                            &arkret::ScopeRef::Realm { realm_id: realm },
                             payload,
                             external_ref_for_delete(&config, &delete),
                         )
@@ -841,7 +847,6 @@ impl MessageContext {
                                     tenant.clone(),
                                     external_user_id.clone(),
                                     provisioned.actor_id.clone(),
-                                    provisioned.did.clone(),
                                     provisioned.creation_ref.clone(),
                                     Some(external_user_id.clone()),
                                 )
@@ -863,23 +868,30 @@ impl MessageContext {
                                 })?
                         }
                     };
-                    let actor = &mapping.arkret_actor_id;
+                    let _ghost = &mapping.arkret_actor_id;
+                    let realm = arkret::RealmId::new(realm_for_submit.clone())?;
+                    let gateway_actor = managed_devices
+                        .local_actor_for_realm(&realm)
+                        .await?
+                        .ok_or_else(|| {
+                            BridgeError::App(
+                                "gateway delivery is waiting for an accepted Realm actor".into(),
+                            )
+                        })?;
                     // Resolve custody first: first contact must not depend on
                     // a Service identity being able to read native history.
                     let strand_id = self
                         .ensure_portal_strand_for_actor(
                             &msg.app_channel,
                             &realm_for_submit,
-                            Some(actor),
+                            Some(&gateway_actor),
                         )
                         .await?;
-                    let scope = arkret::ScopeRef::Realm {
-                        realm_id: arkret::RealmId::new(realm_for_submit.clone())?,
-                    };
+                    let scope = arkret::ScopeRef::Realm { realm_id: realm };
                     let (content, blob_refs) = if let Some((bytes, mime, filename)) = media {
                         let descriptor = managed_devices
                             .upload_attachment(
-                                actor,
+                                &gateway_actor,
                                 &scope,
                                 &serde_json::to_string(&external_ref)?,
                                 &bytes,
@@ -908,10 +920,8 @@ impl MessageContext {
                         content::build_message_create_payload(&strand_id, content, blob_refs)?;
                     let event_id = managed_devices
                         .submit_message(
-                            actor,
-                            &arkret::ScopeRef::Realm {
-                                realm_id: arkret::RealmId::new(realm_for_submit.clone())?,
-                            },
+                            &gateway_actor,
+                            &scope,
                             payload,
                             external_ref,
                         )
@@ -1315,7 +1325,8 @@ async fn sender_display_for_event(
     executed_by: Option<arkret::ActorId>,
 ) -> Result<String> {
     let actor_id_text = actor_id.to_string();
-    let mut display = match store.user_by_actor_async(actor_id.clone()).await? {
+    let actor_json = arkret::canonical::canonical_json_string(&actor_id)?;
+    let mut display = match store.user_by_actor_json_async(actor_json).await? {
         Some(row) => row
             .display_name
             .filter(|name| !name.trim().is_empty())

@@ -3,7 +3,9 @@ use arkret::{
     CommittedEventRef, Hash, RealmActorDeviceRevocationState, RealmActorMaterial,
     RealmActorMaterialRequestBody, RealmActorMaterialResponseBody, RealmActorRequestStatus,
 };
-use arkret_models_collaboration::events_payloads::DeviceRevokePayload;
+use arkret_models_collaboration::events_payloads::{
+    DeviceOrPrincipalRef, DeviceRevocationReason, DeviceRevokePayload,
+};
 
 use super::*;
 
@@ -208,12 +210,21 @@ impl ManagedDeviceRuntime {
                 ));
             }
             let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
-            let payload: DeviceRevokePayload = serde_json::from_value(serde_json::json!({
-                "device_id":device.device_id,
-                "revoked_by":device.actor_id.signing_principal_id(),
-                "revoked_at":at,
-                "reason":reason,
-            }))?;
+            let revocation_reason = DeviceRevocationReason::new(
+                reason
+                    .as_deref()
+                    .ok_or_else(|| invalid("device revocation reason is required"))?,
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+            let payload = DeviceRevokePayload {
+                device_id: device.device_id.clone(),
+                revoked_by: DeviceOrPrincipalRef::Principal(
+                    device.actor_id.signing_principal_id().clone(),
+                ),
+                revoked_at: at,
+                reason: revocation_reason,
+                proof: None,
+            };
             let intent = TypedEventDraft::<event_spec::DeviceRevoke>::new(
                 ScopeRef::RealmControl {
                     realm_id: device.effective_scope.require_realm_id()?.clone(),

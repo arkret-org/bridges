@@ -24,7 +24,6 @@ CREATE TABLE IF NOT EXISTS user_mappings (
     tenant TEXT NOT NULL,
     external_user_id TEXT NOT NULL,
     arkret_actor_id TEXT NOT NULL UNIQUE,
-    arkret_actor_did TEXT NOT NULL,
     creation_ref TEXT NOT NULL,
     display_name TEXT,
     created_at BIGINT NOT NULL,
