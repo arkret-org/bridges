@@ -81,7 +81,10 @@ impl ManagedDeviceRuntime {
                 "Device reader must be rebuilt for the current governance tenure",
             ));
         }
-        let description = device.client().describe().await?;
+        let description = device
+            .client()
+            .describe_for_role(arkret::ServiceKind::Station)
+            .await?;
         let binding =
             OwnStationDeviceBinding::from_description(device.client().base_url(), &description)?;
         let (_, _, record) = self.accepted_device_record(device).await?;
