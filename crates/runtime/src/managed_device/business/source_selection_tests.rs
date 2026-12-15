@@ -65,3 +65,86 @@ fn terminal_parent_requires_one_exact_registered_scope_resource() {
     assert!(!parent_scope_candidate(&narrowed, &realm_scope));
     assert!(!parent_scope_candidate(&fixture, &realm_scope));
 }
+
+#[test]
+fn realm_self_join_payload_binds_realm_id_and_rejects_mismatched_scope() {
+    let realm = arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
+        arkret_canonical::DigestSuite::Sha256,
+        [71; 32],
+    ));
+    let other_realm = arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
+        arkret_canonical::DigestSuite::Sha256,
+        [72; 32],
+    ));
+    let did = arkret::Did::new("did:webvh:zRealmActorFixture:realm.example").unwrap();
+    let principal = arkret::project_did_to_core_id(&did).unwrap();
+    let device = arkret::DeviceId::new("ak:device:0196419b-0000-7000-8000-000000000007").unwrap();
+    let method = arkret::DidUrl::new(format!("{did}#{device}")).unwrap();
+    let actor = ActorId::realm(arkret::RealmActorId::new(realm.clone(), principal));
+    let payload = arkret::MembershipPayload::join_realm(realm.clone(), actor.clone());
+    let draft = TypedEventDraft::<event_spec::MemberState>::new(
+        ScopeRef::Realm {
+            realm_id: realm.clone(),
+        },
+        actor.clone(),
+        payload.clone(),
+    )
+    .unwrap();
+    let mut authored = draft
+        .author_with_digest_suite(Utc::now(), crate::PRODUCER_DIGEST_SUITE)
+        .unwrap();
+    let signer = arkret::signatures::Ed25519PayloadSigner::new(
+        ed25519_dalek::SigningKey::from_bytes(&[73; 32]),
+        did,
+        method,
+    );
+    let created_at = authored.created_at;
+    arkret::signatures::sign_event(
+        &mut authored,
+        &signer,
+        arkret::signatures::SignEventOptions::new().with_created_at(created_at),
+    )
+    .unwrap();
+    arkret_event_draft::validate_event_for_submit(authored.event()).unwrap();
+    assert_eq!(
+        authored.event().payload.get("realm_id"),
+        Some(&serde_json::json!(realm))
+    );
+
+    // Non-Realm scopes and cross-Realm actors are rejected before signing.
+    assert!(
+        TypedEventDraft::<event_spec::MemberState>::new(
+            ScopeRef::RealmControl {
+                realm_id: realm.clone(),
+            },
+            actor.clone(),
+            payload.clone(),
+        )
+        .is_err()
+    );
+    assert!(
+        TypedEventDraft::<event_spec::MemberState>::new(
+            ScopeRef::Realm {
+                realm_id: other_realm,
+            },
+            actor.clone(),
+            payload,
+        )
+        .is_err()
+    );
+
+    // Even a freshly signed raw legacy event missing `realm_id` fails `validate_event_for_submit`.
+    let mut legacy_raw = authored.event().clone();
+    legacy_raw.producer_proof = None;
+    legacy_raw.payload.remove("realm_id");
+    let mut legacy_authored =
+        arkret::AuthoredEvent::finalize_with_digest_suite(legacy_raw, crate::PRODUCER_DIGEST_SUITE)
+            .unwrap();
+    arkret::signatures::sign_event(
+        &mut legacy_authored,
+        &signer,
+        arkret::signatures::SignEventOptions::new().with_created_at(created_at),
+    )
+    .unwrap();
+    assert!(arkret_event_draft::validate_event_for_submit(legacy_authored.event()).is_err());
+}

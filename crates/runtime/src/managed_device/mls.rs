@@ -111,7 +111,6 @@ fn validate_publication(
     let p = payload(record)?;
     let method = format!("{}#{}", record.principal_did, p.device_id);
     if request.actor_id != record.plan.actor_id.clone()
-        || request.principal_id != *record.plan.actor_id.signing_principal_id()
         || request.device_id.as_ref() != Some(&p.device_id)
         || request.agent_verification_method.is_some()
         || request.agent_key_authorize_event_id.is_some()

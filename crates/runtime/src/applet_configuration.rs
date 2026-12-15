@@ -164,9 +164,9 @@ impl AppletConfigurationService {
                     if record.preview.is_none() {
                         let preview = route
                             .client
-                            .applet_bot_preview(
+                            .applet_bot_prepare(
                                 &record.intent.applet_id,
-                                &arkret::AppletBotPreviewRequestBody {
+                                &arkret::AppletBotPrepareRequestBody {
                                     effective_scope: record.intent.effective_scope.clone(),
                                     service_id: record.intent.service_id.clone(),
                                     request_id: record.preview_request_id()?,
@@ -256,9 +256,7 @@ impl AppletConfigurationService {
     ) -> Result<()> {
         let intent = &record.intent;
         preview.validate_bindings()?;
-        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &preview.basis else {
-            return Err(invalid("configuration preview is not a Bot request"));
-        };
+        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &preview.basis;
         let Selection::NewBot { display_name } = &intent.selection else {
             return Err(invalid("existing identity must not enter authoring"));
         };

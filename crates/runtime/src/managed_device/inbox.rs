@@ -558,10 +558,9 @@ impl ManagedDeviceRuntime {
         for (id, request) in pending {
             let outcome = device.client().keypackages_consume(&request).await?;
             let receipt = &outcome.consume_receipt;
-            if receipt.claim_id != request.claim_id
-                || receipt.request_digest.as_str() != canonical_sha256(&request)?
+            if receipt.request_digest.as_str() != canonical_sha256(&request)?
                 || canonical_json_bytes(&receipt.recipient_durable_receipt)?
-                    != canonical_json_bytes(&request.recipient_durable_receipt)?
+                    != canonical_json_bytes(&request)?
             {
                 return Err(invalid(
                     "consume receipt differs from the exact durable request",

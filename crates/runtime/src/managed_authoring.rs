@@ -89,7 +89,6 @@ fn encoded<T: Serialize>(value: &T) -> Result<String> {
 pub(crate) fn authoring_scope(request: &AppletManagedActorAuthoringRequest) -> &ScopeRef {
     match &request.basis {
         arkret::AppletManagedActorAuthoringBasis::ProvisionBot(b) => &b.effective_scope,
-        arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(b) => &b.effective_scope,
     }
 }
 
@@ -205,26 +204,6 @@ impl AuthoringJournal {
                     || payload.actor_role != arkret::RealmActorCreatePayloadActorRole::Bot
                 {
                     return Err(invalid("Bot preparation differs from its request"));
-                }
-                (
-                    &b.applet_id,
-                    &b.effective_scope,
-                    &b.registration_event_ref,
-                    &b.authorization_ref,
-                    &b.registration_epoch_evidence,
-                )
-            }
-            arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(b) => {
-                let external = payload
-                    .external_ref
-                    .as_ref()
-                    .ok_or_else(|| invalid("Ghost external mapping missing"))?;
-                if b.existing_managed_actor.is_some()
-                    || external.protocol != b.external_ref.protocol
-                    || external.instance_id != b.external_ref.instance_id
-                    || external.external_id != b.external_ref.external_id
-                {
-                    return Err(invalid("Ghost preparation differs from its mapping"));
                 }
                 (
                     &b.applet_id,

@@ -481,13 +481,6 @@ impl ManagedActorAuthoringService {
                 &basis.registration_epoch_evidence,
                 AppletManagedActorPurpose::ProvisionBot,
             ),
-            arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(basis) => (
-                &basis.applet_id,
-                &basis.service_id,
-                &basis.target_station_id,
-                &basis.registration_epoch_evidence,
-                AppletManagedActorPurpose::ProvisionGhost,
-            ),
         };
         let configured_applet_id = AppletId::new(self.config.arkret.applet_id.clone())?;
         if *applet_id != configured_applet_id
@@ -893,20 +886,14 @@ impl ManagedActorAuthoringService {
             .await?
             .ok_or_else(|| BridgeError::Database("authoring identity disappeared".into()))?;
         let controller = self.decode_original_controller(&subject, &record, identity)?;
-        let (applet, role, registration, grant, request_id, external) = match &request.basis {
+        let (applet, role, registration, grant, request_id) = match &request.basis {
             arkret::AppletManagedActorAuthoringBasis::ProvisionBot(b) => (
                 b.applet_id.clone(),
                 arkret::RealmActorCreationTranscriptActorRole::Bot,
                 b.registration_event_ref.clone(),
                 b.authorization_ref.clone(),
                 b.request_id.clone(),
-                None,
             ),
-            arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(_) => {
-                return Err(BridgeError::App(
-                    "Ghost provisioning via realm_actor is retired under AKP-0931; use ak.realm.ghost.create".into(),
-                ));
-            }
         };
         let realm = crate::managed_authoring::authoring_scope(request)
             .realm_id()
@@ -933,7 +920,6 @@ impl ManagedActorAuthoringService {
             method_history_evidence: identity.method_history_evidence.clone().try_into()?,
             control_method_kid: method.clone(),
             expires_at: request.expires_at,
-            external_ref: external,
             recovery: arkret::RealmActorCreationTranscriptRecovery {
                 kind: arkret::RealmActorCreationTranscriptRecoveryKind::ManagerNative,
                 enabled: true,
@@ -967,7 +953,6 @@ impl ManagedActorAuthoringService {
             method_history_evidence: transcript.method_history_evidence,
             control_method_kid: transcript.control_method_kid,
             expires_at: transcript.expires_at,
-            external_ref: transcript.external_ref,
             control_signature,
             recovery: arkret::RealmActorCreatePayloadRecovery {
                 kind: arkret::RealmActorCreatePayloadRecoveryKind::ManagerNative,
@@ -1179,13 +1164,17 @@ impl ManagedActorManagerService {
                         .iter()
                         .any(|action| action == arkret_wire::CapabilityActionId::REALM_GHOST_CREATE)
                     && grant.constraints.iter().any(|constraint| {
-                        constraint.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority)
+                        constraint.constraint_subkind
+                            == Some(GrantConstraintSubkind::AppletAuthority)
                             && constraint.applet_id.as_ref() == Some(applet_id)
                             && constraint.executed_by.as_ref() == Some(&service)
-                            && constraint.ghost_external_namespace.as_ref().is_some_and(|ns| {
-                                ns.protocol == external_ref.protocol
-                                    && ns.instance_id == external_ref.instance_id
-                            })
+                            && constraint
+                                .ghost_external_namespace
+                                .as_ref()
+                                .is_some_and(|ns| {
+                                    ns.protocol == external_ref.protocol
+                                        && ns.instance_id == external_ref.instance_id
+                                })
                     })
             })
             .collect();
@@ -1237,10 +1226,6 @@ fn managed_actor_subject_key(request: &AppletManagedActorAuthoringRequest) -> Re
         arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) => json!({
             "purpose": request.purpose, "applet_id": basis.applet_id,
             "realm_id": basis.effective_scope.realm_id(), "request_id": basis.request_id,
-        }),
-        arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(basis) => json!({
-            "purpose": request.purpose, "applet_id": basis.applet_id,
-            "realm_id": basis.effective_scope.realm_id(), "external_ref": basis.external_ref,
         }),
     };
     Ok(canonical_sha256(&material)?)
@@ -1413,8 +1398,7 @@ impl ManagedActorManagerService {
                         )
                     }
                     BridgeError::App(message)
-                        if message.contains("conflict")
-                            || message.contains("different frozen") =>
+                        if message.contains("conflict") || message.contains("different frozen") =>
                     {
                         (
                             StatusCode::CONFLICT,
@@ -1449,10 +1433,7 @@ mod ghost_bundle_tests {
 
     use arkret::canonical::DigestSuite;
     use arkret::webvh::{RealmActorInceptionInput, prepare_realm_actor_inception};
-    use arkret::{
-        AppletDidMethodVersionEvidence, AppletGhostAuthoringRequestBasis,
-        AppletRegistrationEpochEvidence, DidDocument, GhostExternalTuple,
-    };
+    use arkret::{AppletDidMethodVersionEvidence, AppletRegistrationEpochEvidence, DidDocument};
     use arkret_signatures::Ed25519PayloadSigner;
     use arkret_wire::{DidUrl, EventId, GrantId, RealmId, TrustDomainId};
     use chrono::{DateTime, TimeZone};
@@ -1689,71 +1670,36 @@ mod ghost_bundle_tests {
         );
     }
 
-    /// The Station-signed branch the bridge receives. The registration epoch is
-    /// the Applet service's own registration, so its version identifier belongs
-    /// to the service document above, not to the Ghost being provisioned.
-    fn ghost_request() -> AppletManagedActorAuthoringRequest {
+    fn bot_request(request_id: &str) -> AppletManagedActorAuthoringRequest {
         let document = DidDocument::new(
             did(SERVICE_DID),
             "key-1",
             "z6MkrJVnaZkeF7EsnJQ9xQY4bqG9tbeFqTzL7uTVs11FwUjT",
         );
-        let basis = AppletGhostAuthoringRequestBasis {
-            schema: AppletGhostAuthoringRequestBasis::SCHEMA.to_owned(),
-            purpose: AppletManagedActorPurpose::ProvisionGhost,
-            target_station_id: core_id(STATION_DID),
-            applet_id: AppletId::new("ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbb").unwrap(),
-            service_id: core_id(SERVICE_DID),
-            effective_scope: arkret::ScopeRef::Realm {
-                realm_id: realm_id(),
-            },
-            existing_managed_actor: None,
-            external_ref: GhostExternalTuple {
-                protocol: "slack".to_owned(),
-                instance_id: "t123".to_owned(),
-                external_id: "u123".to_owned(),
-            },
-            display_name: Some("Alice on Slack".to_owned()),
-            registration_event_ref: registration_ref(),
-            authorization_ref: GrantId::from_event_id(&event_id(0x33)),
-            registration_epoch_evidence: AppletRegistrationEpochEvidence::from_did_document(
-                &document,
-                AppletDidMethodVersionEvidence::versioned(
-                    "did:webvh",
-                    Some("1-applet-service-registration".to_owned()),
-                    None,
-                )
-                .unwrap(),
-            )
-            .unwrap(),
-            package_digest: Hash::new(format!("sha256:{}", "77".repeat(32))).unwrap(),
-        };
-        AppletManagedActorAuthoringRequest::sign_ghost(
-            basis,
-            core_id(STATION_DID),
-            issued_at(),
-            issued_at() + chrono::Duration::minutes(2),
-            &signer(0x11, STATION_DID),
-        )
-        .unwrap()
-    }
-
-    fn bot_request(request_id: &str) -> AppletManagedActorAuthoringRequest {
-        let ghost = ghost_request();
-        let basis = ghost.basis.ghost().unwrap();
         AppletManagedActorAuthoringRequest::sign_bot(
             arkret::AppletBotAuthoringRequestBasis {
                 schema: arkret::AppletBotAuthoringRequestBasis::SCHEMA.into(),
                 purpose: AppletManagedActorPurpose::ProvisionBot,
-                target_station_id: basis.target_station_id.clone(),
-                applet_id: basis.applet_id.clone(),
-                service_id: basis.service_id.clone(),
+                target_station_id: core_id(STATION_DID),
+                applet_id: AppletId::new("ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbb").unwrap(),
+                service_id: core_id(SERVICE_DID),
                 display_name: Some("Service Bot".into()),
-                registration_event_ref: basis.registration_event_ref.clone(),
-                authorization_ref: basis.authorization_ref.clone(),
-                registration_epoch_evidence: basis.registration_epoch_evidence.clone(),
-                package_digest: basis.package_digest.clone(),
-                effective_scope: basis.effective_scope.clone(),
+                registration_event_ref: registration_ref(),
+                authorization_ref: GrantId::from_event_id(&event_id(0x33)),
+                registration_epoch_evidence: AppletRegistrationEpochEvidence::from_did_document(
+                    &document,
+                    AppletDidMethodVersionEvidence::versioned(
+                        "did:webvh",
+                        Some("1-applet-service-registration".to_owned()),
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                package_digest: Hash::new(format!("sha256:{}", "77".repeat(32))).unwrap(),
+                effective_scope: arkret::ScopeRef::Realm {
+                    realm_id: realm_id(),
+                },
                 request_id: request_id.parse().unwrap(),
             },
             core_id(STATION_DID),
@@ -1770,18 +1716,6 @@ mod ghost_bundle_tests {
         let edge = Arc::new(edge(store.clone()));
         let service = ManagedActorAuthoringService::new(edge.clone()).unwrap();
         let archive_public = arkret::crypto::hpke::x25519_public_key(&[0x56; 32]).unwrap();
-        let ghost = ghost_request();
-        let ghost_subject = managed_actor_subject_key(&ghost).unwrap();
-        let ghost_identity = service
-            .identity_for(&ghost_subject, &ghost, &archive_public)
-            .await
-            .unwrap();
-        assert!(
-            service
-                .build_creation_event(&ghost, &ghost_identity, &archive_public)
-                .await
-                .is_err()
-        );
         for request in [bot_request(
             "ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa",
         )] {
@@ -1940,24 +1874,17 @@ mod ghost_bundle_tests {
         let bot = bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa");
         let original_key = managed_actor_subject_key(&bot).unwrap();
         let mut moved = bot.clone();
-        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut moved.basis else {
-            unreachable!()
-        };
+        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut moved.basis;
         basis.target_station_id = core_id("did:webvh:znewstation:new.example");
         basis.service_id = core_id("did:webvh:zother:other.example");
         assert_eq!(original_key, managed_actor_subject_key(&moved).unwrap());
-        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut moved.basis else {
-            unreachable!()
-        };
+        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut moved.basis;
         basis.effective_scope = arkret::ScopeRef::Realm {
             realm_id: arkret::RealmId::from_event_id(&event_id(67)),
         };
         assert_ne!(original_key, managed_actor_subject_key(&moved).unwrap());
         let mut different = bot.clone();
-        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut different.basis
-        else {
-            unreachable!()
-        };
+        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut different.basis;
         basis.applet_id = AppletId::new("ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbc").unwrap();
         assert_ne!(original_key, managed_actor_subject_key(&different).unwrap());
         let other_bot = bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaab");
@@ -1973,11 +1900,8 @@ mod ghost_bundle_tests {
             RecordingAuthoringStore::default(),
         ))))
         .unwrap();
-        let mut request = ghost_request();
-        let arkret::AppletManagedActorAuthoringBasis::ProvisionGhost(basis) = &mut request.basis
-        else {
-            unreachable!()
-        };
+        let mut request = bot_request("ak:request:01904100-0000-7000-8000-aaaaaaaaaaaa");
+        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(basis) = &mut request.basis;
         basis.applet_id = AppletId::new("ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbc").unwrap();
         assert!(
             service
@@ -2007,10 +1931,11 @@ mod ghost_bundle_tests {
         let router = Router::with_path("_arkret/edge/applet/managed-actors/author")
             .post(author_managed_actor);
         let service = salvo::Service::new(router);
-        let mut missing_state = TestClient::post("http://127.0.0.1/_arkret/edge/applet/managed-actors/author")
-            .json(&json!({}))
-            .send(&service)
-            .await;
+        let mut missing_state =
+            TestClient::post("http://127.0.0.1/_arkret/edge/applet/managed-actors/author")
+                .json(&json!({}))
+                .send(&service)
+                .await;
         assert_eq!(
             missing_state.status_code,
             Some(StatusCode::INTERNAL_SERVER_ERROR)
@@ -2021,7 +1946,10 @@ mod ghost_bundle_tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        assert!(content_type.contains("application/problem+json"), "{content_type}");
+        assert!(
+            content_type.contains("application/problem+json"),
+            "{content_type}"
+        );
         let body: Value = missing_state.take_json().await.unwrap();
         assert_eq!(
             body["type"],

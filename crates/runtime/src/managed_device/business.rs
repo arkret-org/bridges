@@ -199,42 +199,55 @@ impl ManagedDeviceRuntime {
     /// Subject-only Realm membership still uses the existing join rules and
     /// management gate. An approval-required outcome remains pending at the host.
     pub async fn ensure_realm_membership(&self, device: &ManagedDevice) -> Result<()> {
-        if !matches!(device.effective_scope, ScopeRef::Realm { .. }) {
+        let ScopeRef::Realm { realm_id } = &device.effective_scope else {
             return Err(invalid("managed membership requires a Realm"));
+        };
+        if let Some(realm_actor_id) = device.actor_id.as_realm_actor_id()
+            && &realm_actor_id.realm_id != realm_id
+        {
+            return Err(invalid(
+                "managed Realm actor membership cannot target another Realm",
+            ));
         }
+        let body = arkret::MembershipPayload::join_realm(realm_id.clone(), device.actor_id.clone());
+        let digest = canonical_sha256(&(&device.actor_id, realm_id, "realm-self-join"))?;
         // Membership belongs to the full Realm identity, not to the Device that
         // originally joined. Retained originals survive a manager/generation change.
-        if let Some((_, _, saved)) = self
+        if let Some((publication_key, raw, saved)) = self
             .publication(&device.actor_id, &device.effective_scope, "realm-self-join")
             .await?
-            && Self::accepted_publication(&saved)?.is_some()
         {
-            let reader = self.open_reader(device).await?;
-            let response = reader
-                .client()
-                .snapshot_head(&arkret::StreamRef::from_scope(
-                    &device.effective_scope,
-                    None,
-                )?)
-                .await?;
-            let snapshot =
-                garth::own_station_results::consume_own_station_device_snapshot(&response)
-                    .map_err(|e| invalid(e.to_string()))?;
-            let joined = snapshot.current_state_entries.iter().any(|row| {
-                let arkret::CurrentState::Value { selector, value, .. } = row;
-                matches!(selector, arkret::CurrentSelector::MemberState { actor_id } if actor_id == &device.actor_id)
-                    && serde_json::to_value(value).is_ok_and(|value| value["membership"] == "join")
-            });
-            return if joined {
-                Ok(())
-            } else {
-                Err(invalid("the retained Realm join is no longer current"))
-            };
+            if Self::accepted_publication(&saved)?.is_some() {
+                let reader = self.open_reader(device).await?;
+                let response = reader
+                    .client()
+                    .snapshot_head(&arkret::StreamRef::from_scope(
+                        &device.effective_scope,
+                        None,
+                    )?)
+                    .await?;
+                let snapshot =
+                    garth::own_station_results::consume_own_station_device_snapshot(&response)
+                        .map_err(|e| invalid(e.to_string()))?;
+                let joined = snapshot.current_state_entries.iter().any(|row| {
+                    let arkret::CurrentState::Value {
+                        selector, value, ..
+                    } = row;
+                    matches!(selector, arkret::CurrentSelector::MemberState { actor_id } if actor_id == &device.actor_id)
+                        && serde_json::to_value(value)
+                            .is_ok_and(|value| value["membership"] == "join")
+                });
+                return if joined {
+                    Ok(())
+                } else {
+                    Err(invalid("the retained Realm join is no longer current"))
+                };
+            }
+            if !Self::valid_unaccepted_realm_join_draft(&saved, device, &digest) {
+                self.discard_unaccepted_publication(&publication_key, &raw, &saved)
+                    .await?;
+            }
         }
-        let body = serde_json::from_value(
-            serde_json::json!({"member_id":device.actor_id,"membership":"join"}),
-        )?;
-        let digest = canonical_sha256(&(&device.actor_id, "realm-self-join"))?;
         if let Some(event) = self
             .retained_device_publication(device, "realm-self-join", &digest)
             .await?
@@ -259,6 +272,46 @@ impl ManagedDeviceRuntime {
             .await?;
         self.submit_device_original(device, "realm-self-join", event)
             .await?;
+        Ok(())
+    }
+
+    fn valid_unaccepted_realm_join_draft(
+        saved: &ManagedPublication,
+        device: &ManagedDevice,
+        expected_digest: &str,
+    ) -> bool {
+        saved.outcome.is_none()
+            && saved.input_digest == expected_digest
+            && saved.device_operation_id == device.operation_id
+            && arkret_event_draft::validate_event_for_submit(saved.event.event()).is_ok()
+    }
+
+    async fn discard_unaccepted_publication(
+        &self,
+        publication_key: &str,
+        raw: &str,
+        saved: &ManagedPublication,
+    ) -> Result<()> {
+        if saved.outcome.is_some() {
+            return Err(invalid(
+                "refusing to discard a publication with a recorded submission outcome",
+            ));
+        }
+        let event_key = Self::publication_event_key(saved.event.event_id())?;
+        let publication_key = publication_key.to_owned();
+        let raw = raw.to_owned();
+        let store = self.store.clone();
+        run_blocking(move || {
+            let expected_event = store.load(&event_key)?;
+            let mut expected = vec![(publication_key.clone(), Some(raw))];
+            let mut writes = vec![(publication_key.clone(), None)];
+            if expected_event.as_deref() == Some(publication_key.as_str()) {
+                expected.push((event_key.clone(), expected_event));
+                writes.push((event_key, None));
+            }
+            store.compare_exchange_batch(&expected, &writes)
+        })
+        .await?;
         Ok(())
     }
 
