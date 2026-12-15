@@ -514,6 +514,25 @@ impl ManagedDeviceRuntime {
         reader.check_device(device)?;
         Ok(Some(progress))
     }
+    /// A retained output can outlive its input ACK. While the exact original
+    /// is still pending, a poll cannot install a newer MLS epoch for that reply.
+    pub(super) async fn delivery_has_retained_output(
+        &self,
+        device: &ManagedDevice,
+        reader: &ManagedDeviceReader,
+    ) -> Result<bool> {
+        reader.check_device(device)?;
+        let (_, _, record) = self.accepted_device_record(device).await?;
+        let Some(delivery) = state(&record, device)?.and_then(|s| s.delivery.as_ref()) else {
+            return Ok(false);
+        };
+        Ok(self
+            .pending_native_reply_outputs(device, reader)
+            .await?
+            .iter()
+            .any(|output| output.content.original() == delivery.original()))
+    }
+
     /// The plaintext and receive ratchet were committed before this callback.
     /// Recheck remote access before delivery and acknowledge only the exact item.
     pub async fn drain_content(

@@ -269,6 +269,21 @@ impl WorkerLimits {
     }
 }
 
+async fn drive_output(
+    retained_delivery: bool,
+    drain: impl Future<Output = Result<bool>>,
+    flush: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    if retained_delivery {
+        drain.await?;
+        flush.await
+    } else {
+        flush.await?;
+        drain.await?;
+        Ok(())
+    }
+}
+
 fn spawn_worker(
     runtime: Arc<ManagedDeviceRuntime>,
     device: Arc<ManagedDevice>,
@@ -318,11 +333,18 @@ fn spawn_worker(
                 ready.notified().await;
                 let result = limits
                     .output(realm.as_str(), || reader.check_device(&device), async {
-                        sink.flush(&device, &reader).await?;
-                        runtime
-                            .drain_content(&device, &reader, sink.as_ref())
+                        // Recovery must not spend the first send on an epoch
+                        // pinned by this very delivery. Drain still revalidates
+                        // the original, runs the adapter and CASes the exact ACK.
+                        let replay = runtime
+                            .delivery_has_retained_output(&device, &reader)
                             .await?;
-                        Ok(())
+                        drive_output(
+                            replay,
+                            runtime.drain_content(&device, &reader, sink.as_ref()),
+                            sink.flush(&device, &reader),
+                        )
+                        .await
                     })
                     .await;
                 if let Err(error) = result {
@@ -343,6 +365,30 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[tokio::test]
+    async fn only_retained_delivery_releases_the_epoch_before_publication() {
+        for replay in [false, true] {
+            let acknowledged = Cell::new(false);
+            let flushed = Cell::new(false);
+            drive_output(
+                replay,
+                async {
+                    assert_eq!(flushed.get(), !replay);
+                    acknowledged.set(true);
+                    Ok(true)
+                },
+                async {
+                    assert_eq!(acknowledged.get(), replay);
+                    flushed.set(true);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert!(acknowledged.get() && flushed.get());
+        }
+    }
 
     #[tokio::test]
     async fn eight_blocked_outputs_leave_receive_open_for_ninth_and_busy_devices() {
