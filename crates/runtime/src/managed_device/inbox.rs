@@ -5,10 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use arkret::mls::ArkretMlsGroup;
 use arkret::{
     DeviceMessagesAcknowledgementRequestBody, DeviceMessagesGetResponseBody, KeyPackageClaimRecord,
-    KeyPackagesClaimQueryRequestBody, KeyPackagesConsumeRequestBody,
-    KeyPackagesConsumeResponseBody, MlsEndpointIdentity, MlsGroupStateRecord,
-    MlsMemberRosterAuthorityReadRequestBody, MlsWelcomeDelivery, RecipientDelivery,
-    RecipientMlsDurableSigner,
+    KeyPackagesClaimQueryRequestBody, KeyPackagesConsumeResponseBody, MlsEndpointIdentity,
+    MlsGroupStateRecord, MlsMemberRosterAuthorityReadRequestBody, MlsWelcomeDelivery,
+    RecipientDelivery, RecipientMlsDurableReceipt, RecipientMlsDurableSigner,
 };
 
 use super::*;
@@ -116,7 +115,7 @@ struct InstalledGroup {
 struct DurableWelcome {
     delivery: MlsWelcomeDelivery,
     claim: KeyPackageClaimRecord,
-    consume: KeyPackagesConsumeRequestBody,
+    consume: RecipientMlsDurableReceipt,
     outcome: Option<KeyPackagesConsumeResponseBody>,
 }
 
