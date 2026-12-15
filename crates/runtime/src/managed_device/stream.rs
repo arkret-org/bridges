@@ -234,13 +234,30 @@ impl ManagedDeviceRuntime {
         device: &ManagedDevice,
         reader: &ManagedDeviceReader,
     ) -> Result<ManagedStreamProgress> {
+        // A send and the receive worker may poll the same Device. A lost
+        // CAS invalidates the entire candidate, including its MLS state.
+        for _ in 0..3 {
+            if let Some(progress) = self.try_poll_content_stream(device, reader).await? {
+                return Ok(progress);
+            }
+        }
+        Err(invalid(
+            "native stream checkpoint contended; reload original custody",
+        ))
+    }
+
+    async fn try_poll_content_stream(
+        &self,
+        device: &ManagedDevice,
+        reader: &ManagedDeviceReader,
+    ) -> Result<Option<ManagedStreamProgress>> {
         reader.check_device(device)?;
         let (_, _, record) = self.accepted_device_record(device).await?;
         if state(&record, device)?.is_some_and(|saved| saved.delivery.is_some()) {
-            return self.durable_stream_progress(device).await;
+            return self.durable_stream_progress(device).await.map(Some);
         }
         if super::inbox::accepted_group_original(&record, device)?.is_none() {
-            return Ok(ManagedStreamProgress::default());
+            return Ok(Some(ManagedStreamProgress::default()));
         }
         let response = reader
             .client()
@@ -254,6 +271,11 @@ impl ManagedDeviceRuntime {
             .map_err(|error| invalid(error.to_string()))?
             .clone();
         let (key, previous, mut record) = self.accepted_device_record(device).await?;
+        // Another poll can have advanced the ratchet while we read the
+        // snapshot. Never replace its unacknowledged delivery.
+        if state(&record, device)?.is_some_and(|saved| saved.delivery.is_some()) {
+            return self.durable_stream_progress(device).await.map(Some);
+        }
         let actual_base = super::inbox::accepted_group_original(&record, device)?
             .ok_or_else(|| invalid("accepted MLS base disappeared during the current read"))?;
         let saved = state(&record, device)?;
@@ -463,7 +485,7 @@ impl ManagedDeviceRuntime {
                     .map_err(|error| invalid(error.to_string()))?;
             }
             reader.check_device(device)?;
-            return Ok(progress);
+            return Ok(Some(progress));
         }
         let next = ScopeStream {
             scope: device.effective_scope.clone(),
@@ -487,12 +509,10 @@ impl ManagedDeviceRuntime {
         reader.check_device(device)?;
         let encrypted = self.authoring.encrypt_key_material(&key, &record)?;
         if !self.cas(&key, Some(previous), encrypted).await? {
-            return Err(invalid(
-                "native stream checkpoint contended; reload original custody",
-            ));
+            return Ok(None);
         }
         reader.check_device(device)?;
-        Ok(progress)
+        Ok(Some(progress))
     }
     /// The plaintext and receive ratchet were committed before this callback.
     /// Recheck remote access before delivery and acknowledge only the exact item.
