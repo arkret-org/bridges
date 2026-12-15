@@ -15,6 +15,66 @@ use super::*;
 const CAS_ATTEMPTS: usize = 8;
 const MAX_ROSTER_PAGES: usize = 4096;
 
+/// Keep only the public, verified routing material from Device construction.
+/// The Service HTTP signing client is deliberately not retained here.
+pub(super) struct ConsumeRoute {
+    authority: arkret::identity::VerifiedRealmAuthority,
+    resolution: arkret::AuthenticatedServiceResolution,
+    keys: arkret::identity::RealmAuthorityKeyMap,
+    base: url::Url,
+}
+
+impl From<crate::realm_governance::RealmRoute> for ConsumeRoute {
+    fn from(route: crate::realm_governance::RealmRoute) -> Self {
+        Self {
+            authority: route.authority,
+            resolution: route.resolution,
+            keys: route.keys,
+            base: route.client.base_url().clone(),
+        }
+    }
+}
+
+impl ConsumeRoute {
+    fn fresh(&self) -> bool {
+        self.authority
+            .current_assertion_expires_at()
+            .is_some_and(|expiry| Utc::now() < expiry)
+    }
+}
+
+/// The key in an authenticated self response has one use only. A key
+/// independently known for this method and time must agree byte for byte.
+fn consume_public_key(
+    encoded: &str,
+    known: Option<arkret::signatures::PublicKeyMaterial>,
+) -> Result<[u8; 32]> {
+    let bytes: [u8; 32] = arkret::base64url_decode(encoded)?
+        .try_into()
+        .map_err(|_| invalid("consume key must contain 32 Ed25519 bytes"))?;
+    if arkret::base64url_encode(bytes) != encoded
+        || known.is_some_and(|key| key.ed25519_bytes().ok() != Some(bytes))
+    {
+        return Err(invalid("consume key differs from verified Station history"));
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn projected_consume_key_requires_exact_independent_history() {
+    use arkret::signatures::PublicKeyMaterial;
+    let key = |value| {
+        Some(PublicKeyMaterial::Ed25519Raw {
+            bytes: vec![value; 32],
+        })
+    };
+    let encoded = arkret::base64url_encode([7; 32]);
+    assert_eq!(consume_public_key(&encoded, key(7)).unwrap(), [7; 32]);
+    assert!(consume_public_key(&encoded, key(8)).is_err());
+    assert!(consume_public_key(&format!("{encoded}="), None).is_err());
+    assert!(consume_public_key("AA", None).is_err());
+}
+
 struct ReceivedRoster {
     request: MlsMemberRosterAuthorityReadRequestBody,
     pages: Vec<arkret::MlsSelfRosterAuthorityReadResponseBody>,
@@ -545,61 +605,133 @@ impl ManagedDeviceRuntime {
                     .welcomes
                     .values()
                     .filter(|welcome| welcome.outcome.is_none())
-                    .map(|welcome| {
-                        (
-                            welcome.delivery.welcome_id.as_str().to_owned(),
-                            welcome.consume.clone(),
-                        )
-                    })
+                    .map(|welcome| (welcome.delivery.welcome_id.as_str().to_owned(), welcome))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        for (id, request) in pending {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let realm = &device
+            .actor_id
+            .as_realm_actor_id()
+            .ok_or_else(|| invalid("Realm actor required"))?
+            .realm_id;
+        let refreshed;
+        let route = if device.consume_route.fresh() {
+            &device.consume_route
+        } else {
+            refreshed = ConsumeRoute::from(self.edge.realm_route(realm).await?);
+            &refreshed
+        };
+        if route.authority.realm_id() != realm
+            || route.authority.current_service_id() != &device.governance_station
+            || route.authority.current_generation() != device.governance_generation
+            || &route.base != device.client().base_url()
+        {
+            return Err(invalid(
+                "consume transport does not match current Realm authority",
+            ));
+        }
+        for (id, welcome) in pending {
+            use arkret::identity::RealmAuthorityKeyDirectory;
+            let request = welcome.consume.clone();
+            let claim = &welcome.claim.claim_attestation;
+            if !route.fresh()
+                || request.welcome_digest != welcome.delivery.durable_receipt_digest()?
+                || request.claim_id != welcome.delivery.keypackage_claim_ref
+                || request.claim_id != claim.claim_id
+                || request.claim_request_id != claim.claim_request_id
+                || request.recipient_id != claim.issuer_station_id
+                || request.keypackage_ref != claim.keypackage_ref
+                || request.effective_scope != claim.intended_scope
+                || request.mls_group_id != claim.mls_group_id
+                || claim.authorization_event_ref != device.authorization_event_id
+                || !route.authority.authorizes_issuer_at(
+                    &claim.issuer_station_id,
+                    claim.claim_authority_ref.as_ref(),
+                    claim.claimed_at,
+                )
+            {
+                return Err(invalid(
+                    "consume original is outside its frozen claim or current lease",
+                ));
+            }
+            let RecipientMlsDurableSigner::RealmDevice {
+                recipient_actor_id,
+                recipient_device_id,
+                device_verification_method,
+            } = &request.recipient
+            else {
+                return Err(invalid("managed consume requires a Realm Device"));
+            };
+            if recipient_actor_id != &device.actor_id
+                || recipient_device_id != &device.device_id
+                || device_verification_method.as_str() != device.signer().verification_method()
+                || request.effective_scope != device.effective_scope
+                || request.welcome_ref.as_str() != id
+            {
+                return Err(invalid(
+                    "durable consume belongs to a different Device or Welcome",
+                ));
+            }
+            arkret_signatures::keypackages::verify_keypackage_signing_input(
+                device.signer().verifying_key().as_bytes(),
+                device_verification_method.as_str(),
+                &request.canonical_signing_bytes().map_err(invalid)?,
+                &request.signature,
+            )
+            .map_err(invalid)?;
             let outcome = device.client().keypackages_consume(&request).await?;
             let receipt = outcome
                 .consume_receipt
                 .reconstruct(request.clone())
                 .map_err(invalid)?;
-            if receipt.request_digest.as_str() != canonical_sha256(&request)?
-                || outcome.consume_signing_key.verification_method.as_str()
-                    != receipt.signature.kid.as_str()
-            {
-                return Err(invalid(
-                    "consume receipt differs from the exact durable request or signing key",
-                ));
-            }
-            let realm = device
-                .actor_id
-                .as_realm_actor_id()
-                .ok_or_else(|| invalid("Realm actor required"))?
-                .realm_id
-                .clone();
-            let route = self.edge.realm_route(&realm).await?;
-            let issuer_did = arkret::verification_method_did(receipt.signature.kid.as_str())
-                .map_err(|e| invalid(e.to_string()))?;
+            let method = &outcome.consume_signing_key.verification_method;
+            let issuer_did = arkret::verification_method_did(method.as_str()).map_err(invalid)?;
             let issuer = arkret::project_did_to_core_id(&issuer_did)?;
-            if !route
-                .authority
-                .authorizes_issuer_at(&issuer, None, receipt.consumed_at)
+            if !route.fresh()
+                || method.as_str() != receipt.signature.kid.as_str()
+                || !route
+                    .authority
+                    .authorizes_issuer_at(&issuer, None, receipt.consumed_at)
             {
                 return Err(invalid(
-                    "consume receipt signer did not govern the Realm at consumption",
+                    "consume method is outside the accepted Realm tenure",
                 ));
             }
-            let resolution = if issuer == *route.authority.current_service_id() {
-                route.resolution.clone()
+            let known = if issuer == *route.authority.current_service_id() {
+                let document = arkret::identity::authenticated_service_document_at(
+                    &route.resolution,
+                    &issuer,
+                    receipt.consumed_at,
+                )
+                .map_err(invalid)?;
+                arkret::identity::validate_verification_method_relationship(
+                    &document,
+                    method,
+                    &document.id,
+                    arkret::identity::DidVerificationRelationship::AssertionMethod,
+                )
+                .map_err(invalid)?;
+                Some(
+                    arkret::identity::public_key_material_from_document(&document, method)
+                        .map_err(invalid)?,
+                )
             } else {
-                device
-                    .client()
-                    .resolve_service_from_did(&issuer_did, arkret::ServiceKind::Station)
-                    .await
-                    .map_err(|error| invalid(format!("historical consume issuer: {error}")))?
+                route.keys.public_key_at(method, receipt.consumed_at)
             };
-            arkret::verify_peer_keypackage_consume_receipt_signature(
-                &receipt,
-                &issuer,
-                &resolution,
+            let key = consume_public_key(
+                outcome.consume_signing_key.public_key_base64url.as_str(),
+                known,
             )?;
+            arkret_signatures::keypackages::verify_keypackage_signing_input(
+                &key,
+                method.as_str(),
+                &receipt.canonical_signing_bytes().map_err(invalid)?,
+                &receipt.signature,
+            )
+            .map_err(invalid)?;
             for attempt in 0..CAS_ATTEMPTS {
                 let (key, previous, mut record) = self.accepted_device_record(device).await?;
                 let state = inbox_mut(&mut record, device)?;

@@ -93,6 +93,7 @@ pub struct ManagedDevice {
     pub authorization_commit: StreamCommit,
     pub governance_generation: u64,
     pub governance_station: arkret::DidCoreId,
+    consume_route: inbox::ConsumeRoute,
     client: Client,
     signer: Ed25519PayloadSigner,
     operation_id: String,
@@ -930,6 +931,7 @@ impl ManagedDeviceRuntime {
             authorization_commit: commit,
             governance_generation: route.authority.current_generation(),
             governance_station: route.authority.current_service_id().clone(),
+            consume_route: route.into(),
             signer: Ed25519PayloadSigner::new(device_key, record.principal_did, method),
             client,
         })

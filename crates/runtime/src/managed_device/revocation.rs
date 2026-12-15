@@ -546,6 +546,7 @@ impl ManagedDeviceRuntime {
                 authorization_commit: saved.authorization_commit.clone(),
                 governance_generation: route.authority.current_generation(),
                 governance_station: route.authority.current_service_id().clone(),
+                consume_route: route.into(),
                 client,
                 signer: Ed25519PayloadSigner::new(
                     signing_key,
