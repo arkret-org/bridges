@@ -1659,7 +1659,11 @@ mod tests {
     #[tokio::test]
     async fn removed_applet_paths_do_not_select_or_dispatch() {
         let service = salvo::Service::new(applet_routes());
-        for path in ["third-party/users", "third_party/users", "third_party/locations"] {
+        for path in [
+            "third-party/users",
+            "third_party/users",
+            "third_party/locations",
+        ] {
             let response =
                 TestClient::get(format!("https://applet.example/_arkret/edge/applet/{path}"))
                     .send(&service)
@@ -1823,10 +1827,8 @@ mod tests {
         }))
         .unwrap();
         config.arkret.service_resolution = Some(identity.resolution);
-        let db_path = std::env::temp_dir().join(format!(
-            "arkret-web-describe-{}.redb",
-            std::process::id()
-        ));
+        let db_path =
+            std::env::temp_dir().join(format!("arkret-web-describe-{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&db_path);
         let store: Arc<dyn crate::AuthoringStore> =
             Arc::new(crate::FileAuthoringStore::new(db_path).unwrap());
@@ -1834,9 +1836,10 @@ mod tests {
         let router = service_description_router(&edge, true).unwrap();
         let service = salvo::Service::new(router);
 
-        let mut ok_res = TestClient::get("http://127.0.0.1/_arkret/describe?service_kind=applet_service")
-            .send(&service)
-            .await;
+        let mut ok_res =
+            TestClient::get("http://127.0.0.1/_arkret/describe?service_kind=applet_service")
+                .send(&service)
+                .await;
         assert_eq!(ok_res.status_code, Some(StatusCode::OK));
         let ok_body: Value = ok_res.take_json().await.unwrap();
         assert!(
@@ -1858,7 +1861,10 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        assert!(content_type.contains("application/problem+json"), "{content_type}");
+        assert!(
+            content_type.contains("application/problem+json"),
+            "{content_type}"
+        );
         let bad_body: Value = bad_res.take_json().await.unwrap();
         assert_eq!(
             bad_body["type"],

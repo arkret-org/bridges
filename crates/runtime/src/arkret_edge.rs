@@ -841,7 +841,11 @@ impl ArkretEdge {
         self.submit_to_station_committed(event, true).await
     }
 
-    async fn submit_to_station(&self, event: &AuthoredEvent, retry_rejected: bool) -> Result<String> {
+    async fn submit_to_station(
+        &self,
+        event: &AuthoredEvent,
+        retry_rejected: bool,
+    ) -> Result<String> {
         Ok(self
             .submit_to_station_committed(event, retry_rejected)
             .await?

@@ -919,12 +919,7 @@ impl MessageContext {
                     let payload =
                         content::build_message_create_payload(&strand_id, content, blob_refs)?;
                     let event_id = managed_devices
-                        .submit_message(
-                            &gateway_actor,
-                            &scope,
-                            payload,
-                            external_ref,
-                        )
+                        .submit_message(&gateway_actor, &scope, payload, external_ref)
                         .await?;
                     store
                         .record_message_async(

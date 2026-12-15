@@ -7,10 +7,10 @@
 use std::sync::Arc;
 
 use arkret::{AppletId, CommittedEventRef, GhostActorId, RealmId};
-use arkret_wire::GhostId;
 use arkret_bridge_runtime::app::{AppletResolver, ResolvedActor, ResolvedRealm};
 use arkret_bridge_runtime::db::DatabaseManager;
 use arkret_bridge_runtime::{BridgeError, Result, run_blocking};
+use arkret_wire::GhostId;
 use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, embed_migrations};
 use horme::{OptionalExtension, RunQueryDsl};
@@ -703,7 +703,10 @@ mod tests {
             [seed; 32],
         ));
         let creation = CommittedEventRef {
-            event_id: arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [seed.wrapping_add(10); 32]),
+            event_id: arkret::EventId::from_digest(
+                arkret::DigestSuite::Sha256,
+                [seed.wrapping_add(10); 32],
+            ),
             commit_id: arkret::StreamCommitId::from_digest([4; 32]),
             stream_ref: arkret::StreamRef::RealmControl {
                 realm_id: realm.clone(),
@@ -711,7 +714,10 @@ mod tests {
             stream_position: 0,
         };
         use arkret_wire::RealmGhostId;
-        let actor = GhostActorId::new(RealmGhostId::from_creation(realm.clone(), &creation.event_id));
+        let actor = GhostActorId::new(RealmGhostId::from_creation(
+            realm.clone(),
+            &creation.event_id,
+        ));
         (applet, realm, actor, creation)
     }
 
@@ -804,7 +810,11 @@ mod tests {
             assert_eq!(mapping.arkret_actor_id, actor);
             assert_eq!(mapping.creation_ref, creation);
             assert_eq!(
-                reopened.user_by_actor(&actor).unwrap().unwrap().arkret_actor_id,
+                reopened
+                    .user_by_actor(&actor)
+                    .unwrap()
+                    .unwrap()
+                    .arkret_actor_id,
                 actor
             );
             let resolver = MessageResolver { store: reopened };
@@ -818,9 +828,7 @@ mod tests {
         let store = sqlite_store("ghost-invalid-creation").unwrap();
         let (applet, realm, actor, creation) = identity(1);
         store
-            .upsert_user(
-                &applet, &realm, "p", "t", "user", &actor, &creation, None,
-            )
+            .upsert_user(&applet, &realm, "p", "t", "user", &actor, &creation, None)
             .unwrap();
         store.db.block_on(async {
             let mut conn = store.db.queries();
