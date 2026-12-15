@@ -556,13 +556,16 @@ impl ManagedDeviceRuntime {
             .unwrap_or_default();
         for (id, request) in pending {
             let outcome = device.client().keypackages_consume(&request).await?;
-            let receipt = &outcome.consume_receipt;
+            let receipt = outcome
+                .consume_receipt
+                .reconstruct(request.clone())
+                .map_err(invalid)?;
             if receipt.request_digest.as_str() != canonical_sha256(&request)?
-                || canonical_json_bytes(&receipt.recipient_durable_receipt)?
-                    != canonical_json_bytes(&request)?
+                || outcome.consume_signing_key.verification_method.as_str()
+                    != receipt.signature.kid.as_str()
             {
                 return Err(invalid(
-                    "consume receipt differs from the exact durable request",
+                    "consume receipt differs from the exact durable request or signing key",
                 ));
             }
             let realm = device
@@ -593,7 +596,7 @@ impl ManagedDeviceRuntime {
                     .map_err(|error| invalid(format!("historical consume issuer: {error}")))?
             };
             arkret::verify_peer_keypackage_consume_receipt_signature(
-                receipt,
+                &receipt,
                 &issuer,
                 &resolution,
             )?;
