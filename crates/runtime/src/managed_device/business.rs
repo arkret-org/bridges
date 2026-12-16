@@ -970,8 +970,7 @@ impl ManagedDeviceRuntime {
                         )
                         .await
                         .map_err(invalid)?;
-                    let context = arkret_models_crypto::ContentContext {
-                        root_context: root_context.clone(),
+                    let context = arkret_models_crypto::ContentKdfContext {
                         root_ref: root_ref.clone(),
                         purpose: arkret_models_crypto::ContentPurpose::EventBody,
                         encryption_scheme: arkret::EncryptedPayloadScheme::EpochContentAead,
@@ -979,7 +978,9 @@ impl ManagedDeviceRuntime {
                             arkret_models_crypto::ContentEncryptionAlgorithm::Aes128Gcm,
                         producer: producer.clone(),
                         content_key_salt: salt,
-                    };
+                    }
+                    .resolve(root_context.clone())
+                    .map_err(invalid)?;
                     let key = arkret::crypto::content_history::derive_content_key(&root, &context)
                         .map_err(invalid)?;
                     let material = arkret_models_crypto::EventContentMaterial {

@@ -623,11 +623,14 @@ impl ManagedDeviceRuntime {
                 .map_err(|_| invalid("Device clock predates UUID epoch"))?,
         );
         let mut p = DeviceAuthorizePayload {
+            account_generation_cert: None,
+            endpoint_capability_cert: None,
             device_id,
-            device_public_key_did: nonempty(format!(
+            device_public_key_did: arkret_wire::DidKey::new(format!(
                 "did:key:{}",
                 arkret::ed25519_pubkey_to_did_key_multibase(device_key.verifying_key().as_bytes())
-            ))?,
+            ))
+            .map_err(invalid)?,
             hpke_key: nonempty(arkret::identity_root::x25519_public_multikey(
                 hpke.public_key(),
             ))?,
@@ -649,6 +652,7 @@ impl ManagedDeviceRuntime {
             expected_device_commit_id: Some(None),
             device_signature: SignatureMaterial::NonEmptyString(nonempty("AA")?),
             recovery_session_id: None,
+            pairing_proof_context: None,
             pairing_challenge_transcript_digest: None,
             applet_id: Some(arkret::AppletId::new(self.edge.applet_id())?),
         };

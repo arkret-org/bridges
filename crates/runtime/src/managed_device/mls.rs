@@ -109,14 +109,14 @@ fn validate_publication(
     let request = &batch.request;
     request.validate_shape().map_err(invalid)?;
     let p = payload(record)?;
-    let method = format!("{}#{}", record.principal_did, p.device_id);
     if request.actor_id != record.plan.actor_id.clone()
         || request.device_id.as_ref() != Some(&p.device_id)
         || request.agent_verification_method.is_some()
         || request.agent_key_authorize_event_id.is_some()
         || request.mls_group_id.as_ref() != Some(&scope.canonical_mls_group_id()?)
         || request.strand_id.is_some()
-        || request.endpoint_signature.kid.as_str() != method
+        || !request.endpoint_auth_bundles.is_empty()
+        || request.expires_at.is_some()
         || batch.records.len() != request.keypackages.len()
     {
         return Err(invalid(
@@ -124,13 +124,8 @@ fn validate_publication(
         ));
     }
     let key = SigningKey::from_bytes(&seed(&record.device_seed)?);
-    arkret::signatures::keypackages::verify_keypackage_signing_input(
-        key.verifying_key().as_bytes(),
-        &method,
-        &arkret::keypackages_upload_signing_input(&request.unsigned())?,
-        &request.endpoint_signature,
-    )
-    .map_err(|error| invalid(error.to_string()))?;
+    // Realm devices are outside the user certificate chain. Verify the signed RFC
+    // KeyPackage, its BasicCredential, leaf key and exact persisted entry below.
     let identity = identity(record, scope)?;
     for (original, entry) in batch.records.iter().zip(&request.keypackages) {
         if original.actor_id != record.plan.actor_id.clone()
@@ -212,9 +207,11 @@ fn inventory(record: &DeviceRecord, scope: &ScopeRef) -> Result<LocalMlsKeyPacka
                         device_id: payload(record)?.device_id,
                     },
                     authorization_event_ref: record.authorization.event_id().clone(),
-                    verification_method: arkret_wire::DidUrl::new(
-                        batch.request.endpoint_signature.kid.as_str(),
-                    )
+                    verification_method: arkret_wire::DidUrl::new(format!(
+                        "{}#{}",
+                        record.principal_did,
+                        payload(record)?.device_id
+                    ))
                     .map_err(invalid)?,
                 }),
                 keypackage_id: package.keypackage_id.clone(),
@@ -356,19 +353,11 @@ impl ManagedDeviceRuntime {
                 .collect::<Result<Vec<_>>>()?;
             let p = payload(&record)?;
             let method = format!("{}#{}", record.principal_did, p.device_id);
-            let mut unsigned = identity
+            let mut request = identity
                 .signed_key_packages_upload_request(&records, &method)
-                .map_err(|error| invalid(error.to_string()))?
-                .unsigned();
-            unsigned.mls_group_id = Some(scope.canonical_mls_group_id()?);
-            let key = SigningKey::from_bytes(&seed(&record.device_seed)?);
-            let signature = arkret::signatures::keypackages::keypackage_signature_from_bytes(
-                &method,
-                &key.sign(&arkret::keypackages_upload_signing_input(&unsigned)?)
-                    .to_bytes(),
-            )
-            .map_err(|error| invalid(error.to_string()))?;
-            let request = unsigned.into_signed(signature);
+                .map_err(|error| invalid(error.to_string()))?;
+            request.mls_group_id = Some(scope.canonical_mls_group_id()?);
+            request.validate_shape().map_err(invalid)?;
             let private_identity = identity
                 .export_private_state()
                 .map_err(|error| invalid(error.to_string()))?;

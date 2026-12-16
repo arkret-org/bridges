@@ -45,7 +45,7 @@ Cargo workspace,所有 crate 位于 `crates/`(文件夹名去掉 `arkret-bridge-
 - **入站(arkret → app)**：群内容由具体 Realm Actor 的 accepted Device 从原生数据面获取。`BridgeAppletHandler` 拒绝群 transaction 推送；启用 `device.mls` 后，Device reader 验证 Welcome、原签 stream 与 MLS 群状态，并耐久交付解密消息。支持媒体的消费者单独取得经过当前权限核验和解密的附件。
 - **出站(app → arkret)**:适配器收到 app 消息(gateway/长轮询/webhook)→
   `MessageContext::submit_app_message` → 查找已持久化的 per-user Ghost Actor 映射；首次用户通过
-  Station preview → Applet `managed-actors/author` → Station commit 创建正式
+  Station preview → Applet `configurations/execute` 内部签发 → Station commit 创建正式
   Ghost，再构造带 `external_ref` 溯源的 `ak.message.create` 事件并提交。Ghost WebVH root/next key
   使用独立随机材料和配置的 32-byte key 加密落库；author ledger 按完整请求 digest 保存 exact
   bundle，按完整 scope 与外部 tuple 隔离身份，支持并发、重启和成功请求过期后的逐字重放；已接受 Ghost 复用原创建记录与完整 Realm ActorId，不创建另一份身份。纯 HTTP 桥的入站经各自

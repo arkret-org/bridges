@@ -119,11 +119,7 @@ impl Fixture {
             genesis_commit,
             producer_signer_fact: None,
             authority_transitions: vec![],
-            current_generation: 0,
-            current_service_id: station.service_id.clone(),
             current_route_record: serde_json::to_value(&station.resolution).unwrap(),
-            realm_stream_head: head,
-            bundle_issued_at: at,
             current_assertion: assertion,
         };
         let keys = RealmAuthorityKeyMap::new().with_key(
@@ -309,7 +305,7 @@ impl Fixture {
             json!({"kind":"manager_native","enabled":true,"pending":null,
                 "content_backup_recipient":old_control["recovery"]["content_backup_recipient"],
                 "content_backup_recipient_ref":before}),
-            json!({"current_device_generation_ref":1}),
+            json!({"current_device_generation":1}),
             json!("active"),
             json!("active"),
         ];
@@ -324,7 +320,7 @@ impl Fixture {
             })
             .collect::<Vec<_>>();
         let current = serde_json::from_value(json!({
-            "realm_id":genesis.require_realm_id().unwrap(),"actor_id":actor,"purpose":"current",
+            "realm_id":genesis.require_realm_id().unwrap(),"actor_id":actor,"material_kind":"current",
             "request_digest":Hash::new(canonical_sha256(&entries).unwrap()).unwrap(),
             "request_nonce":"BBBBBBBBBBBBBBBBBBBBBB",
             "requester_actor_id":ActorId::service(station.service_id.clone()),

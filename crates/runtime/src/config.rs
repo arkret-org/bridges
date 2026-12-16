@@ -54,7 +54,7 @@ pub struct BridgeConfig {
     #[serde(default = "default_webhook_bind")]
     pub webhook_bind: String,
     /// Internal admin/edge listen port. The trusted applet protocol plane
-    /// (`/_arkret/edge/applet/*`) and the ops plane (`/health` + `/metrics`)
+    /// (`/_arkret/edge/applets/*`) and the ops plane (`/health` + `/metrics`)
     /// bind here, separated from the public webhook plane so that "no reverse
     /// proxy configured" still yields plane isolation by default. When omitted,
     /// it falls back to `port + 1000`.
@@ -237,7 +237,7 @@ impl ManagedDeviceBootstrapConfig {
             for action in [
                 Action::SelfKeysBackupsResourceReplaceV1,
                 Action::SelfKeysBackupsReadListV1,
-                Action::SelfKeysBackupsCommandIssueUnlockChallengeV1,
+                Action::SelfKeysBackupUnlockChallengeCommandIssueV1,
                 Action::SelfKeysBackupsCommandUnlockV1,
             ] {
                 if !self.actions.contains(&action) {
@@ -579,7 +579,7 @@ mod tests {
         let backup_actions = [
             Action::SelfKeysBackupsResourceReplaceV1,
             Action::SelfKeysBackupsReadListV1,
-            Action::SelfKeysBackupsCommandIssueUnlockChallengeV1,
+            Action::SelfKeysBackupUnlockChallengeCommandIssueV1,
             Action::SelfKeysBackupsCommandUnlockV1,
         ];
         for publisher in [Action::MessageCreate, Action::StrandCreate] {

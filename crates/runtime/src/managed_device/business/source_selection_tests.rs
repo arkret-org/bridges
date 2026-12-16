@@ -18,15 +18,15 @@ fn terminal_parent_requires_one_exact_registered_scope_resource() {
     let fixture: CapabilityGrant = serde_json::from_value(serde_json::json!({
         "id":arkret::GrantId::from_event_id(&arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256,[64;32])),
         "schema":"ak.schema.capability.v1", "realm_id":realm,
-        "issuer_id":ActorId::service("ak:did_core:web:applet.example".parse().unwrap()),
+        "issuer_actor_id":ActorId::service("ak:did_core:web:applet.example".parse().unwrap()),
         "subject":ActorId::service("ak:did_core:web:applet.example".parse().unwrap()),
         "actions":["ak.message.create"], "resources":[WireResourceSelector::realm(other.clone())],
         "constraints":[], "issued_at":"2026-10-21T01:00:00.000Z", "status":"active",
         "authority_depth":1,
         "issuer_authority_refs":[{"kind":"realm_root","realm_id":realm,"authority_generation":"0",
-            "authority_event_ref":arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256,[66;32])}],
+            "authority_event_id":arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256,[66;32])}],
         "authority_root_ref":{"kind":"realm_root","realm_id":realm,"authority_generation":"0",
-            "authority_event_ref":arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256,[66;32])},
+            "authority_event_id":arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256,[66;32])},
     })).unwrap();
     assert!(!parent_scope_candidate(&fixture, &scope));
     let mut grants = [fixture.clone(), fixture.clone()];
@@ -52,7 +52,13 @@ fn terminal_parent_requires_one_exact_registered_scope_resource() {
     );
     narrowed.resources = vec![WireResourceSelector::realm(realm.clone())];
     assert!(parent_scope_candidate(&narrowed, &scope));
-    narrowed.resources[0].match_scope = Some(arkret::ResourceMatchScope::RealmWide);
+    narrowed.resources[0] = WireResourceSelector::all_spaces(realm.clone());
+    assert!(
+        serde_json::from_value::<WireResourceSelector>(
+            serde_json::json!({"kind":"realm","realm_id":realm,"match_scope":"realm_wide"})
+        )
+        .is_err()
+    );
     assert!(!parent_scope_candidate(&narrowed, &scope));
     let realm_scope = ScopeRef::Realm {
         realm_id: realm.clone(),

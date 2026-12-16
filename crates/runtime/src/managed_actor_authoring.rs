@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use arkret::canonical::{canonical_json_bytes, canonical_sha256};
-use arkret::signatures::{Ed25519DetachedJwsVerifier, PublicKeyMaterial};
+use arkret::signatures::PublicKeyMaterial;
 use arkret::{
     AppletId, AppletManagedActorAuthoringRequest, AppletManagedActorPurpose, Did,
     DidBindingEvidenceKind, DidBindingEvidenceReceipt, DidBindingMethodProof, DidCoreId, Event,
@@ -519,17 +519,16 @@ impl ManagedActorAuthoringService {
                 )
                 .await?
         };
-        Ed25519DetachedJwsVerifier::new()
-            .verify_detached_jws(
-                &request.proof.jws,
-                &request.proof_binding_bytes()?,
-                &public_key,
-            )
-            .map_err(|error| {
-                BridgeError::App(format!(
-                    "managed actor authoring request proof is invalid: {error}"
-                ))
-            })?;
+        arkret::signatures::proof::verify_ed25519_raw_transcript_signature(
+            &request.proof_binding_bytes()?,
+            &request.proof.signature,
+            &public_key,
+        )
+        .map_err(|error| {
+            BridgeError::App(format!(
+                "managed actor authoring request proof is invalid: {error}"
+            ))
+        })?;
         let service_method = self.edge.service_verification_method()?;
         if require_fresh && !epoch.contains_signing_key(service_method.as_str()) {
             return Err(BridgeError::App(
@@ -1928,11 +1927,11 @@ mod ghost_bundle_tests {
     async fn author_route_renders_registered_problem_details_envelope() {
         use salvo::test::{ResponseExt, TestClient};
 
-        let router = Router::with_path("_arkret/edge/applet/managed-actors/author")
+        let router = Router::with_path("_arkret/edge/applets/managed-actors/author")
             .post(author_managed_actor);
         let service = salvo::Service::new(router);
         let mut missing_state =
-            TestClient::post("http://127.0.0.1/_arkret/edge/applet/managed-actors/author")
+            TestClient::post("http://127.0.0.1/_arkret/edge/applets/managed-actors/author")
                 .json(&json!({}))
                 .send(&service)
                 .await;

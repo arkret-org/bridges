@@ -554,7 +554,6 @@ impl ManagedDeviceRuntime {
             installation_nonce: None,
             full_manifest_digest: None,
             effective_scope: device.effective_scope.clone(),
-            mls_group_id: transition.mls_group_id,
             target_commit_event_ref: accepted.event.event_id.clone(),
             target_epoch: transition.next_epoch,
             caller_actor_id: device.actor_id.clone(),
@@ -645,7 +644,6 @@ impl ManagedDeviceRuntime {
                 || request.recipient_id != claim.issuer_station_id
                 || request.keypackage_ref != claim.keypackage_ref
                 || request.effective_scope != claim.intended_scope
-                || request.mls_group_id != claim.mls_group_id
                 || claim.authorization_event_ref != device.authorization_event_id
                 || !route.authority.authorizes_issuer_at(
                     &claim.issuer_station_id,

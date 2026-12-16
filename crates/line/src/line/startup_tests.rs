@@ -129,7 +129,7 @@ async fn configured_callback_constructs_and_serves_only_its_public_route() {
         .send(&service)
         .await;
     assert_eq!(response.status_code, Some(StatusCode::UNAUTHORIZED));
-    let response = TestClient::get("http://bridge.example/_arkret/edge/applet/ping")
+    let response = TestClient::get("http://bridge.example/_arkret/edge/applets/ping")
         .send(&service)
         .await;
     assert_eq!(response.status_code, Some(StatusCode::NOT_FOUND));

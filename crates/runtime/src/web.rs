@@ -1,5 +1,5 @@
 //! salvo HTTP service: health check / metrics / provisioning, plus mounting
-//! the arkret applet routes (`/_arkret/edge/applet/*`) to receive event pushes
+//! the arkret applet routes (`/_arkret/edge/applets/*`) to receive event pushes
 //! from the arkret server.
 
 use std::sync::Arc;
@@ -173,7 +173,7 @@ pub async fn serve(
     });
 
     // Internal plane: the trusted applet protocol surface
-    // (`/_arkret/edge/applet/*`), the ops surface (`/health` + `/metrics`) and
+    // (`/_arkret/edge/applets/*`), the ops surface (`/health` + `/metrics`) and
     // the operator command surface (`/admin/*`) share one loopback-by-default
     // acceptor. Keeping these off the public webhook bind means "no reverse
     // proxy configured" still isolates the trusted and ops planes from the
@@ -440,7 +440,7 @@ fn applet_router(state: AppletWebState) -> Router {
 }
 
 fn applet_routes() -> Router {
-    Router::with_path("_arkret/edge/applet")
+    Router::with_path("_arkret/edge/applets")
         .push(
             Router::with_path("ping")
                 .hoop(OperationBinding(
@@ -458,16 +458,16 @@ fn applet_routes() -> Router {
         .push(
             Router::with_path("transactions")
                 .hoop(OperationBinding(
-                    ServiceOperationId::EDGE_APPLET_COMMAND_TRANSACTION_V1,
+                    ServiceOperationId::EDGE_APPLET_TRANSACTION_COMMAND_SUBMIT_V1,
                 ))
                 .post(applet_transactions),
         )
         .push(
-            Router::with_path("actors/{actor_id}")
+            Router::with_path("actors/resolve")
                 .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_ACTOR_READ_RESOLVE_V1,
                 ))
-                .get(applet_actor),
+                .post(applet_actor),
         )
         .push(
             Router::with_path("realms/{realm_id_or_alias}")
@@ -479,14 +479,14 @@ fn applet_routes() -> Router {
         .push(
             Router::with_path("protocols/{protocol}")
                 .hoop(OperationBinding(
-                    ServiceOperationId::EDGE_APPLET_READ_PROTOCOL_METADATA_V1,
+                    ServiceOperationId::EDGE_APPLET_PROTOCOL_RESOURCE_GET_V1,
                 ))
                 .get(applet_protocol),
         )
         .push(
-            Router::with_path("third-party/locations")
+            Router::with_path("third-party-locations/resolve")
                 .hoop(OperationBinding(
-                    ServiceOperationId::EDGE_APPLET_THIRD_PARTY_LOCATIONS_READ_LIST_V1,
+                    ServiceOperationId::EDGE_APPLET_THIRD_PARTY_LOCATION_READ_RESOLVE_V1,
                 ))
                 .get(applet_third_party_unsupported),
         )
@@ -603,7 +603,7 @@ fn managed_applet_router_with_manager_and_bundles(
         .push(author.router())
         .push(completion)
         .push(
-            Router::with_path("_arkret/edge/applet/configuration")
+            Router::with_path("_arkret/edge/applets/configurations/execute")
                 .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1,
                 ))
@@ -707,9 +707,9 @@ impl ManagedAppletHttpHost {
 /// Canonical historical completion receiver for an embedded Applet host.
 /// Uses the edge's durable custody store and current governance verification.
 pub fn managed_completion_router(edge: Arc<crate::ArkretEdge>) -> Result<Router> {
-    Ok(Router::with_path("_arkret/edge/applet/transactions")
+    Ok(Router::with_path("_arkret/edge/applets/transactions")
         .hoop(OperationBinding(
-            ServiceOperationId::EDGE_APPLET_COMMAND_TRANSACTION_V1,
+            ServiceOperationId::EDGE_APPLET_TRANSACTION_COMMAND_SUBMIT_V1,
         ))
         .hoop(affix_state::inject(completion_state(edge)?))
         .post(applet_transactions))
@@ -968,9 +968,21 @@ async fn applet_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     let Some(state) = applet_state(depot, res) else {
         return;
     };
-    let raw = req.param::<String>("actor_id").unwrap_or_default();
-    let actor: arkret::ActorId = match serde_json::from_str(&raw) {
-        Ok(actor) => actor,
+    let bytes = match req
+        .payload_with_max_size(MAX_APPLET_TRANSACTION_BODY_BYTES)
+        .await
+    {
+        Ok(bytes) => bytes.to_vec(),
+        Err(error) => {
+            bad_request(res, error.to_string());
+            return;
+        }
+    };
+    let actor = match serde_json::from_slice::<
+        arkret_models_integration::AppletActorResolveRequestBody,
+    >(&bytes)
+    {
+        Ok(body) => body.actor_id,
         Err(_) => {
             applet_error(
                 res,
@@ -981,19 +993,11 @@ async fn applet_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             return;
         }
     };
-    if actor.validate().is_err()
-        || arkret::canonical::canonical_json_bytes(&actor)
-            .map_or(true, |bytes| bytes != raw.as_bytes())
-    {
-        applet_error(
-            res,
-            StatusCode::BAD_REQUEST,
-            "param_invalid",
-            "complete canonical ActorId required",
-        );
+    if actor.validate().is_err() || actor.as_realm_actor_id().is_none() {
+        bad_request(res, "complete Realm ActorId required");
         return;
     }
-    match managed_actor_view(req, state, &actor).await {
+    match managed_actor_view(req, state, &actor, &bytes).await {
         Ok(view) => res.render(Json(view)),
         Err(error) => {
             tracing::warn!(%error, "Managed actor lookup remains unavailable");
@@ -1004,8 +1008,10 @@ async fn applet_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) 
 
 async fn managed_actor_view(
     req: &Request,
+
     state: &AppletWebState,
     actor: &arkret::ActorId,
+    bytes: &[u8],
 ) -> Result<arkret_models_integration::AppletActorView> {
     let raw = arkret::canonical::canonical_json_string(actor)?;
     let id = actor
@@ -1020,14 +1026,15 @@ async fn managed_actor_view(
         return Err(BridgeError::App("unknown managed actor".into()));
     }
     let route = state.edge.realm_route(&id.realm_id).await?;
-    verify_http_applet_request(
+    verify_http_applet_request_with_scenario(
         req,
         &collect_headers(req),
-        &[],
+        bytes,
         &state.config,
         state.did_authority.bindings(),
-        false,
         Some(&route),
+        HttpSignatureScenario::ServiceToServiceV1,
+        &["content-digest"],
     )
     .map_err(|error| BridgeError::App(error.message))?;
     let selector = arkret::CurrentSelector::RealmActorManager {
@@ -1215,12 +1222,12 @@ fn verify_http_applet_request(
         config,
         bindings,
         realm_route,
+        HttpSignatureScenario::ServiceToServiceV1,
         if require_content_digest {
-            HttpSignatureScenario::AppletTransactionV1
+            &["content-digest", "idempotency-key"]
         } else {
-            HttpSignatureScenario::ServiceToServiceV1
+            &[]
         },
-        &[],
     )
 }
 
@@ -1434,7 +1441,7 @@ fn request_target_uri(
 }
 
 /// Render the RFC 9457 Problem Details response with a registry error code. The protocol
-/// surface (`/_arkret/edge/applet/*`) is part of the universal failure surface
+/// surface (`/_arkret/edge/applets/*`) is part of the universal failure surface
 /// in `operations-error-mapping.json`, so the `code` must come from the closed
 /// `error-code-registry.json` set rather than being a free-form string.
 pub(crate) fn applet_error(
@@ -1666,10 +1673,11 @@ mod tests {
             "third_party/users",
             "third_party/locations",
         ] {
-            let response =
-                TestClient::get(format!("https://applet.example/_arkret/edge/applet/{path}"))
-                    .send(&service)
-                    .await;
+            let response = TestClient::get(format!(
+                "https://applet.example/_arkret/edge/applets/{path}"
+            ))
+            .send(&service)
+            .await;
             assert_eq!(response.status_code, Some(StatusCode::NOT_FOUND), "{path}");
         }
     }

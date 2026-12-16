@@ -23,8 +23,6 @@ struct Execution {
     intent: Intent,
     started: bool,
     preview: Option<AppletManagedActorAuthoringRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    author_request_id: Option<arkret_wire::RequestId>,
     outcome: Outcome,
 }
 
@@ -47,20 +45,6 @@ fn storage_key(intent: &Intent) -> Result<String> {
             &intent.request_id,
         ))?
     ))
-}
-
-fn fresh_request_id() -> Result<arkret_wire::RequestId> {
-    arkret_wire::new_prefixed_uuid7("ak:request:")
-        .parse()
-        .map_err(invalid)
-}
-
-impl Execution {
-    fn preview_request_id(&self) -> Result<arkret_wire::RequestId> {
-        self.author_request_id
-            .clone()
-            .ok_or_else(|| invalid("new Bot configuration lacks its persisted author_request_id"))
-    }
 }
 
 impl AppletConfigurationService {
@@ -119,13 +103,27 @@ impl AppletConfigurationService {
         let key = storage_key(&request.intent)?;
         loop {
             let (raw, mut record) = self.load_or_create(&key, &request.intent)?;
+            if let Some(incoming) = &request.authoring_request {
+                Self::check_preview(&record, incoming)?;
+                if let Some(frozen) = &record.preview {
+                    if frozen.canonical_digest()? != incoming.canonical_digest()? {
+                        return Err(invalid(
+                            "duplicate_conflict: signed Bot authoring request changed",
+                        ));
+                    }
+                } else if record.outcome.status == Status::Pending {
+                    record.preview = Some(incoming.clone());
+                    self.replace(&key, &raw, &record)?;
+                    continue;
+                }
+            }
             if record.outcome.status != Status::Pending {
                 // Candidate means only that authoring completed. Cancellation
                 // after it was released is settled by the Station's atomic
                 // candidate/admission ledger, not by pretending to undo it here.
                 return Ok(record.outcome);
             }
-            if request.command == Command::Recover && !record.started {
+            if request.command == Command::Recover {
                 return Ok(record.outcome);
             }
             if request.command == Command::Cancel {
@@ -141,39 +139,10 @@ impl AppletConfigurationService {
                 continue;
             }
             match &record.intent.selection {
-                Selection::NewBot { display_name } => {
-                    if let Some(preview) = &record.preview
-                        && (preview.expires_at <= Utc::now()
-                            || preview.governance_station_id
-                                != *route.authority.current_service_id())
-                        && self.authoring.retire_unsigned_preview(preview).await?
-                    {
-                        record.preview = None;
-                        self.replace(&key, &raw, &record)?;
-                        continue;
-                    }
-                    if record.preview.is_none() {
-                        let preview = route
-                            .client
-                            .applet_bot_prepare(
-                                &record.intent.applet_id,
-                                &arkret::AppletBotPrepareRequestBody {
-                                    effective_scope: record.intent.effective_scope.clone(),
-                                    service_id: record.intent.service_id.clone(),
-                                    request_id: record.preview_request_id()?,
-                                    display_name: display_name.clone(),
-                                },
-                            )
-                            .await?
-                            .authoring_request;
-                        Self::check_preview(&record, &preview)?;
-                        record.preview = Some(preview);
-                        // Freeze the exact signed preview before generating keys.
-                        // Concurrent requests must recover this winner's preview.
-                        self.replace(&key, &raw, &record)?;
-                        continue;
-                    }
-                    let preview = record.preview.as_ref().expect("checked preview");
+                Selection::NewBot { .. } => {
+                    let Some(preview) = record.preview.as_ref() else {
+                        return Err(invalid("missing frozen Bot authoring request"));
+                    };
                     Self::check_preview(&record, preview)?;
                     let event = self.manager.author(preview).await?;
                     record.outcome = self.outcome(&record.intent, Status::Candidate)?;
@@ -210,7 +179,7 @@ impl AppletConfigurationService {
         if basis.applet_id != intent.applet_id
             || basis.service_id != intent.service_id
             || basis.effective_scope != intent.effective_scope
-            || basis.request_id != record.preview_request_id()?
+            || basis.request_id != intent.request_id
             || &basis.display_name != display_name
             || basis.registration_event_ref != intent.registration_ref.event_id
         {
@@ -293,7 +262,7 @@ impl AppletConfigurationService {
             evaluated_at: arkret::canonical::normalize_timestamp_canonical(Utc::now()),
             proof: AppletConfigurationSignature {
                 verification_method: self.edge.service_verification_method()?,
-                jws: String::new(),
+                signature: String::new(),
             },
             create_event: None,
         };
@@ -318,10 +287,6 @@ impl AppletConfigurationService {
                 intent: intent.clone(),
                 started: false,
                 preview: None,
-                author_request_id: match &intent.selection {
-                    Selection::NewBot { .. } => Some(fresh_request_id()?),
-                    Selection::ExistingRealmActor { .. } => None,
-                },
                 outcome: self.outcome(intent, Status::Pending)?,
             };
             let raw = self.authoring.encrypt_key_material(key, &record)?;
@@ -672,11 +637,11 @@ mod tests {
             &history,
         )
         .unwrap();
-        for path in ["configuration", "transactions"] {
+        for path in ["configurations/execute", "transactions"] {
             let (status, _, bytes) = embedded
                 .receive(
                     salvo::http::Method::POST,
-                    format!("https://applet.example/_arkret/edge/applet/{path}")
+                    format!("https://applet.example/_arkret/edge/applets/{path}")
                         .parse()
                         .unwrap(),
                     salvo::http::HeaderMap::new(),
@@ -689,7 +654,7 @@ mod tests {
             assert_eq!(problem.code(), "schema_violation", "{path}");
         }
         let mut headers = salvo::http::HeaderMap::new();
-        let uri = "https://applet.example/_arkret/edge/applet/configuration"
+        let uri = "https://applet.example/_arkret/edge/applets/configurations/execute"
             .parse::<salvo::http::uri::Uri>()
             .unwrap();
         // The framework default must not truncate a permitted operation body.
@@ -822,8 +787,8 @@ mod tests {
             let store = file.open();
             let service = configuration_service(edge(store.clone()), &archive);
             let (_, record) = service.load_or_create(&key, &intent).unwrap();
-            original_id = record.author_request_id.clone().unwrap();
-            assert_ne!(original_id, intent.request_id);
+            original_id = record.intent.request_id.clone();
+            assert_eq!(original_id, intent.request_id);
             original = arkret::canonical::canonical_json_bytes(&record.outcome).unwrap();
             let rows = store
                 .entries_with_prefix("applet-configuration/v1/")
@@ -839,7 +804,7 @@ mod tests {
         let store = file.open();
         let service = configuration_service(edge(store.clone()), &archive);
         let (raw, record) = service.load_or_create(&key, &intent).unwrap();
-        assert_eq!(record.preview_request_id().unwrap(), original_id);
+        assert_eq!(record.intent.request_id, original_id);
         assert_eq!(
             arkret::canonical::canonical_json_bytes(&record.outcome).unwrap(),
             original
@@ -880,6 +845,6 @@ mod tests {
         let (_, terminal) = service.load_or_create(&key, &intent).unwrap();
         assert_eq!(terminal.outcome.status, Status::Cancelled);
         assert!(terminal.preview.is_none());
-        assert_eq!(worker.author_request_id, terminal.author_request_id);
+        assert_eq!(worker.intent.request_id, terminal.intent.request_id);
     }
 }

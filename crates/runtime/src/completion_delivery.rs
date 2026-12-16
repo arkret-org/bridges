@@ -102,11 +102,11 @@ pub fn precheck_applet_completion_envelope(
         raw_body,
     )?;
     let input = parse_signature_input(&input).map_err(CompletionAdmissionError::invalid)?;
-    let policy =
-        SignatureVerificationPolicy::for_scenario(HttpSignatureScenario::AppletTransactionV1, &[])
-            .map_err(|error| {
-                CompletionAdmissionError::from(HttpMessageVerificationError::Policy(error))
-            })?;
+    let policy = SignatureVerificationPolicy::for_scenario(
+        HttpSignatureScenario::ServiceToServiceV1,
+        &["content-digest", "idempotency-key"],
+    )
+    .map_err(|error| CompletionAdmissionError::from(HttpMessageVerificationError::Policy(error)))?;
     policy
         .validate(
             &input,
@@ -118,11 +118,11 @@ pub fn precheck_applet_completion_envelope(
         })?;
     // A required binding component must have a real field value as well as
     // appearing in Signature-Input. Derive that set from the same SDK profile.
-    for component in
-        http_signature_scenario_components(HttpSignatureScenario::AppletTransactionV1, &[])
-            .map_err(|error| {
-                CompletionAdmissionError::from(HttpMessageVerificationError::Policy(error))
-            })?
+    for component in http_signature_scenario_components(
+        HttpSignatureScenario::ServiceToServiceV1,
+        &["content-digest", "idempotency-key"],
+    )
+    .map_err(|error| CompletionAdmissionError::from(HttpMessageVerificationError::Policy(error)))?
     {
         if let Component::Header(name) = component
             && parts.header(&name).is_none()
@@ -245,11 +245,11 @@ fn verify_delivery_signature(
         .map_err(CompletionAdmissionError::invalid)?;
     let public_key =
         public_key_from_bytes(&key_bytes).map_err(CompletionAdmissionError::invalid)?;
-    let policy =
-        SignatureVerificationPolicy::for_scenario(HttpSignatureScenario::AppletTransactionV1, &[])
-            .map_err(|error| {
-                CompletionAdmissionError::from(HttpMessageVerificationError::Policy(error))
-            })?;
+    let policy = SignatureVerificationPolicy::for_scenario(
+        HttpSignatureScenario::ServiceToServiceV1,
+        &["content-digest", "idempotency-key"],
+    )
+    .map_err(|error| CompletionAdmissionError::from(HttpMessageVerificationError::Policy(error)))?;
     let verified = verify_signed_canonical_json_message(
         &request.method,
         &request.target_uri,
@@ -276,7 +276,7 @@ fn verify_delivery_signature(
     };
     Ok(AppletDeliveryAuthenticationRecord {
         operation_id: ServiceOperationId::from_wire(
-            ServiceOperationId::EDGE_APPLET_COMMAND_TRANSACTION_V1,
+            ServiceOperationId::EDGE_APPLET_TRANSACTION_COMMAND_SUBMIT_V1,
         )
         .ok_or_else(|| CompletionAdmissionError::invalid("missing operation descriptor"))?,
         direction: AppletDeliveryDirection::NodeToApplet,
@@ -327,9 +327,9 @@ mod tests {
         let digest = ContentDigest::compute(body, ContentDigestAlgorithm::Sha256);
         let mut request = SignedRequestParts {
             method: "POST".into(),
-            target_uri: "https://applet.example/_arkret/edge/applet/transactions".into(),
+            target_uri: "https://applet.example/_arkret/edge/applets/transactions".into(),
             authority: "applet.example".into(),
-            path: "/_arkret/edge/applet/transactions".into(),
+            path: "/_arkret/edge/applets/transactions".into(),
             headers: vec![
                 (
                     "source-service-id".into(),
@@ -346,8 +346,8 @@ mod tests {
         };
         let signed = sign_http_message_for_scenario(
             &request,
-            HttpSignatureScenario::AppletTransactionV1,
-            &[],
+            HttpSignatureScenario::ServiceToServiceV1,
+            &["content-digest", "idempotency-key"],
             "sig1",
             "did:webvh:zstation:station.example#key-1",
             created,

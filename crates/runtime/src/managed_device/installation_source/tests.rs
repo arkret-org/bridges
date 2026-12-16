@@ -76,16 +76,12 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
             registration_epoch_evidence: evidence,
         },
         proof: arkret_models_integration::DetachedProof {
-            kind: "detached_jws".into(),
             verification_method: arkret::DidUrl::new("did:web:applet.example#admin").unwrap(),
-            payload_digest: epoch.clone(),
             created_at: now,
             domain: None,
             audience: None,
-            jws: "fixture..fixture".into(),
-            extra: Default::default(),
+            signature: arkret_canonical::base64url_encode([1u8; 64]),
         },
-        created_at: now,
     };
     let registration = SignedEventFixtureBuilder::new(
         "ak.applet.registration",
@@ -101,11 +97,11 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
         signed_commit(&method, &key, &registration, 0, None, root.clone(), None).unwrap();
     // The source is a real typed installation grant, not a fabricated join action.
     let body = json!({
-        "schema":"ak.schema.capability.v1", "realm_id":realm, "issuer_id":service, "subject":service,
+        "schema":"ak.schema.capability.v1", "realm_id":realm, "issuer_actor_id":service, "subject":service,
         "actions":["ak.applet.bot.provision"], "resources":[{"kind":"realm","realm_id":realm}],
         "constraints":[GrantConstraint::applet_authority(applet.clone(), service.clone(), epoch.clone())],
         "issued_at":arkret_canonical::format_timestamp_canonical(now),
-        "issuer_authority_refs":[{"kind":"realm_root","realm_id":realm,"authority_event_ref":root,"authority_generation":"0"}],
+        "issuer_authority_refs":[{"kind":"realm_root","realm_id":realm,"authority_event_id":root,"authority_generation":"0"}],
     });
     let grant = SignedEventFixtureBuilder::new(
         "ak.capability.grant",

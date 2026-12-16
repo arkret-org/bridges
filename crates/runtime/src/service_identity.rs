@@ -128,7 +128,7 @@ pub(crate) fn router(config: &Config) -> Result<salvo::Router> {
             .get(public_resource);
         if canonical {
             resource = resource.hoop(crate::web::OperationBinding(
-                arkret::ServiceOperationId::OPEN_SERVICE_READ_RESOLUTION_V1,
+                arkret::ServiceOperationId::OPEN_SERVICE_RESOLUTION_RESOURCE_GET_V1,
             ));
         }
         router = router.push(resource);
