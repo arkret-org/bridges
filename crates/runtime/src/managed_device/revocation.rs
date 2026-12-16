@@ -368,7 +368,6 @@ impl ManagedDeviceRuntime {
                     arkret::RealmActorControlHttpMetadata {
                         actor_id: saved.event.actor_id.clone(),
                         control_ref: current.reference,
-                        nonce: crate::realm_governance::nonce()?,
                     },
                     route.authority.current_service_id().clone(),
                     arkret::http_client::HttpMessageSigner::new(

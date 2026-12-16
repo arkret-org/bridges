@@ -2,7 +2,6 @@
 //! with the governing Station; this journal never manufactures a Commit.
 use std::sync::Arc;
 
-use arkret::signatures::Ed25519DetachedJwsVerifier;
 use arkret::{ActorId, AppletManagedActorAuthoringRequest, CommittedEventRef};
 use arkret_models_integration::{
     AppletConfigurationCommand as Command, AppletConfigurationExecutionIntent as Intent,
@@ -26,7 +25,6 @@ struct Execution {
     preview: Option<AppletManagedActorAuthoringRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     author_request_id: Option<arkret_wire::RequestId>,
-    review_request_id: arkret_wire::RequestId,
     outcome: Outcome,
 }
 
@@ -111,10 +109,6 @@ impl AppletConfigurationService {
                 "configuration is not on the verified governance chain",
             ));
         }
-        let key = route.station_key(&request.proof.verification_method, request.issued_at)?;
-        Ed25519DetachedJwsVerifier::new()
-            .verify_detached_jws(&request.proof.jws, &request.signature_payload()?, &key)
-            .map_err(invalid)?;
         Ok(route)
     }
 
@@ -129,9 +123,6 @@ impl AppletConfigurationService {
                 // Candidate means only that authoring completed. Cancellation
                 // after it was released is settled by the Station's atomic
                 // candidate/admission ledger, not by pretending to undo it here.
-                if request.command != Command::Cancel {
-                    self.ensure_review(&route, &record).await?;
-                }
                 return Ok(record.outcome);
             }
             if request.command == Command::Recover && !record.started {
@@ -199,54 +190,10 @@ impl AppletConfigurationService {
             }
             record.outcome.validate_for(&record.intent)?;
             if self.replace(&key, &raw, &record)? {
-                self.ensure_review(&route, &record).await?;
                 return Ok(record.outcome);
             }
             // Cancellation or a concurrent execution won while authoring.
             // Never release an unrecorded candidate after that CAS failed.
-        }
-    }
-
-    /// Only the actual Applet Service asks for review. The private reference
-    /// binds its exact original candidate to the administrator's frozen intent.
-    async fn ensure_review(&self, route: &RealmRoute, record: &Execution) -> Result<()> {
-        if record.outcome.status != Status::Candidate {
-            return Ok(());
-        }
-        let event = record
-            .outcome
-            .create_event
-            .as_ref()
-            .ok_or_else(|| invalid("configuration candidate absent"))?;
-        if crate::managed_authoring::creation_payload(event)?.expires_at <= Utc::now() {
-            // The governor already has any review registered while the candidate was fresh.
-            return Ok(());
-        }
-        let request = arkret_models_integration::ManagementReviewRequestBody {
-            request_id: record.review_request_id.to_string(),
-            effective_scope: record.intent.effective_scope.clone(),
-            management_operation: arkret_wire::ManagementOperation::CreateBot,
-            requester_actor_id: ActorId::service(record.intent.service_id.clone()),
-            target: arkret_models_integration::ManagementReviewTarget::Event {
-                event: event.clone(),
-            },
-            configuration_ref: Some(
-                arkret_models_integration::management_review::AppletConfigurationRef {
-                    request_id: record.intent.request_id.clone(),
-                    intent_digest: record.intent.digest()?,
-                },
-            ),
-        };
-        match route.client.management_review_request(&request).await {
-            Ok(outcome) => crate::arkret_edge::check_creation_review(&request, &outcome),
-            // No review is created when Policy permits direct admission. The
-            // governor still independently checks the candidate and Policy.
-            Err(error)
-                if error.error_code() == Some(arkret_wire::ErrorCode::FailedPrecondition) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
         }
     }
 
@@ -375,7 +322,6 @@ impl AppletConfigurationService {
                     Selection::NewBot { .. } => Some(fresh_request_id()?),
                     Selection::ExistingRealmActor { .. } => None,
                 },
-                review_request_id: fresh_request_id()?,
                 outcome: self.outcome(intent, Status::Pending)?,
             };
             let raw = self.authoring.encrypt_key_material(key, &record)?;
@@ -726,7 +672,7 @@ mod tests {
             &history,
         )
         .unwrap();
-        for path in ["configuration", "managed-actors/author", "transactions"] {
+        for path in ["configuration", "transactions"] {
             let (status, _, bytes) = embedded
                 .receive(
                     salvo::http::Method::POST,
@@ -877,7 +823,6 @@ mod tests {
             let service = configuration_service(edge(store.clone()), &archive);
             let (_, record) = service.load_or_create(&key, &intent).unwrap();
             original_id = record.author_request_id.clone().unwrap();
-            assert_ne!(original_id, record.review_request_id);
             assert_ne!(original_id, intent.request_id);
             original = arkret::canonical::canonical_json_bytes(&record.outcome).unwrap();
             let rows = store

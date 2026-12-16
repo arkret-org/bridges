@@ -212,17 +212,9 @@ impl ManagedActorAuthoringService {
         let begin: arkret::RealmActorRecoveryBeginPayload =
             serde_json::from_value(serde_json::to_value(&retained.begin.payload)?)?;
         let begin_ref = reference(commit);
-        let revision = CurrentRevision {
-            commit_id: commit.commit_id.clone(),
-            stream_position: commit.stream_position,
-        };
         let reset = arkret::RealmActorControlResetPayload {
             target_actor_id: prepared.actor_id.clone(),
             recovery_begin_ref: begin_ref,
-            expected_recovery_commit_id: revision.commit_id.clone(),
-            expected_manager_commit_id: begin.manager_ref.commit_id.clone(),
-            expected_control_commit_id: begin.expected_control_commit_id.clone(),
-            expected_device_generation_commit_id: revision.commit_id,
             published_method_history_evidence: retained.publication.clone(),
         };
         let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());

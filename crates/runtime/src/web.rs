@@ -512,7 +512,9 @@ fn service_description_router(
         arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_SERVICE_RESOLUTION_V1.to_owned(),
     ];
     if advertise_applet_bundle {
-        bundles.push(arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_V1.to_owned());
+        bundles.push(
+            arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_CURRENT_V1.to_owned(),
+        );
     }
     let description = BridgeAppletHandler::new(edge, None, authority)?
         .with_supported_operation_bundles(bundles)
@@ -1847,7 +1849,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&json!(
-                    arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_V1
+                    arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_CURRENT_V1
                 ))
         );
 

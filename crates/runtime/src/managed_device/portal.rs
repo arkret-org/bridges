@@ -67,15 +67,11 @@ impl ManagedDeviceRuntime {
         for row in &current.current_state_entries {
             let CurrentState::Value {
                 selector: CurrentSelector::Strand { strand_id },
-                source_stream_ref,
                 ..
             } = row
             else {
                 continue;
             };
-            if source_stream_ref != &stream {
-                return Err(invalid("portal projection contains another scope"));
-            }
             let event_id = arkret::EventId::from_token_bytes(strand_id.token_bytes())?;
             let original = garth::own_station_results::consume_own_station_device_event(
                 reader.client(),

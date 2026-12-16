@@ -319,7 +319,7 @@ impl Fixture {
             .zip(values)
             .map(|((selector, revision), value)| {
                 json!({"status":"present","current_state":{
-                    "selector":selector,"source_stream_ref":stream,"revision":revision,"value":value
+                    "selector":selector,"revision":revision,"value":value
                 },"source_ref":before})
             })
             .collect::<Vec<_>>();

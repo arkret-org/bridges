@@ -146,7 +146,6 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
                 kind: CapabilityGrantExactCurrentSelectorKind::CapabilityGrant,
                 grant_id: id.clone(),
             },
-            source_stream_ref: commit.stream_ref.clone(),
             revision: arkret::CurrentRevision {
                 commit_id: commit.commit_id.clone(),
                 stream_position: 1,

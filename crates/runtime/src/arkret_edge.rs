@@ -15,9 +15,6 @@
 //! diesel. The producer side holds no predecessor, position, or basis: the
 //! Station's `StreamCommit` is the only ordering fact.
 
-#[cfg(feature = "managed-authoring")]
-mod ghost_review;
-
 use std::sync::Arc;
 
 #[cfg(any(feature = "web", test))]
@@ -66,21 +63,6 @@ use crate::managed_authoring::{
     ManagedAuthoringIdentity, ManagedAuthoringRoots, creation_payload,
     validate_managed_authoring_completion, validate_prepared_ghost_signer,
 };
-
-#[cfg(feature = "managed-authoring")]
-pub(crate) fn check_creation_review(
-    request: &arkret_models_integration::ManagementReviewRequestBody,
-    outcome: &arkret_models_integration::ManagementReviewResponseBody,
-) -> Result<()> {
-    if outcome.request_id == request.request_id
-        && outcome.target_digest == request.target.canonical_target_digest()?
-    {
-        return Ok(());
-    }
-    Err(BridgeError::App(
-        "Creation review response differs from the original candidate".into(),
-    ))
-}
 
 /// Digest suite used for producer Event identities authored by this bridge.
 ///
@@ -1134,7 +1116,7 @@ impl BridgeAppletHandler {
         let service_did = edge.service_did.clone();
         let mut supported_operation_bundles = vec![
             arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_SERVICE_RESOLUTION_V1.to_owned(),
-            arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_V1.to_owned(),
+            arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_CURRENT_V1.to_owned(),
         ];
         supported_operation_bundles.sort();
         Ok(Self {
@@ -1419,8 +1401,8 @@ mod tests {
     use std::sync::Mutex;
 
     use arkret_wire::{
-        Base64UrlString, DetachedObjectSignature, DetachedSignatureAlgorithm,
-        DetachedSignatureContext, StreamCommit, StreamCommitAuthorityRef, StreamRef, event_spec,
+        Base64UrlString, DetachedObjectSignature, StreamCommit, StreamCommitAuthorityRef,
+        StreamRef, event_spec,
     };
 
     use super::*;
@@ -1619,30 +1601,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "managed-authoring")]
-    #[tokio::test]
-    async fn reviewed_ghost_keeps_its_original_across_restart_outside_the_delivery_queue() {
-        let store = Arc::new(MemoryAuthoringStore::default());
-        let edge = test_edge(store.clone());
-        let realm = RealmId::new("ak:realm:ATv-vc4S1M4y2UKNOZKUnGUsh_44w_q2QJ5JjDBYjZw5").unwrap();
-        let id =
-            arkret_wire::RequestId::new("ak:request:0195be74-0000-7000-8000-000000000001").unwrap();
-        let first = edge
-            .freeze_ghost_review(&realm, &id, ghost_payload(&edge))
-            .await
-            .unwrap();
-        let restarted = test_edge(store);
-        let retry = restarted
-            .freeze_ghost_review(&realm, &id, ghost_payload(&restarted))
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(first).unwrap(),
-            serde_json::to_value(retry).unwrap()
-        );
-        assert!(restarted.journal.pending_events().await.unwrap().is_empty());
-    }
-
     #[tokio::test]
     async fn standing_ghost_grant_carries_the_frozen_service_event_in_a_transaction() {
         let store = Arc::new(MemoryAuthoringStore::default());
@@ -1740,13 +1698,10 @@ mod tests {
         )
     }
 
-    fn commit_signature(context: DetachedSignatureContext) -> DetachedObjectSignature {
+    fn commit_signature() -> DetachedObjectSignature {
         DetachedObjectSignature {
-            context,
-            signature_algorithm: DetachedSignatureAlgorithm::Ed25519,
             verification_method: DidUrl::new("did:webvh:z6mkstation:station.example#key-1")
                 .unwrap(),
-            signed_digest: arkret::Hash::new(format!("sha256:{}", "00".repeat(32))).unwrap(),
             created_at: "2026-09-16T00:00:00Z".parse().unwrap(),
             signature: Base64UrlString::new("c2lnbmF0dXJl").unwrap(),
         }
@@ -1771,7 +1726,7 @@ mod tests {
                 ),
                 committed_at: "2026-09-16T00:00:00Z".parse().unwrap(),
                 producer_signer_fact_digest: None,
-                signature: commit_signature(DetachedSignatureContext::StreamCommit),
+                signature: commit_signature(),
             },
         }
     }
@@ -2325,13 +2280,18 @@ mod tests {
         let before = serde_json::to_vec(&original).unwrap();
         let mut bad_signature = original.event().clone();
         let proof = bad_signature.producer_proof.as_mut().unwrap();
-        let index = proof.jws.find("..").unwrap() + 2;
-        let changed = if proof.jws.as_bytes()[index] == b'A' {
+        let target = proof
+            .signature
+            .as_mut()
+            .or(proof.jws.as_mut())
+            .expect("producer proof signature");
+        let index = target.find("..").map_or(0, |pos| pos + 2);
+        let changed = if target.as_bytes()[index] == b'A' {
             "B"
         } else {
             "A"
         };
-        proof.jws.replace_range(index..index + 1, changed);
+        target.replace_range(index..index + 1, changed);
         let bad_signature =
             AuthoredEvent::from_verified_with_digest_suite(bad_signature, PRODUCER_DIGEST_SUITE)
                 .unwrap();
