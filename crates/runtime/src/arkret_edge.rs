@@ -1507,8 +1507,7 @@ mod tests {
             "device_id":"ak:device:01904100-0000-7000-8000-000000000003",
             "authorization_event_id":"ak:event:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "applet_id":edge.applet_id,
-            "effective_scope":{"kind":"realm","realm_id":"ak:realm:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
-            "nonce":"AAAAAAAAAAAAAAAAAAAAAA"
+            "effective_scope":{"kind":"realm","realm_id":"ak:realm:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
         })).unwrap();
         crate::managed_device::validate_transport_identity(
             &edge,

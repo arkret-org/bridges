@@ -93,8 +93,6 @@ impl ManagedDeviceRuntime {
             .expires_at
             .flatten()
             .ok_or_else(|| invalid("native reader has no original finite Device window"))?;
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|error| invalid(error.to_string()))?;
         let metadata = AppletManagedDeviceMetadata {
             actor_id: device.actor_id.clone(),
             device_id: device.device_id.clone(),
@@ -103,7 +101,6 @@ impl ManagedDeviceRuntime {
                 .applet_id
                 .ok_or_else(|| invalid("native reader has no accepted Applet"))?,
             effective_scope: device.effective_scope.clone(),
-            nonce: arkret::base64url_encode(nonce),
         };
         let key = SigningKey::from_bytes(&seed(&record.device_seed)?);
         let context = OwnStationDeviceSnapshot::new(

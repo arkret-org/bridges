@@ -888,8 +888,6 @@ impl ManagedDeviceRuntime {
             ));
         }
         let device_key = SigningKey::from_bytes(&seed(&record.device_seed)?);
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|e| BridgeError::Runtime(e.to_string()))?;
         let metadata = AppletManagedDeviceMetadata {
             actor_id: plan.actor_id.clone(),
             device_id: p.device_id.clone(),
@@ -898,7 +896,6 @@ impl ManagedDeviceRuntime {
                 .applet_id
                 .ok_or_else(|| invalid("accepted Device lost Applet identity"))?,
             effective_scope: effective_scope.clone(),
-            nonce: arkret::base64url_encode(nonce),
         };
         let realm = plan
             .actor_id

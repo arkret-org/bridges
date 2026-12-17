@@ -530,7 +530,6 @@ impl ManagedDeviceRuntime {
                         .clone()
                         .ok_or_else(|| invalid("retired Device Applet missing"))?,
                     effective_scope: scope.clone(),
-                    nonce: crate::realm_governance::nonce()?,
                 },
                 route.authority.current_service_id().clone(),
                 arkret::http_client::HttpMessageSigner::new(
