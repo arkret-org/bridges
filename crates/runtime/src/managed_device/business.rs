@@ -612,7 +612,7 @@ impl ManagedDeviceRuntime {
             .client()
             .submit_to_realm_authority(
                 &request,
-                &arkret::ClientRequestOptions::new().idempotency_key(event.event_id().as_str()),
+                &arkret::ClientRequestOptions::new(),
             )
             .await?
         else {

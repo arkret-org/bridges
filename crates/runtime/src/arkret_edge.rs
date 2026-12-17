@@ -249,7 +249,7 @@ impl ArkretEdge {
             .client
             .submit_to_realm_authority(
                 &request,
-                &ClientRequestOptions::new().idempotency_key(body.create_event.event_id.as_str()),
+                &ClientRequestOptions::new(),
             )
             .await?;
         let SelfAuthoritySubmitResponseBody::Ordinary(outcome) = outcome else {
@@ -949,7 +949,7 @@ impl ArkretEdge {
         let producer = self.publication_producer_context(&original.authored)?;
         let request = arkret::VerifiedSubmission::verify(request, |_| Ok(producer.clone()))
             .map_err(|error| BridgeError::Arkret(error.to_string()))?;
-        let options = ClientRequestOptions::new().idempotency_key(event.event_id().as_str());
+        let options = ClientRequestOptions::new();
         let route = self.realm_route(&event.require_realm_id()?).await?;
         let outcome = route
             .client

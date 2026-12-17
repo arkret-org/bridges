@@ -195,8 +195,7 @@ impl ManagedDeviceRuntime {
                         controller.signing_key,
                     ),
                 )?;
-                let options = arkret::ClientRequestOptions::new()
-                    .idempotency_key(prepared.event.event_id().as_str());
+                let options = arkret::ClientRequestOptions::new();
                 let SelfAuthoritySubmitResponseBody::Ordinary(outcome) =
                     client.submit_to_realm_authority(&request, &options).await?
                 else {

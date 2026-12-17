@@ -393,8 +393,7 @@ impl ManagedDeviceRuntime {
                 let SelfAuthoritySubmitResponseBody::Ordinary(outcome) = client
                     .submit_to_realm_authority(
                         &request,
-                        &arkret::ClientRequestOptions::new()
-                            .idempotency_key(saved.event.event_id().as_str()),
+                        &arkret::ClientRequestOptions::new(),
                     )
                     .await?
                 else {

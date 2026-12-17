@@ -779,8 +779,7 @@ impl ManagedDeviceRuntime {
             };
             let request = arkret::VerifiedSubmission::verify(request, |_| Ok(producer.clone()))
                 .map_err(|e| invalid(e.to_string()))?;
-            let options = arkret::ClientRequestOptions::new()
-                .idempotency_key(record.authorization.event_id().as_str());
+            let options = arkret::ClientRequestOptions::new();
             if auth_payload.expected_control_commit_id.as_ref() != Some(&control.revision.commit_id)
                 || control.control.control_method_kid.as_str()
                     != controller.signer.verification_method()
