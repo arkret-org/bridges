@@ -21,7 +21,6 @@ arkret-canonical = { workspace = true }
 anyhow = { workspace = true }
 arkret-bridge-messaging = { workspace = true, default-features = false }
 async-trait = { workspace = true }
-jiff = { workspace = true }
 jsonwebtoken = { workspace = true }
 salvo = { workspace = true }
 serde = { workspace = true }
