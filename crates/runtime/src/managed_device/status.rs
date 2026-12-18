@@ -245,7 +245,10 @@ impl ManagedDeviceRuntime {
                     })
                     .map_err(|error| invalid(error.to_string()))?;
                     let SelfAuthoritySubmitResponseBody::Ordinary(result) = client
-                        .submit_to_realm_authority(&request, &arkret::ClientRequestOptions::new())
+                        .submit_to_realm_authority(
+                            &request,
+                            &arkret::ClientRequestOptions::new(),
+                        )
                         .await?
                     else {
                         return Err(invalid("owner result is an unexpected aggregate"));

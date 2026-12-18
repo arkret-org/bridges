@@ -343,7 +343,10 @@ impl ManagedDeviceRuntime {
         let route = self.edge.realm_route(&event.require_realm_id()?).await?;
         let result = route
             .client
-            .submit_to_realm_authority(&request, &arkret::ClientRequestOptions::new())
+            .submit_to_realm_authority(
+                &request,
+                &arkret::ClientRequestOptions::new(),
+            )
             .await?;
         let SelfAuthoritySubmitResponseBody::Ordinary(outcome) = result else {
             return Err(invalid("recovery returned an aggregate response"));

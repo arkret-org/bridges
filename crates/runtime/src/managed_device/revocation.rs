@@ -391,7 +391,10 @@ impl ManagedDeviceRuntime {
                     arkret::VerifiedSubmission::verify(saved.request(), |_| Ok(producer.clone()))
                         .map_err(|error| invalid(error.to_string()))?;
                 let SelfAuthoritySubmitResponseBody::Ordinary(outcome) = client
-                    .submit_to_realm_authority(&request, &arkret::ClientRequestOptions::new())
+                    .submit_to_realm_authority(
+                        &request,
+                        &arkret::ClientRequestOptions::new(),
+                    )
                     .await?
                 else {
                     return Err(invalid("revoke proposal returned an aggregate result"));

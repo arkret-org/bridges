@@ -247,7 +247,10 @@ impl ArkretEdge {
         .map_err(|e| BridgeError::App(e.to_string()))?;
         let outcome = route
             .client
-            .submit_to_realm_authority(&request, &ClientRequestOptions::new())
+            .submit_to_realm_authority(
+                &request,
+                &ClientRequestOptions::new(),
+            )
             .await?;
         let SelfAuthoritySubmitResponseBody::Ordinary(outcome) = outcome else {
             return Err(BridgeError::App(
