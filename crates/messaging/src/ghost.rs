@@ -59,34 +59,74 @@ fn ghost_provision_idempotency_key(
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct MessageExternalRef {
-    schema: &'static str,
+pub(crate) struct ChannelOrigin {
     protocol: String,
-    tenant: String,
-    external_channel: String,
-    external_event_id: String,
-    normalized_sender: String,
-    source: String,
-    app_channel: String,
-    app_user: String,
-    app_message_id: String,
+    instance_id: String,
+    location_id: String,
+    event_id: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct DeleteExternalRef {
-    schema: &'static str,
-    protocol: String,
-    tenant: String,
-    external_channel: String,
-    external_target_event_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    external_event_id: Option<String>,
-    normalized_actor: String,
-    operation: &'static str,
-    reason: &'static str,
-    source: String,
-    app_channel: String,
-    app_message_id: String,
+impl ChannelOrigin {
+    fn new(protocol: String, instance_id: String, channel: &str, event: &str) -> Result<Self> {
+        if protocol.len() > 64
+            || !protocol
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_lowercase)
+            || !protocol
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
+        {
+            return Err(BridgeError::App("invalid bridge protocol".into()));
+        }
+        for id in [instance_id.as_str(), channel] {
+            arkret_wire::validate_bounded_non_typed_identifier(id, 256)
+                .map_err(|reason| BridgeError::App(reason.into()))?;
+            if id.trim() != id {
+                return Err(BridgeError::App("channel identifiers must be exact".into()));
+            }
+        }
+        if event.is_empty() || event.starts_with("ak:") {
+            return Err(BridgeError::App("invalid external event identity".into()));
+        }
+        Ok(Self {
+            protocol,
+            instance_id,
+            location_id: channel.into(),
+            event_id: event.into(),
+        })
+    }
+}
+
+/// A Ghost cannot be converted into a signing Realm actor. The managed
+/// publication API currently binds author and signer to one Device. Until
+/// both the wire envelope and Device custody can retain separate identities,
+/// leave the webhook unacknowledged instead of signing as the gateway.
+pub(crate) fn require_ghost_delivery(ghost: &GhostActorId, realm: &RealmId) -> Result<()> {
+    if &ghost.realm_ghost_id().realm_id != realm {
+        return Err(BridgeError::App(
+            "Ghost mapping belongs to another Realm".into(),
+        ));
+    }
+    Err(BridgeError::Runtime(
+        "unsupported Ghost delivery: cannot retain Ghost actor_id and gateway executed_by separately".into()
+    ))
+}
+
+#[test]
+fn two_keyless_authors_cannot_fall_back_to_gateway_signatures() {
+    let id = |seed| arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [seed; 32]);
+    let realm = RealmId::from_event_id(&id(1));
+    for seed in [2, 3] {
+        let author = GhostActorId::new(RealmGhostId::from_creation(realm.clone(), &id(seed)));
+        assert!(
+            serde_json::from_value::<arkret::ActorId>(serde_json::to_value(&author).unwrap())
+                .is_err()
+        );
+        let error = require_ghost_delivery(&author, &realm).unwrap_err();
+        assert!(error.is_retriable());
+        assert!(error.to_string().contains("unsupported Ghost delivery"));
+    }
 }
 
 /// Immutable accepted keyless Ghost identity; business delivery uses a
@@ -291,58 +331,47 @@ pub(crate) fn message_mapping_channel_key(config: &runtime::Config, app_channel:
 pub(crate) fn external_ref_for_message(
     config: &runtime::Config,
     msg: &InboundAppMessage,
-) -> MessageExternalRef {
-    let protocol = bridge_protocol(config);
-    let tenant = bridge_tenant(config);
-    let external_channel = normalized_external_id(&msg.app_channel);
-    let external_event_id = normalized_external_id(&msg.app_message_id);
-    let normalized_sender = normalized_external_id(&msg.app_user);
-
-    MessageExternalRef {
-        schema: EXTERNAL_REF_SCHEMA,
-        protocol,
-        tenant,
-        external_channel,
-        external_event_id,
-        normalized_sender,
-        source: config.bridge.bridge_id.clone(),
-        app_channel: msg.app_channel.clone(),
-        app_user: msg.app_user.clone(),
-        app_message_id: msg.app_message_id.clone(),
-    }
+) -> Result<ChannelOrigin> {
+    ChannelOrigin::new(
+        bridge_protocol(config),
+        bridge_tenant(config),
+        &msg.app_channel,
+        &msg.app_message_id,
+    )
 }
 
-/// External provenance for an app-side delete signal. This deliberately carries
-/// only IDs and coarse cause, never the message body.
 pub(crate) fn external_ref_for_delete(
     config: &runtime::Config,
     delete: &InboundAppDelete,
-) -> DeleteExternalRef {
-    let protocol = bridge_protocol(config);
-    let tenant = bridge_tenant(config);
-    let external_channel = normalized_external_id(&delete.app_channel);
-    let external_target_event_id = normalized_external_id(&delete.app_message_id);
-    let normalized_actor = normalized_external_id(&delete.app_user);
-    let external_event_id = delete
-        .source_event_id
-        .as_deref()
-        .map(normalized_external_id)
-        .filter(|value| !value.is_empty());
+) -> Result<ChannelOrigin> {
+    ChannelOrigin::new(
+        bridge_protocol(config),
+        bridge_tenant(config),
+        &delete.app_channel,
+        delete
+            .source_event_id
+            .as_deref()
+            .unwrap_or(&delete.app_message_id),
+    )
+}
 
-    DeleteExternalRef {
-        schema: EXTERNAL_REF_SCHEMA,
-        protocol,
-        tenant,
-        external_channel,
-        external_target_event_id,
-        external_event_id,
-        normalized_actor,
-        operation: "delete",
-        reason: delete.reason.as_external_ref_reason(),
-        source: config.bridge.bridge_id.clone(),
-        app_channel: delete.app_channel.clone(),
-        app_message_id: delete.app_message_id.clone(),
-    }
+#[test]
+fn business_origin_is_closed_and_channel_scoped() {
+    let origin = |instance: &str, channel: &str| {
+        ChannelOrigin::new("slack".into(), instance.into(), channel, "42")
+    };
+    let value = serde_json::to_value(origin("a", "channel").unwrap()).unwrap();
+    assert_eq!(
+        value,
+        json!({"protocol":"slack","instance_id":"a","location_id":"channel","event_id":"42"})
+    );
+    assert_ne!(
+        value,
+        serde_json::to_value(origin("b", "channel").unwrap()).unwrap()
+    );
+    assert!(origin("a", "ak:channel").is_err());
+    assert!(origin("a", " channel ").is_err());
+    assert!(origin("a", &"x".repeat(257)).is_err());
 }
 
 /// The external location reference identifying one app channel, in the §10.1

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkret_bridge_messaging::runtime::{BridgeError, Result, redact_sensitive_url_values};
+use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppDeleteReason, AppMessageRef, ExternalMediaRequest, InboundAppDelete, InboundAppMessage,
     InboundMediaAuthorization, MessageBridge, MessageContext, OutboundAppMessage,
@@ -58,39 +58,20 @@ impl MessageBridge for LineApp {
             ],
         });
 
-        let resp = ctx
+        let request = ctx
             .http
             .post("https://api.line.me/v2/bot/message/push")
             .bearer_auth(&self.channel_access_token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                BridgeError::App(format!(
-                    "LINE send failed: {}",
-                    redact_sensitive_url_values(e.to_string())
-                ))
-            })?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(BridgeError::App(format!(
-                "LINE send returned non-2xx: {status} {}",
-                redact_sensitive_url_values(detail)
-            )));
-        }
-
-        // The LINE push endpoint's successful response body contains no message
-        // id. Return the empty string when `x-line-request-id` is absent rather
-        // than falling back to the target id: a non-message-id value would
-        // pollute the message mapping (messaging skips recording an empty id).
-        let app_message_id = resp
-            .headers()
-            .get("x-line-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_owned())
-            .unwrap_or_default();
+            .json(&body);
+        let response =
+            arkret_bridge_messaging::send_json_expect_status(request, "LINE push").await?;
+        // The request tracking header is not a retractable message identity.
+        let app_message_id = response
+            .pointer("/sentMessages/0/id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| BridgeError::App("LINE push returned no sent message ID".into()))?
+            .to_owned();
 
         Ok(AppMessageRef { app_message_id })
     }

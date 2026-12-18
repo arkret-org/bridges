@@ -55,6 +55,14 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    outbound_intents (channel_key, event_id) {
+        channel_key -> Text,
+        event_id -> Text,
+        created_at -> BigInt,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(
     channel_realm_mappings,
     message_mappings,

@@ -34,3 +34,19 @@ CREATE TABLE IF NOT EXISTS prepared_ghost_provisions (
     provision_key TEXT NOT NULL UNIQUE,
     request_json TEXT NOT NULL,
     created_at BIGINT NOT NULL);
+
+-- Existing installations can apply only the outbound delivery section below.
+CREATE TABLE IF NOT EXISTS outbound_intents (
+    channel_key TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (channel_key, event_id)
+);
+
+CREATE VIEW IF NOT EXISTS unresolved_outbound_intents AS
+SELECT i.channel_key, i.event_id, i.created_at
+FROM outbound_intents i
+WHERE NOT EXISTS (
+    SELECT 1 FROM message_mappings m
+    WHERE m.app_channel_id = i.channel_key AND m.arkret_event_id = i.event_id
+);

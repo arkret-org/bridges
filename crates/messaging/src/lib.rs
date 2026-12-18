@@ -713,8 +713,8 @@ impl MessageContext {
                                 })?
                         }
                     };
-                    let _ghost = &mapping.arkret_actor_id;
                     let realm = arkret::RealmId::new(realm_for_submit.clone())?;
+                    ghost::require_ghost_delivery(&mapping.arkret_actor_id, &realm)?;
                     let gateway_actor = managed_devices
                         .local_actor_for_realm(&realm)
                         .await?
@@ -731,7 +731,7 @@ impl MessageContext {
                             &gateway_actor,
                             &arkret::ScopeRef::Realm { realm_id: realm },
                             payload,
-                            external_ref_for_delete(&config, &delete),
+                            external_ref_for_delete(&config, &delete)?,
                         )
                         .await?;
                     Ok(AppDeleteOutcome::Submitted {
@@ -811,6 +811,7 @@ impl MessageContext {
                     {
                         return Ok::<String, BridgeError>(existing_event_id);
                     }
+                    let external_ref = external_ref?;
                     let mapping = match store
                         .clone()
                         .ghost_actor_for_app_user_async(
@@ -868,8 +869,8 @@ impl MessageContext {
                                 })?
                         }
                     };
-                    let _ghost = &mapping.arkret_actor_id;
                     let realm = arkret::RealmId::new(realm_for_submit.clone())?;
+                    ghost::require_ghost_delivery(&mapping.arkret_actor_id, &realm)?;
                     let gateway_actor = managed_devices
                         .local_actor_for_realm(&realm)
                         .await?
@@ -970,22 +971,14 @@ pub async fn send_json_expect(
     label: &str,
     is_success: impl Fn(&Value) -> bool,
 ) -> Result<Value> {
-    let response = request.send().await.map_err(|e| {
-        BridgeError::App(format!(
-            "{label} request failed: {}",
-            redact_sensitive_url_values(e.to_string())
-        ))
-    })?;
-    let body: Value = response.json().await.map_err(|e| {
-        BridgeError::App(format!(
-            "{label} response parse failed: {}",
-            redact_sensitive_url_values(e.to_string())
-        ))
-    })?;
+    let body = send_json_expect_status(request, label).await?;
     if !is_success(&body) {
         return Err(BridgeError::App(format!(
             "{label} returned an error: {}",
             redact_sensitive_url_values(body.to_string())
+                .chars()
+                .take(ERROR_BODY_SNIPPET_MAX_CHARS)
+                .collect::<String>()
         )));
     }
     Ok(body)
@@ -1014,26 +1007,41 @@ pub async fn send_json_expect_status(
         ))
     })?;
     let status = response.status();
-    if !status.is_success() {
-        let detail: String = response
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(ERROR_BODY_SNIPPET_MAX_CHARS)
-            .collect();
-        return Err(BridgeError::App(format!(
-            "{label} failed status={status}: {}",
-            redact_sensitive_url_values(detail)
-        )));
-    }
-    let body: Value = response.json().await.map_err(|e| {
+    let mut response = response;
+    let max = if status.is_success() {
+        1024 * 1024
+    } else {
+        ERROR_BODY_SNIPPET_MAX_CHARS
+    };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
         BridgeError::App(format!(
-            "{label} response parse failed (status={status}): {}",
+            "{label} response interrupted (status={status}): {}",
             redact_sensitive_url_values(e.to_string())
         ))
-    })?;
-    Ok(body)
+    })? {
+        let available = max - bytes.len();
+        if chunk.len() > available && status.is_success() {
+            return Err(BridgeError::App(format!(
+                "{label} JSON response exceeds {max} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk[..chunk.len().min(available)]);
+        if !status.is_success() && bytes.len() == max {
+            break;
+        }
+    }
+    if !status.is_success() {
+        return Err(BridgeError::App(format!(
+            "{label} failed status={status}: {}",
+            redact_sensitive_url_values(String::from_utf8_lossy(&bytes).into_owned())
+        )));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        BridgeError::App(format!(
+            "{label} response parse failed (status={status}): {error}"
+        ))
+    })
 }
 
 #[async_trait]
@@ -1258,15 +1266,21 @@ impl<M: MessageBridge> MessageAdapter<M> {
         };
         self.apply_outbound_capability_guard(&realm_id, &event_id, &mut out)
             .await;
+        let mapping_channel_key = message_mapping_channel_key(&self.ctx.core().config, &channel);
+        if !self
+            .ctx
+            .store
+            .clone()
+            .claim_outbound_async(mapping_channel_key.clone(), event_id.clone())
+            .await?
+        {
+            tracing::error!(%event_id, %channel, "outbound receipt requires reconciliation");
+            return Err(BridgeError::App(
+                "unconfirmed outbound intent; reconcile before resending".into(),
+            ));
+        }
         let app_ref = match self.user.send_to_app(self.ctx.clone(), out).await {
-            Ok(app_ref) => {
-                record_bridge_message(
-                    &self.ctx.core().config.bridge.bridge_id,
-                    MessageDirection::Outbound,
-                    "ok",
-                );
-                app_ref
-            }
+            Ok(app_ref) => app_ref,
             Err(error) => {
                 let retriable = error.is_retriable();
                 record_bridge_message(
@@ -1291,9 +1305,13 @@ impl<M: MessageBridge> MessageAdapter<M> {
                 return Err(error);
             }
         };
-        let mapping_channel_key = message_mapping_channel_key(&self.ctx.core().config, &channel);
         let app_message_id = normalized_external_id(&app_ref.app_message_id);
         if app_message_id.is_empty() {
+            record_bridge_message(
+                &self.ctx.core().config.bridge.bridge_id,
+                MessageDirection::Outbound,
+                "error",
+            );
             return Err(BridgeError::App(
                 "external delivery has no message identity; durable acknowledgement is unavailable"
                     .into(),
@@ -1309,7 +1327,19 @@ impl<M: MessageBridge> MessageAdapter<M> {
                 event.event_id.to_string(),
                 realm_id,
             )
-            .await?;
+            .await
+            .inspect_err(|_| {
+                record_bridge_message(
+                    &self.ctx.core().config.bridge.bridge_id,
+                    MessageDirection::Outbound,
+                    "error",
+                )
+            })?;
+        record_bridge_message(
+            &self.ctx.core().config.bridge.bridge_id,
+            MessageDirection::Outbound,
+            "ok",
+        );
         Ok(())
     }
 }

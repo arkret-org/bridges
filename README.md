@@ -41,14 +41,12 @@ Cargo workspace,所有 crate 位于 `crates/`(文件夹名去掉 `arkret-bridge-
 
 每个桥都是一个 arkret **Applet**:
 
-- **管理接入**：HTTPS `arkret.applet_base_url` 用于发现、主体 authoring 与签名 completion。安装只接纳 Service，Bot／Ghost 通过单个 `ak.realm.actor.create` 建立 Realm Actor 身份及独立 DID。
+- **管理接入**：HTTPS `arkret.applet_base_url` 用于发现、主体 authoring 与签名 completion。安装只接纳 Service，Bot 通过 `ak.realm.actor.create` 建立 Realm Actor 身份。Ghost 通过 `ak.realm.ghost.create` 建档，没有独立签名密钥。
 - **入站(arkret → app)**：群内容由具体 Realm Actor 的 accepted Device 从原生数据面获取。`BridgeAppletHandler` 拒绝群 transaction 推送；启用 `device.mls` 后，Device reader 验证 Welcome、原签 stream 与 MLS 群状态，并耐久交付解密消息。支持媒体的消费者单独取得经过当前权限核验和解密的附件。
-- **出站(app → arkret)**:适配器收到 app 消息(gateway/长轮询/webhook)→
-  `MessageContext::submit_app_message` → 查找已持久化的 per-user Ghost Actor 映射；首次用户通过
-  Station preview → Applet `configurations/execute` 内部签发 → Station commit 创建正式
-  Ghost，再构造带 `external_ref` 溯源的 `ak.message.create` 事件并提交。Ghost WebVH root/next key
-  使用独立随机材料和配置的 32-byte key 加密落库；author ledger 按完整请求 digest 保存 exact
-  bundle，按完整 scope 与外部 tuple 隔离身份，支持并发、重启和成功请求过期后的逐字重放；已接受 Ghost 复用原创建记录与完整 Realm ActorId，不创建另一份身份。纯 HTTP 桥的入站经各自
+- **外部用户代发和撤回（app → arkret）** 当前 SDK 无法同时表达 Ghost 作者和实际签名网关。
+  对于需要新签名的消息和撤回，共享层核对 Ghost 映射后会返回可重试的
+  `unsupported Ghost delivery` 错误，防止把用户消息署名为网关。已有事件的去重查询和网关自身操作保持可用。
+  纯 HTTP 桥通过各自的
   `MessageBridge::webhook_router` 挂到 web 服务,平台来源验签在 handler 解析 JSON 前完成。
   部分桥(WeChat / Feishu / DingTalk / iMessage / QQ / LINE 等)的入站还需要 body-bound
   验签材料(EncodingAESKey / Encrypt Key / 注入式 HMAC secret / signing secret);缺失时入站面
@@ -104,7 +102,7 @@ HTTP 宿主还必须配置 `arkret.service_resolution`：填写身份生成器�
 `edge` 出站嵌入可由独立身份宿主发布材料，但启用共享 HTTP 路由时同样需要完整材料。
 反向代理需要公开 `/_arkret/describe`、`/_arkret/open/services/{service_id}/resolution`
 以及 Service DID 对应的 `did.json`、`did.jsonl` 和见证路径；这些路径由共享运行时发布。
-Service 轮换时原子替换完整公开历史与当前签名密钥后重启，不改写旧日志；Bot／Ghost 的
+Service 轮换时原子替换完整公开历史与当前签名密钥后重启，不改写旧日志；Bot 的
 独立控制私钥仍由各主体的加密存储保管，不写入上述公开对象。
 所有桥都必须显式建立 app channel 到 Realm 的映射；没有 channel-realm mapping 的入站消息会直接失败,
 不再回退到默认 Realm。
@@ -154,6 +152,18 @@ admin 面默认回环绑定隔离,无请求级鉴权;若显式放宽 `admin_bind
 表):重启后 TTL 内的捕获报文无法重放,且同一桥的多副本共享同一守卫与同一 vendor access token
 (WeChat 类"取新令旧失效"平台在多副本下因此可用)。水平扩展多副本时,各副本必须指向同一
 `database.url`(共享 postgres;sqlite 仅适合单副本)。
+
+## 外发结果核对
+
+已有数据库升级前，在对应后端的 `crates/messaging/migrations/<backend>/00000000000000_initial/up.sql`
+中只应用标有 `outbound delivery section` 的末段。服务启动会检查表是否可读。
+新数据库通过原有初始迁移建立全部结构。
+
+向应用发送消息前，桥按频道和事件 ID 持久化发送意图。可通过
+`SELECT channel_key, event_id, created_at FROM unresolved_outbound_intents`
+查询尚无消息映射的意图，查询结果也包括正在发送的请求。核对前先暂停该频道的消费。
+若厂商确认成功，请根据真实消息 ID 补齐原事件的消息映射。只有厂商确认未送达时，
+才可移除对应的单条意图并重新消费。结果未知时保留意图，避免重发。请求跟踪号不能作为撤回目标。
 
 ## 容器发布
 
@@ -257,7 +267,7 @@ inception history. Configure the Principal endpoint's HTTPS origin to reach this
 host. Unknown identities return no material; rotation remains a separate native
 history installation obligation.
 
-受管 Bot／Ghost 的首 Device 可通过 `managed_actor_authoring.device` 显式启用：
+受管 Bot 的首 Device 可通过 `managed_actor_authoring.device` 显式启用：
 `actions` 为非空 capability 列表，`lifetime_seconds` 为正数有限时长。默认关闭。
 共享 runtime 在验证原创建 completion 后，先于请求保存加密 Device／HPKE 私钥与
 Principal 原签授权；后台重试与重启沿用同一原件、exact 创建 scope 和期限。

@@ -40,6 +40,16 @@ pub struct MessageStore {
 impl MessageStore {
     pub fn new(db: Arc<DatabaseManager>) -> Result<Self> {
         db.run_migrations(MIGRATIONS)?;
+        // Previously installed initial migrations are not replayed by Diesel.
+        db.block_on(async {
+            let mut conn = db.queries();
+            schema::outbound_intents::table.limit(0)
+                .load::<(String, String, i64)>(&mut conn).await
+                .map_err(|error| BridgeError::Database(format!(
+                    "cannot access outbound_intents ({error}). Check permissions and schema. For an existing database apply only the outbound delivery section in the matching messaging migrations/<backend>/00000000000000_initial/up.sql"
+                )))?;
+            Ok::<(), BridgeError>(())
+        })?;
         Ok(Self { db })
     }
 
@@ -196,6 +206,37 @@ impl MessageStore {
                 .await
                 .optional()?)
         })
+    }
+
+    // An interrupted send can have succeeded remotely. Keep the claim
+    // across restarts until an operator reconciles the vendor receipt.
+    async fn claim_outbound(&self, channel: &str, event: &str) -> Result<bool> {
+        use schema::outbound_intents::dsl;
+        let mut conn = self.db.queries();
+        let result = diesel::insert_into(dsl::outbound_intents)
+            .values((
+                dsl::channel_key.eq(channel),
+                dsl::event_id.eq(event),
+                dsl::created_at.eq(now_ts()),
+            ))
+            .execute(&mut conn)
+            .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(horme::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::UniqueViolation,
+                _,
+            ))) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) async fn claim_outbound_async(
+        self: Arc<Self>,
+        channel: String,
+        event: String,
+    ) -> Result<bool> {
+        run_blocking(move || self.db.block_on(self.claim_outbound(&channel, &event))).await
     }
 
     pub fn record_message(
@@ -610,6 +651,21 @@ mod tests {
             pool_size: 1,
         })?;
         MessageStore::new(Arc::new(db))
+    }
+
+    #[test]
+    fn outbound_claim_survives_unconfirmed_send() {
+        let store = sqlite_store("unknown-send").unwrap();
+        let claim = |channel, event| {
+            store
+                .db
+                .block_on(store.claim_outbound(channel, event))
+                .unwrap()
+        };
+        assert!(claim("channel", "one"));
+        assert!(!claim("channel", "one"));
+        assert!(claim("second", "one"));
+        assert!(claim("channel", "two"));
     }
 
     #[test]
