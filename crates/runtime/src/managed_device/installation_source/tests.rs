@@ -4,8 +4,8 @@ use arkret_models_collaboration::exact_current_state::{
     CapabilityGrantExactCurrentSelector, CapabilityGrantExactCurrentSelectorKind,
     CurrentCapabilityGrant,
 };
-use arkret_models_collaboration::governance::grant_constraint::GrantConstraint;
 use arkret_models_integration::{AppletInstallEffectiveStatus, AppletRegistrationEpochEvidence};
+use arkret_models_kernel::governance::grant_constraint::GrantConstraint;
 use arkret_test_kit::SignedEventFixtureBuilder;
 use arkret_test_kit::authority_objects::signed_commit;
 use serde_json::json;

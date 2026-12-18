@@ -7,10 +7,10 @@ use arkret_models_collaboration::applet_installation_authority::{
 use arkret_models_collaboration::exact_current_state::{
     ExactCurrentState, ExactCurrentStateReadResponseBody,
 };
-use arkret_models_collaboration::governance::grant_constraint::{
+use arkret_models_integration::{AppletInstallResponseBody, AppletRegistrationPayload};
+use arkret_models_kernel::governance::grant_constraint::{
     CapabilityGrant, CapabilityGrantStatus, GrantConstraintKind, GrantConstraintSubkind,
 };
-use arkret_models_integration::{AppletInstallResponseBody, AppletRegistrationPayload};
 
 use super::*;
 

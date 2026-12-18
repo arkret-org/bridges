@@ -6,7 +6,7 @@ use arkret_models_collaboration::events_payloads::{
     MESSAGE_METADATA_MLS_CONTENT_TYPE, MessageCreatePayload, MessageRedactPayload,
     StrandCreatePayload,
 };
-use arkret_models_collaboration::governance::grant_constraint::{
+use arkret_models_kernel::governance::grant_constraint::{
     CapabilityGrant, CapabilitySubject, GrantConstraintEffect, GrantConstraintKind,
     GrantConstraintSubkind, IssuerAuthorityRef, ManagedActorRole,
 };
@@ -610,10 +610,7 @@ impl ManagedDeviceRuntime {
         .map_err(|e| invalid(e.to_string()))?;
         let SelfAuthoritySubmitResponseBody::Ordinary(outcome) = device
             .client()
-            .submit_to_realm_authority(
-                &request,
-                &arkret::ClientRequestOptions::new(),
-            )
+            .submit_to_realm_authority(&request, &arkret::ClientRequestOptions::new())
             .await?
         else {
             return Err(invalid("Device Event returned aggregate result"));

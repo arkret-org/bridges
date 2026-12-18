@@ -1116,7 +1116,7 @@ impl ManagedActorManagerService {
         use arkret_models_collaboration::events_payloads::realm::{
             GhostExternalRef, RealmGhostCreatePayload,
         };
-        use arkret_models_collaboration::governance::grant_constraint::{
+        use arkret_models_kernel::governance::grant_constraint::{
             CapabilitySubject, GrantConstraintSubkind,
         };
 

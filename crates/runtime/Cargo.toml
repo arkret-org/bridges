@@ -34,6 +34,7 @@ web      = ["dep:metrics", "dep:metrics-exporter-prometheus", "dep:salvo"]
 runtime  = ["db", "web"]
 
 [dependencies]
+arkret-models-kernel = { workspace = true }
 horme = { workspace = true, optional = true }
 diesel-async = { workspace = true, optional = true }
 deadpool = { workspace = true, optional = true }

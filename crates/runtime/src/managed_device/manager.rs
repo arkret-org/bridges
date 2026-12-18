@@ -392,10 +392,7 @@ impl ManagedDeviceRuntime {
                     .manager_control_client(plan, &old_control_ref, &route)
                     .await?;
                 let outcome = client
-                    .submit_to_realm_authority(
-                        &request,
-                        &arkret::ClientRequestOptions::new(),
-                    )
+                    .submit_to_realm_authority(&request, &arkret::ClientRequestOptions::new())
                     .await?;
                 let SelfAuthoritySubmitResponseBody::Ordinary(
                     AuthoritySubmitResponseBody::Accepted { commit, .. },
