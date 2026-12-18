@@ -54,7 +54,7 @@ fn validate_state(saved: &ScopeStream, scope: &ScopeRef) -> Result<()> {
     if saved.scope != *scope
         || saved.head.stream_ref != stream
         || saved.processed_through.stream_ref != stream
-        || saved.current.realm_id.as_ref() != Some(scope.require_realm_id()?)
+        || &saved.current.realm_id != scope.require_realm_id()?
         || saved.processed_through.stream_position > saved.head.stream_position
         || saved.pending.len() > MAX_PENDING_EVENTS
     {
