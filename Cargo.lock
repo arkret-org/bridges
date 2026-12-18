@@ -936,10 +936,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkret-rate-limit"
-version = "0.3.0"
-
-[[package]]
 name = "arkret-retry"
 version = "0.3.0"
 
@@ -964,10 +960,8 @@ name = "arkret-server"
 version = "0.3.0"
 dependencies = [
  "arkret-canonical",
- "arkret-models-collaboration",
  "arkret-models-discovery",
  "arkret-models-integration",
- "arkret-rate-limit",
  "arkret-signatures",
  "arkret-wire",
  "chrono",
