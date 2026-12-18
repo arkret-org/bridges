@@ -264,7 +264,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
             genesis_commit: commit,
             producer_signer_fact: None,
             authority_transitions: vec![],
-            current_route_record: serde_json::to_value(&resolution).unwrap(),
+            current_route_record: resolution.clone(),
             current_assertion: assertion,
         };
         let mut keys = RealmAuthorityKeyMap::new();

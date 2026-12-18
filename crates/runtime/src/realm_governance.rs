@@ -58,7 +58,7 @@ impl ArkretEdge {
         )
         .map_err(invalid)?;
         let resolution: arkret::AuthenticatedServiceResolution =
-            serde_json::from_value(bundle.current_route_record.clone())?;
+            bundle.current_route_record.clone();
         let base = resolution.projection().map_err(invalid)?.base_url;
         let key = ed25519_dalek::SigningKey::from_bytes(&self.config().signing_seed()?);
         if key.verifying_key() != self.signer().verifying_key() {

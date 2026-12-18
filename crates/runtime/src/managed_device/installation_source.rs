@@ -254,7 +254,7 @@ impl ManagedDeviceRuntime {
             else {
                 return Err(invalid("creation source lost its original signer fact"));
             };
-            let arkret_models_collaboration::authority_commit::HistoricalProducerSignerFact::Service(fact) =
+            let arkret_models_kernel::authority_commit::HistoricalProducerSignerFact::Service(fact) =
                 producer_signer_fact
             else {
                 return Err(invalid("creation source requires its historical Service fact"));

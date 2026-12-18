@@ -1,11 +1,8 @@
 //! Native Realm Device publication, with the send ratchet and original bytes
 //! committed in the same encrypted custody CAS before network submission.
 use arkret_event_draft::EventSpec;
-use arkret_models_collaboration::events_payloads::{
-    CapabilityGrantCreateBody, CapabilityGrantPayload, MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE,
-    MESSAGE_METADATA_MLS_CONTENT_TYPE, MessageCreatePayload, MessageRedactPayload,
-    StrandCreatePayload,
-};
+use arkret_models_kernel::events_payloads::capability::{CapabilityGrantCreateBody, CapabilityGrantPayload};
+use arkret_models_collaboration::events_payloads::{MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE, MESSAGE_METADATA_MLS_CONTENT_TYPE, MessageCreatePayload, MessageRedactPayload, StrandCreatePayload};
 use arkret_models_kernel::governance::grant_constraint::{
     CapabilityGrant, CapabilitySubject, GrantConstraintEffect, GrantConstraintKind,
     GrantConstraintSubkind, IssuerAuthorityRef, ManagedActorRole,

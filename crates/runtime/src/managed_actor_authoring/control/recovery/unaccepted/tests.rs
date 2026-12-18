@@ -119,7 +119,7 @@ impl Fixture {
             genesis_commit,
             producer_signer_fact: None,
             authority_transitions: vec![],
-            current_route_record: serde_json::to_value(&station.resolution).unwrap(),
+            current_route_record: station.resolution.clone(),
             current_assertion: assertion,
         };
         let keys = RealmAuthorityKeyMap::new().with_key(
@@ -412,7 +412,7 @@ impl Fixture {
             &self.prepared.begin
         };
         let request =
-            arkret_models_collaboration::authority_commit::SelfAuthoritySubmitRequestBody::Event(
+            arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
                 arkret::EventAdmissionSubmission::new(event.event().clone()),
             );
         let mut outcome = current.clone();

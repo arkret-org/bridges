@@ -36,9 +36,7 @@ use arkret_models_applet::{
     AppletTransactionResponseBody,
 };
 use arkret_models_applet::{AppletAuthoringTransactionRequestBody, AppletTransactionRequestBody};
-use arkret_models_collaboration::authority_commit::{
-    SelfAuthoritySubmitRequestBody, SelfAuthoritySubmitResponseBody,
-};
+use arkret_models_kernel::authority_commit::{SelfAuthoritySubmitRequestBody, SelfAuthoritySubmitResponseBody};
 #[cfg(any(feature = "web", test))]
 use arkret_models_discovery::{ServiceDescribe, TransportBinding};
 use arkret_wire::{
@@ -458,7 +456,7 @@ impl ArkretEdge {
                 "current manager read returned a different creation acceptance".into(),
             ));
         }
-        let arkret_models_collaboration::authority_commit::HistoricalProducerSignerFact::Service(
+        let arkret_models_kernel::authority_commit::HistoricalProducerSignerFact::Service(
             fact,
         ) = producer_signer_fact
         else {
@@ -759,7 +757,7 @@ impl ArkretEdge {
         let native_series = if event.kind == arkret::EventKind::KeyBackupActiveSeries
             && matches!(event.scope_ref, ScopeRef::RealmControl { .. })
         {
-            let record: arkret_models_collaboration::events_payloads::KeyBackupActiveSeries =
+            let record: arkret_models_kernel::events_payloads::key_backup::KeyBackupActiveSeries =
                 serde_json::from_value(serde_json::to_value(&event.payload)?)?;
             record
                 .actor_id
@@ -1575,10 +1573,8 @@ mod tests {
 
     fn ghost_payload(
         edge: &ArkretEdge,
-    ) -> arkret_models_collaboration::events_payloads::realm::RealmGhostCreatePayload {
-        use arkret_models_collaboration::events_payloads::realm::{
-            GhostExternalRef, RealmGhostCreatePayload,
-        };
+    ) -> arkret_models_kernel::events_payloads::realm::RealmGhostCreatePayload {
+        use arkret_models_kernel::events_payloads::realm::{GhostExternalRef, RealmGhostCreatePayload};
         let grant = arkret::GrantId::from_event_id(
             &arkret::EventId::new("ak:event:AdkQ-RmB1a8zyc52yl9GWAsodQ_EUle1WAVZqbO7pc19").unwrap(),
         );

@@ -65,7 +65,7 @@ fn validate_closure(
         ));
     }
     let request =
-        arkret_models_collaboration::authority_commit::SelfAuthoritySubmitRequestBody::Event(
+        arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
             arkret::EventAdmissionSubmission::new(prepared.begin.event().clone()),
         );
     let RealmActorMaterial::RequestStatus {

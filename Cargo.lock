@@ -975,6 +975,7 @@ dependencies = [
  "arkret-identity",
  "arkret-models-collaboration",
  "arkret-models-identity",
+ "arkret-models-kernel",
  "arkret-signatures",
  "arkret-wire",
  "chrono",

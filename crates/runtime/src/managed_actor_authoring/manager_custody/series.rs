@@ -135,9 +135,7 @@ impl ManagedActorManagerService {
         scope: &ScopeRef,
     ) -> Result<arkret_models_collaboration::RealmActorKeyBackupActiveSeriesValue> {
         use arkret_models_applet::{RealmActorArchiveInventoryEntry, RealmActorRecoveryValue};
-        use arkret_models_collaboration::events_payloads::{
-            KeyBackupActiveSeries, UnsignedRealmActorKeyBackupActiveSeries,
-        };
+        use arkret_models_kernel::events_payloads::key_backup::{KeyBackupActiveSeries, UnsignedRealmActorKeyBackupActiveSeries};
         use ed25519_dalek::Signer as _;
         let subject = actor
             .as_realm_actor_id()

@@ -12,13 +12,9 @@ use arkret::{
     ScopeRef, StreamCommit,
 };
 use arkret_event_draft::TypedEventDraft;
-use arkret_models_collaboration::authority_commit::{
-    SelfAuthoritySubmitRequestBody, SelfAuthoritySubmitResponseBody,
-};
-use arkret_models_collaboration::events_payloads::{
-    AppletManagedDeviceScopes, DeviceAuthorizationBindingKind, DeviceAuthorizationScopes,
-    DeviceAuthorizePayload, DeviceOrPrincipalRef, SignatureMaterial,
-};
+use arkret_models_kernel::authority_commit::{SelfAuthoritySubmitRequestBody, SelfAuthoritySubmitResponseBody};
+use arkret_models_kernel::events_payloads::device_identity::{AppletManagedDeviceScopes, DeviceAuthorizationBindingKind, DeviceAuthorizationScopes, DeviceAuthorizePayload, DeviceOrPrincipalRef};
+use arkret_models_kernel::events_payloads::signature::SignatureMaterial;
 use arkret_wire::{
     AuthorityRejectionStatus, AuthoritySubmitResponseBody, DetachedSignatureContext, event_spec,
 };
@@ -361,7 +357,7 @@ impl ManagedDeviceRuntime {
             BridgeError::Config("managed Device expiry exceeds the clock range".into())
         })?;
         let scopes = AppletManagedDeviceScopes::new(vec![
-            arkret_models_collaboration::events_payloads::AppletManagedDeviceScope {
+            arkret_models_kernel::events_payloads::device_identity::AppletManagedDeviceScope {
                 effective_scope: scope.clone(),
                 actions: actions.to_vec(),
             },

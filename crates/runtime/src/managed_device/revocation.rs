@@ -3,9 +3,7 @@ use arkret::{
     CommittedEventRef, Hash, RealmActorDeviceRevocationState, RealmActorMaterial,
     RealmActorMaterialRequestBody, RealmActorMaterialResponseBody, RealmActorRequestStatus,
 };
-use arkret_models_collaboration::events_payloads::{
-    DeviceOrPrincipalRef, DeviceRevocationReason, DeviceRevokePayload,
-};
+use arkret_models_kernel::events_payloads::device_identity::{DeviceOrPrincipalRef, DeviceRevocationReason, DeviceRevokePayload};
 
 use super::*;
 

@@ -1113,9 +1113,7 @@ impl ManagedActorManagerService {
         external_ref: &arkret::GhostExternalTuple,
         display_name: Option<String>,
     ) -> Result<PreparedGhost> {
-        use arkret_models_collaboration::events_payloads::realm::{
-            GhostExternalRef, RealmGhostCreatePayload,
-        };
+        use arkret_models_kernel::events_payloads::realm::{GhostExternalRef, RealmGhostCreatePayload};
         use arkret_models_kernel::governance::grant_constraint::{
             CapabilitySubject, GrantConstraintSubkind,
         };
