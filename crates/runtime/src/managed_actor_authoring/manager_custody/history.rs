@@ -70,7 +70,7 @@ impl ManagedActorManagerService {
             };
             if context.effective_scope != *scope
                 || !needed.contains(&(
-                    reference.clone(),
+                    reference.clone().into(),
                     context.epoch,
                     context.group_state_ref.clone(),
                 ))
