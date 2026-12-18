@@ -150,7 +150,7 @@ impl ManagedActorManagerService {
         Ok(commit)
     }
 
-    fn service_document_at(&self, at: chrono::DateTime<Utc>) -> Result<arkret::DidDocument> {
+    fn service_document_at(&self, at: chrono::DateTime<Utc>) -> Result<arkret::W3cDidDocument> {
         let resolution = crate::service_identity::validate(&self.authoring.config)?;
         arkret::identity::authenticated_service_document_at(
             resolution,

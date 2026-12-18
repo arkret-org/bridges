@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use arkret::identity::{
     AcceptedDidBinding, BindingInvalidation, DidBindingEvidenceReceipt, DidBindingPurpose,
-    DidBindingStatus, DidDocument, InMemoryVerifiedDidBindingStore, LimitedTrust, MethodEvidence,
+    DidBindingStatus, W3cDidDocument, InMemoryVerifiedDidBindingStore, LimitedTrust, MethodEvidence,
     ResolverFailMode, ResolverPolicy, VerifiedDidBinding, VerifiedDidBindingDocumentInput,
     VerifiedDidBindingKey, VerifiedDidBindingStore, document_canonical_digest, policy_digest,
 };
@@ -236,7 +236,7 @@ impl DidAuthority {
         now: DateTime<Utc>,
     ) -> std::result::Result<AcceptedDidBinding, String> {
         let did = verification_method_did(verification_method)?;
-        let document = DidDocument::new(
+        let document = W3cDidDocument::new(
             did.clone(),
             verification_method.as_str().to_owned(),
             public_key_multibase.to_owned(),

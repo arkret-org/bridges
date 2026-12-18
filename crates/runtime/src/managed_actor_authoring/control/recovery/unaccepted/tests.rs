@@ -53,7 +53,7 @@ fn seal_commit(commit: &mut StreamCommit, station: &ServiceIdentityFixture) {
         &station.signing_key,
     )
     .unwrap();
-    commit.verify_commit_id_matches_content().unwrap();
+    commit.validate_content_address().unwrap();
 }
 
 impl Fixture {

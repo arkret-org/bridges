@@ -113,9 +113,9 @@ fn random_seed() -> Result<[u8; 32]> {
 }
 
 pub(crate) fn continuous_publication(
-    previous: Option<(arkret::DidDocument, Vec<Value>)>,
-    next: (arkret::DidDocument, Vec<Value>),
-) -> Result<(arkret::DidDocument, Vec<Value>)> {
+    previous: Option<(arkret::W3cDidDocument, Vec<Value>)>,
+    next: (arkret::W3cDidDocument, Vec<Value>),
+) -> Result<(arkret::W3cDidDocument, Vec<Value>)> {
     let Some(previous) = previous else {
         return Ok(next);
     };
@@ -175,7 +175,7 @@ fn native_material(
             .to_owned())
     };
     let head = canonical_sha256(last)?;
-    let document: arkret::DidDocument = serde_json::from_value(last["state"].clone())?;
+    let document: arkret::W3cDidDocument = serde_json::from_value(last["state"].clone())?;
     let witnesses = Vec::<Value>::new();
     let evidence = ResolutionMethodHistoryEvidence::WebvhLog {
         boundary: ResolutionMethodEvidenceBoundary {
@@ -977,7 +977,7 @@ impl ManagedActorAuthoringService {
                 "archive custody proof differs from the exact manager acceptance",
             ));
         }
-        let document: arkret::DidDocument = serde_json::from_value(
+        let document: arkret::W3cDidDocument = serde_json::from_value(
             entries.last().expect("nonempty native history")["state"].clone(),
         )?;
         arkret::identity::validate_realm_actor_content_backup_recipient_for_actor(
@@ -1180,7 +1180,7 @@ impl ManagedActorAuthoringService {
     pub(crate) async fn published_transferred_principal(
         &self,
         url: &str,
-    ) -> Result<Option<(arkret::DidDocument, Vec<Value>)>> {
+    ) -> Result<Option<(arkret::W3cDidDocument, Vec<Value>)>> {
         let store = self.edge.authoring_store();
         let rows = crate::run_blocking(move || {
             store.entries_with_prefix("managed-manager-transfer/v1/incoming/")

@@ -160,7 +160,7 @@ impl ManagedActorAuthoringService {
     pub(super) async fn published_control_principal(
         &self,
         url: &str,
-    ) -> Result<Option<(arkret::DidDocument, Vec<Value>)>> {
+    ) -> Result<Option<(arkret::W3cDidDocument, Vec<Value>)>> {
         let index = format!("managed-control-publication/v1/{}", canonical_sha256(&url)?);
         let store = self.edge.authoring_store();
         let raw = crate::run_blocking(move || store.load(&index).map(|raw| (index, raw))).await?;
@@ -544,7 +544,7 @@ fn prepare_successor(
     };
     custody.log_entries.push(entry);
     let head = canonical_sha256(custody.log_entries.last().expect("appended native entry"))?;
-    let document: arkret::DidDocument = serde_json::from_value(state)?;
+    let document: arkret::W3cDidDocument = serde_json::from_value(state)?;
     let witnesses = Vec::<Value>::new();
     let evidence = ResolutionMethodHistoryEvidence::WebvhLog {
         boundary: ResolutionMethodEvidenceBoundary {

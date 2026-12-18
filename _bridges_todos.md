@@ -55,7 +55,7 @@
   （`AppletPackage` 由安装该 applet 的 Arkret node 持有，transaction body 与配置都不携带），
   按 `applet-integration.md` §12 改用该方向规定的 “source service DID key-state evidence”
   （即既有的 `source_key_state_digest`）作为 evidence 维度;
-  (2) `CompositeDidResolver::resolve_did` 只返回裸 `DidDocument`，没有 `history_head` /
+  (2) `CompositeDidResolver::resolve_did` 只返回裸 `W3cDidDocument`，没有 `history_head` /
   `version_id` 可 pin。若将来 SDK resolver 暴露 webvh version evidence，应把它填进
   `BindingAcceptanceTerms` 并让 store key 的 `version_id` 生效。
   2026-07-31 收敛到 SDK `EvidenceEnvelope` 后**结论不变**：envelope 只是让 evidence 变成

@@ -460,7 +460,7 @@ impl ManagedActorManagerService {
             };
             for commit in commits {
                 commit
-                    .verify_commit_id_matches_content()
+                    .validate_content_address()
                     .map_err(|error| invalid(error.to_string()))?;
                 let expected = route
                     .authority

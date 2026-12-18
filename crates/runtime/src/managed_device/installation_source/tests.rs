@@ -29,7 +29,7 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
     let service = ActorId::service("ak:did_core:web:applet.example".parse().unwrap());
     let key = SigningKey::from_bytes(&[37; 32]);
     let method = arkret::DidUrl::new("did:web:station.example#authority").unwrap();
-    let document = arkret::DidDocument::new(
+    let document = arkret::W3cDidDocument::new(
         "did:key:z6MkrJVnaZkeF7EsnJQ9xQY4bqG9tbeFqTzL7uTVs11FwUjT"
             .parse()
             .unwrap(),

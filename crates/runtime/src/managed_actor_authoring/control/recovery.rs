@@ -565,7 +565,7 @@ fn prepare(
         at,
     )
     .map_err(|e| invalid(e.to_string()))?;
-    let document: arkret::DidDocument = serde_json::from_value(state)?;
+    let document: arkret::W3cDidDocument = serde_json::from_value(state)?;
     let published = ResolutionMethodHistoryEvidence::WebvhLog {
         boundary: ResolutionMethodEvidenceBoundary {
             from_method_history_head: canonical_sha256(&entries[0])?,

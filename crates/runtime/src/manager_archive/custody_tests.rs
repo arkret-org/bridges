@@ -340,7 +340,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
     let did = arkret::verification_method_did(method.as_str()).unwrap();
     // These leaf relationship inputs have the SDK's existing test boundary;
     // they do not claim native Service registration or HTTP authentication.
-    let document: arkret::DidDocument = serde_json::from_value(serde_json::json!({
+    let document: arkret::W3cDidDocument = serde_json::from_value(serde_json::json!({
         "id":did,"verificationMethod":[{"id":method,"controller":did,"type":"Multikey",
         "publicKeyMultibase":arkret::canonical::ed25519_pubkey_to_did_key_multibase(offer_key.verifying_key().as_bytes())}],
         "assertionMethod":[method]

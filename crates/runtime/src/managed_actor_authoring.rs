@@ -170,7 +170,7 @@ impl ManagedActorAuthoringService {
     pub async fn published_principal(
         &self,
         local_id: &str,
-    ) -> Result<Option<(arkret::DidDocument, Vec<Value>)>> {
+    ) -> Result<Option<(arkret::W3cDidDocument, Vec<Value>)>> {
         if local_id.is_empty()
             || local_id.len() > 64
             || !local_id
@@ -415,7 +415,7 @@ impl ManagedActorAuthoringService {
                 "managed inception requires WebVH original".into(),
             ));
         };
-        let document: arkret::DidDocument = serde_json::from_value(
+        let document: arkret::W3cDidDocument = serde_json::from_value(
             log_entries
                 .last()
                 .ok_or_else(|| BridgeError::Database("missing inception".into()))?["state"]
@@ -608,7 +608,7 @@ impl ManagedActorAuthoringService {
         })?;
         let did = Did::new(inception.did.clone())?;
         let method_history_head = canonical_sha256(&inception.log_entry)?;
-        let document: arkret::DidDocument =
+        let document: arkret::W3cDidDocument =
             serde_json::from_value(inception.log_entry["state"].clone())?;
         let document_digest =
             arkret::identity::document_canonical_digest(&document).map_err(|error| {
@@ -700,7 +700,7 @@ impl ManagedActorAuthoringService {
         let native_evidence = arkret::AppletManagedActorMethodHistoryEvidence::try_from(
             method_history_evidence.clone(),
         )?;
-        let original_document: arkret::DidDocument =
+        let original_document: arkret::W3cDidDocument =
             serde_json::from_value(
                 native_evidence.webvh_material().1.first().ok_or_else(|| {
                     BridgeError::Database("native inception original missing".into())
@@ -776,7 +776,7 @@ impl ManagedActorAuthoringService {
                 "controller requires native inception".into(),
             ));
         };
-        let document: arkret::DidDocument =
+        let document: arkret::W3cDidDocument =
             serde_json::from_value(log_entries[0]["state"].clone())?;
         let method = DidUrl::new(format!(
             "{}#managed-controller",
@@ -1432,7 +1432,7 @@ mod ghost_bundle_tests {
 
     use arkret::canonical::DigestSuite;
     use arkret::webvh::{RealmActorInceptionInput, prepare_realm_actor_inception};
-    use arkret::{AppletDidMethodVersionEvidence, AppletRegistrationEpochEvidence, DidDocument};
+    use arkret::{AppletDidMethodVersionEvidence, AppletRegistrationEpochEvidence, W3cDidDocument};
     use arkret_signatures::Ed25519PayloadSigner;
     use arkret_wire::{DidUrl, EventId, GrantId, RealmId, TrustDomainId};
     use chrono::{DateTime, TimeZone};
@@ -1576,7 +1576,7 @@ mod ghost_bundle_tests {
                 .to_vec(),
         };
         let method_history_head = canonical_sha256(&inception.log_entry).unwrap();
-        let document: arkret::DidDocument =
+        let document: arkret::W3cDidDocument =
             serde_json::from_value(inception.log_entry["state"].clone()).unwrap();
         let document_digest = arkret::identity::document_canonical_digest(&document).unwrap();
         let witness_records = Vec::<Value>::new();
@@ -1670,7 +1670,7 @@ mod ghost_bundle_tests {
     }
 
     fn bot_request(request_id: &str) -> AppletManagedActorAuthoringRequest {
-        let document = DidDocument::new(
+        let document = W3cDidDocument::new(
             did(SERVICE_DID),
             "key-1",
             "z6MkrJVnaZkeF7EsnJQ9xQY4bqG9tbeFqTzL7uTVs11FwUjT",
