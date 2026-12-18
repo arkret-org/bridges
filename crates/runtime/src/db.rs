@@ -28,8 +28,7 @@ use crate::cache::{PersistedToken, TokenStore};
 use crate::config::DatabaseConfig;
 use crate::error::{BridgeError, Result};
 use crate::idempotency::{
-    DedupVerdict, EventDedupStore, IDEMPOTENCY_TTL_SECS, PENDING_TAKEOVER_GRACE_SECS,
-    ReplayGuardStore, ReplayGuardVerdict,
+    DedupVerdict, EventDedupStore, IDEMPOTENCY_TTL_SECS, ReplayGuardStore, ReplayGuardVerdict,
 };
 
 /// Embedded migrations for the runtime-owned tables (`transaction_idempotency`,
@@ -170,7 +169,11 @@ impl DatabaseManager {
                 let mut deleted = 0;
                 deleted += diesel::delete(
                     idempotency_schema::transaction_idempotency::table
-                        .filter(idempotency_schema::transaction_idempotency::expires_at.le(now)),
+                        .filter(idempotency_schema::transaction_idempotency::expires_at.le(now))
+                        .filter(
+                            idempotency_schema::transaction_idempotency::status
+                                .eq(STATUS_COMPLETED),
+                        ),
                 )
                 .execute(conn)
                 .await?;
@@ -372,7 +375,6 @@ struct TransactionIdempotencyRow {
     delivery_authentication_record_digest: String,
     status: String,
     outcome: Option<String>,
-    created_at: i64,
 }
 
 impl TransactionIdempotencyStore<AppletTransactionResponseBody> for DbTransactionIdempotencyStore {
@@ -402,7 +404,6 @@ impl TransactionIdempotencyStore<AppletTransactionResponseBody> for DbTransactio
                         dsl::delivery_authentication_record_digest,
                         dsl::status,
                         dsl::outcome,
-                        dsl::created_at,
                     ))
                     .first::<TransactionIdempotencyRow>(&mut conn)
                     .await
@@ -429,32 +430,9 @@ impl TransactionIdempotencyStore<AppletTransactionResponseBody> for DbTransactio
                             })?;
                         return Ok(TransactionClaim::Duplicate(response));
                     }
-                    Some(row) => {
-                        // Pending with the same hash. A claim older than the grace
-                        // window is presumed crashed mid-flight and taken over;
-                        // otherwise ask the server to retry shortly.
-                        if row.created_at + PENDING_TAKEOVER_GRACE_SECS <= now {
-                            let claimed = diesel::update(
-                                dsl::transaction_idempotency
-                                    .filter(dsl::operation_id.eq(&replay.operation_id))
-                                    .filter(dsl::direction.eq(replay.direction.as_str()))
-                                    .filter(dsl::source_id.eq(replay.source_id.as_str()))
-                                    .filter(dsl::destination_id.eq(replay.destination_id.as_str()))
-                                    .filter(dsl::idempotency_key.eq(&replay.idempotency_key))
-                                    .filter(dsl::status.eq(STATUS_PENDING))
-                                    .filter(dsl::created_at.eq(row.created_at)),
-                            )
-                            .set((
-                                dsl::created_at.eq(now),
-                                dsl::expires_at.eq(now + IDEMPOTENCY_TTL_SECS),
-                            ))
-                            .execute(&mut conn)
-                            .await?;
-                            if claimed == 1 {
-                                return Ok(TransactionClaim::Claimed);
-                            }
-                            continue;
-                        }
+                    Some(_) => {
+                        // An expired lease does not establish that external effects failed.
+                        // Recovery must reconcile the exact transaction before release or record.
                         return Ok(TransactionClaim::Pending);
                     }
                     None => {
@@ -515,7 +493,8 @@ impl TransactionIdempotencyStore<AppletTransactionResponseBody> for DbTransactio
                     .filter(
                         dsl::delivery_authentication_record_digest
                             .eq(delivery_authentication_record_digest),
-                    ),
+                    )
+                    .filter(dsl::status.eq(STATUS_PENDING)),
             )
             .set((
                 dsl::status.eq(STATUS_COMPLETED),
@@ -887,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn db_idempotency_stale_pending_can_resume_without_losing_body_binding() {
+    fn db_idempotency_stale_pending_requires_reconciliation() {
         use idempotency_schema::transaction_idempotency::dsl;
 
         let db = memory_db();
@@ -904,7 +883,10 @@ mod tests {
                     .filter(dsl::operation_id.eq(&replay.operation_id))
                     .filter(dsl::idempotency_key.eq(&replay.idempotency_key)),
             )
-            .set(dsl::created_at.eq(now_ts() - PENDING_TAKEOVER_GRACE_SECS - 1))
+            .set((
+                dsl::created_at.eq(now_ts() - IDEMPOTENCY_TTL_SECS - 1),
+                dsl::expires_at.eq(now_ts() - 1),
+            ))
             .execute(&mut conn)
             .await
             .unwrap();
@@ -913,11 +895,17 @@ mod tests {
 
         assert!(matches!(
             store.claim(&replay, "hash-a", "anchor-a"),
-            Ok(TransactionClaim::Claimed)
+            Ok(TransactionClaim::Pending)
         ));
         assert!(matches!(
             store.claim(&replay, "hash-b", "anchor-a"),
             Ok(TransactionClaim::Conflict)
+        ));
+        // A verified no-effect reconciliation can explicitly release the claim.
+        store.release(&replay, "hash-a", "anchor-a").unwrap();
+        assert!(matches!(
+            store.claim(&replay, "hash-a", "anchor-a"),
+            Ok(TransactionClaim::Claimed)
         ));
     }
 

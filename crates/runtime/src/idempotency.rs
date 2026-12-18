@@ -18,12 +18,6 @@ use crate::error::Result;
 /// while staying on the same order as a server retry/backoff horizon.
 pub const IDEMPOTENCY_TTL_SECS: i64 = 24 * 60 * 60;
 
-/// How long a `pending` claim blocks duplicate processing before a retry may
-/// take it over. A bridge crash between claim and record would otherwise leave
-/// the key stuck in `pending` until TTL expiry, turning server retries into a
-/// permanent `retry_after_ms` loop.
-pub const PENDING_TAKEOVER_GRACE_SECS: i64 = 300;
-
 /// Outcome of consulting the event dedup store for one `event_id`.
 pub enum DedupVerdict {
     /// First time this `event_id` (with this body) is seen — process it.
