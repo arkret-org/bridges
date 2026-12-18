@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arkret::{ActorId, AppletManagedActorAuthoringRequest, CommittedEventRef};
-use arkret_models_integration::{
+use arkret_models_applet::{
     AppletConfigurationCommand as Command, AppletConfigurationExecutionIntent as Intent,
     AppletConfigurationExecutionRequestBody as Request,
     AppletConfigurationExecutionResponseBody as Outcome,

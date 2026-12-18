@@ -406,7 +406,7 @@ impl ManagerArchiveVault {
     pub(crate) fn import_recipient_keys(
         &self,
         actor: &RealmActorId,
-        keys: &[arkret_models_integration::RealmActorContentBackupPrivateRecipientKey],
+        keys: &[arkret_models_applet::RealmActorContentBackupPrivateRecipientKey],
         record_key: &str,
         record: &[u8],
     ) -> Result<()> {

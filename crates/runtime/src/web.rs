@@ -18,7 +18,7 @@ use arkret::signatures::http_signature::{
     parse_signature_input, public_key_from_bytes, verify_signed_http_message,
 };
 use arkret::{AppletHandler, DidCoreId, project_did_to_core_id};
-use arkret_models_integration::AppletTransactionRequestBody;
+use arkret_models_applet::AppletTransactionRequestBody;
 use arkret_wire::{DidUrl, ServiceOperationId};
 use chrono::Utc;
 #[cfg(feature = "runtime")]
@@ -770,7 +770,7 @@ async fn applet_configuration(req: &mut Request, depot: &mut Depot, res: &mut Re
             return;
         }
     };
-    let body: arkret_models_integration::AppletConfigurationExecutionRequestBody =
+    let body: arkret_models_applet::AppletConfigurationExecutionRequestBody =
         match serde_json::from_slice(&bytes) {
             Ok(body) => body,
             Err(error) => {
@@ -945,7 +945,7 @@ async fn applet_transactions(req: &mut Request, depot: &mut Depot, res: &mut Res
         }
     };
     let outcome = verified_completion.retained_outcome().cloned().unwrap_or(
-        arkret_models_integration::AppletTransactionResponseBody::Accepted {
+        arkret_models_applet::AppletTransactionResponseBody::Accepted {
             committed_event_refs: Vec::new(),
             rejections: Vec::new(),
             retry_after_ms: None,
@@ -978,21 +978,20 @@ async fn applet_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             return;
         }
     };
-    let actor = match serde_json::from_slice::<
-        arkret_models_integration::AppletActorResolveRequestBody,
-    >(&bytes)
-    {
-        Ok(body) => body.actor_id,
-        Err(_) => {
-            applet_error(
-                res,
-                StatusCode::BAD_REQUEST,
-                "param_invalid",
-                "complete canonical ActorId required",
-            );
-            return;
-        }
-    };
+    let actor =
+        match serde_json::from_slice::<arkret_models_applet::AppletActorResolveRequestBody>(&bytes)
+        {
+            Ok(body) => body.actor_id,
+            Err(_) => {
+                applet_error(
+                    res,
+                    StatusCode::BAD_REQUEST,
+                    "param_invalid",
+                    "complete canonical ActorId required",
+                );
+                return;
+            }
+        };
     if actor.validate().is_err() || actor.as_realm_actor_id().is_none() {
         bad_request(res, "complete Realm ActorId required");
         return;
@@ -1012,7 +1011,7 @@ async fn managed_actor_view(
     state: &AppletWebState,
     actor: &arkret::ActorId,
     bytes: &[u8],
-) -> Result<arkret_models_integration::AppletActorView> {
+) -> Result<arkret_models_applet::AppletActorView> {
     let raw = arkret::canonical::canonical_json_string(actor)?;
     let id = actor
         .as_realm_actor_id()
@@ -1082,7 +1081,7 @@ async fn managed_actor_view(
         }
         Ok(view)
     } else {
-        Ok(arkret_models_integration::AppletActorView {
+        Ok(arkret_models_applet::AppletActorView {
             exists: true,
             actor_id: Some(actor.clone()),
             display_name: None,
@@ -1099,7 +1098,7 @@ async fn applet_realm(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     let alias = req.param::<String>("realm_id_or_alias").unwrap_or_default();
     let handler = state.handler.clone();
     let key = alias.clone();
-    let result: Result<arkret_models_integration::AppletRealmView> = async {
+    let result: Result<arkret_models_applet::AppletRealmView> = async {
         let view =
             run_blocking(move || handler.resolve_realm(&key).map_err(BridgeError::from)).await?;
         let realm = view
@@ -1114,12 +1113,12 @@ async fn applet_realm(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             .realms
             .iter()
             .any(|claim| {
-                arkret_models_integration::namespace_pattern_matches(
-                    arkret_models_integration::AppletNamespaceDomain::Realms,
+                arkret_models_applet::namespace_pattern_matches(
+                    arkret_models_applet::AppletNamespaceDomain::Realms,
                     &claim.pattern,
                     &alias,
-                ) || arkret_models_integration::namespace_pattern_matches(
-                    arkret_models_integration::AppletNamespaceDomain::Realms,
+                ) || arkret_models_applet::namespace_pattern_matches(
+                    arkret_models_applet::AppletNamespaceDomain::Realms,
                     &claim.pattern,
                     realm.as_str(),
                 )

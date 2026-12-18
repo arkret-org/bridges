@@ -1,10 +1,10 @@
 //! Typed source selection/cut regressions; live installation admission remains
 //! covered by the Coland HTTPS runtime drivers, not by this local fixture.
-use arkret_models_collaboration::exact_current_state::{
+use arkret_models_applet::exact_current_state::{
     CapabilityGrantExactCurrentSelector, CapabilityGrantExactCurrentSelectorKind,
     CurrentCapabilityGrant,
 };
-use arkret_models_integration::{AppletInstallEffectiveStatus, AppletRegistrationEpochEvidence};
+use arkret_models_applet::{AppletInstallEffectiveStatus, AppletRegistrationEpochEvidence};
 use arkret_models_kernel::governance::grant_constraint::GrantConstraint;
 use arkret_test_kit::SignedEventFixtureBuilder;
 use arkret_test_kit::authority_objects::signed_commit;
@@ -38,7 +38,7 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
     );
     let evidence = AppletRegistrationEpochEvidence::from_did_document(
         &document,
-        arkret_models_integration::AppletDidMethodVersionEvidence::versioned(
+        arkret_models_applet::AppletDidMethodVersionEvidence::versioned(
             "did:key",
             Some("immutable".into()),
             None,
@@ -62,11 +62,11 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
         requested_scopes: vec![],
         registration_epoch: epoch.clone(),
         webhook_signature_policy:
-            arkret_models_integration::WebhookSignaturePolicy::http_message_signature(
+            arkret_models_applet::WebhookSignaturePolicy::http_message_signature(
                 arkret::DidUrl::new("did:web:applet.example#admin").unwrap(),
-                vec![arkret_models_integration::HttpMessageSignatureAlgorithm::Ed25519],
+                vec![arkret_models_applet::HttpMessageSignatureAlgorithm::Ed25519],
             ),
-        manifest: arkret_models_integration::AppletRegistrationManifest {
+        manifest: arkret_models_applet::AppletRegistrationManifest {
             claimed_profiles: vec![],
             limits: Default::default(),
             ghost_policy: Default::default(),
@@ -75,7 +75,7 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
             widget: None,
             registration_epoch_evidence: evidence,
         },
-        proof: arkret_models_integration::DetachedProof {
+        proof: arkret_models_applet::DetachedProof {
             verification_method: arkret::DidUrl::new("did:web:applet.example#admin").unwrap(),
             created_at: now,
             domain: None,
@@ -178,16 +178,15 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
             registration_epoch: epoch,
             service_id: "ak:did_core:web:applet.example".parse().unwrap(),
         },
-        registration:
-            arkret_models_collaboration::applet_installation_authority::AppletCommittedEvent {
-                event: registration,
-                commit: registration_commit,
-                producer_device_evidence: None,
+        registration: arkret_models_applet::applet_installation_authority::AppletCommittedEvent {
+            event: registration,
+            commit: registration_commit,
+            producer_device_evidence: None,
 
-                producer_signer_fact: None,
-            },
+            producer_signer_fact: None,
+        },
         grant_events: vec![
-            arkret_models_collaboration::applet_installation_authority::AppletCommittedEvent {
+            arkret_models_applet::applet_installation_authority::AppletCommittedEvent {
                 event: grant,
                 commit,
                 producer_device_evidence: None,

@@ -1,13 +1,13 @@
 //! Local hints from accepted installation results, never another authority rail.
 
-use arkret_models_collaboration::applet_installation_authority::{
+use arkret_models_applet::applet_installation_authority::{
     AppletAuthorityMaterialRequestBody, AppletAuthorityMaterialResponseBody,
     AppletInstallationCurrentBinding,
 };
-use arkret_models_collaboration::exact_current_state::{
+use arkret_models_applet::exact_current_state::{
     ExactCurrentState, ExactCurrentStateReadResponseBody,
 };
-use arkret_models_integration::{AppletInstallResponseBody, AppletRegistrationPayload};
+use arkret_models_applet::{AppletInstallResponseBody, AppletRegistrationPayload};
 use arkret_models_kernel::governance::grant_constraint::{
     CapabilityGrant, CapabilityGrantStatus, GrantConstraintKind, GrantConstraintSubkind,
 };

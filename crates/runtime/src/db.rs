@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arkret::{IdempotencyIdentity, TransactionClaim, TransactionIdempotencyStore};
-use arkret_models_integration::AppletTransactionResponseBody;
+use arkret_models_applet::AppletTransactionResponseBody;
 use diesel::prelude::*;
 use diesel_async::SimpleAsyncConnection;
 #[cfg(feature = "sqlite")]
@@ -844,7 +844,7 @@ mod tests {
         match store.claim(&replay_key("idem-1"), "hash-a", "anchor-a") {
             Ok(TransactionClaim::Duplicate(cached)) => assert_eq!(
                 cached.status(),
-                arkret_models_integration::AppletTransactionStatus::Accepted
+                arkret_models_applet::AppletTransactionStatus::Accepted
             ),
             _ => panic!("expected duplicate replay"),
         }

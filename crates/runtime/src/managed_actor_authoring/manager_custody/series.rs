@@ -4,7 +4,7 @@ use arkret::identity::VerifiedRealmActorMaterial;
 use arkret::{
     ActorId, CommittedEventRef, CurrentSelector, CurrentState, RealmActorMaterial, ScopeRef,
 };
-use arkret_models_integration::{RealmActorArchiveInventoryManifest, RealmActorManagerValue};
+use arkret_models_applet::{RealmActorArchiveInventoryManifest, RealmActorManagerValue};
 
 use super::*;
 use crate::realm_governance::{RealmRoute, invalid};
@@ -44,7 +44,7 @@ impl ManagedActorManagerService {
     pub(super) async fn bind_creation_archive_key(
         &self,
         actor: &ActorId,
-        recipient: &arkret_models_integration::RealmActorArchiveRecipientEntry,
+        recipient: &arkret_models_applet::RealmActorArchiveRecipientEntry,
     ) -> Result<()> {
         if recipient.declaration.event.kind != arkret::EventKind::RealmActorCreate {
             return Ok(());
@@ -79,7 +79,7 @@ impl ManagedActorManagerService {
     }
 
     pub(super) async fn maintain_actor_backup_series(&self, actor: &ActorId) -> Result<usize> {
-        use arkret_models_integration::RealmActorArchiveInventoryEntry;
+        use arkret_models_applet::RealmActorArchiveInventoryEntry;
         let original = self.authoring.managed_creation(actor).await?;
         let creation = crate::managed_authoring::creation_payload(&original.event)?;
         let inventory = self.archive_inventory(actor).await?;
@@ -134,10 +134,10 @@ impl ManagedActorManagerService {
         actor: &ActorId,
         scope: &ScopeRef,
     ) -> Result<arkret_models_collaboration::RealmActorKeyBackupActiveSeriesValue> {
+        use arkret_models_applet::{RealmActorArchiveInventoryEntry, RealmActorRecoveryValue};
         use arkret_models_collaboration::events_payloads::{
             KeyBackupActiveSeries, UnsignedRealmActorKeyBackupActiveSeries,
         };
-        use arkret_models_integration::{RealmActorArchiveInventoryEntry, RealmActorRecoveryValue};
         use ed25519_dalek::Signer as _;
         let subject = actor
             .as_realm_actor_id()
@@ -363,7 +363,7 @@ impl ManagedActorManagerService {
         VerifiedRealmActorMaterial,
         RealmActorArchiveInventoryManifest,
     )> {
-        use arkret_models_integration::RealmActorArchiveInventoryEntry;
+        use arkret_models_applet::RealmActorArchiveInventoryEntry;
 
         // Another manager worker can publish the first series between the two reads.
         // Compare the verified Commit coordinates before interpreting a missing pointer.
@@ -444,7 +444,7 @@ impl ManagedActorManagerService {
         manifest: &'a RealmActorArchiveInventoryManifest,
         route: &RealmRoute,
     ) -> Result<Vec<&'a arkret::StreamCommit>> {
-        use arkret_models_integration::RealmActorArchiveInventoryEntry;
+        use arkret_models_applet::RealmActorArchiveInventoryEntry;
         let mut originals = std::collections::BTreeMap::new();
         for entry in &manifest.entries {
             // Backup.native_source verifies its complete portable provenance

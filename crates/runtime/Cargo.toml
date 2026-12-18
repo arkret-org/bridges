@@ -46,7 +46,7 @@ arkret-identifiers = { workspace = true }
 arkret-models-collaboration = { workspace = true }
 arkret-models-crypto = { version = "0.3.0", path = "../../../arkret-rust-sdk/crates/models-crypto" }
 arkret-models-discovery = { workspace = true }
-arkret-models-integration = { workspace = true }
+arkret-models-applet = { workspace = true }
 arkret-retry = { workspace = true }
 arkret-signatures = { workspace = true }
 arkret-wire = { workspace = true }

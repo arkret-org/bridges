@@ -32,7 +32,7 @@ use arkret_bridge_runtime::{
     BridgeError, ReplayGuardStore, Result, TokenCache, TokenStore, redact_sensitive_url_values,
 };
 use arkret_event_draft::{AppletBridgeErrorBuilder, EventPayloadExt};
-use arkret_models_integration::AppletBridgeVisibilityScope;
+use arkret_models_applet::AppletBridgeVisibilityScope;
 use async_trait::async_trait;
 use content::{
     extract_attachment, extract_plain_body, extract_strand_id, media_content_block,

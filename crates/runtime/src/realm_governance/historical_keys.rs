@@ -186,7 +186,7 @@ impl RealmRoute {
 /// Acceptance-time governance is additional to the SDK's original crypto
 /// verification. Apply it before fetching histories or mutating a vault.
 pub(crate) fn validate_archive_commit_tenures(
-    manifest: &arkret_models_integration::RealmActorArchiveInventoryManifest,
+    manifest: &arkret_models_applet::RealmActorArchiveInventoryManifest,
     authority: &arkret::identity::VerifiedRealmAuthority,
 ) -> Result<()> {
     if &manifest.realm_actor_id.realm_id != authority.realm_id() {
@@ -214,9 +214,9 @@ pub(crate) fn validate_archive_commit_tenures(
 }
 
 fn archive_commits(
-    manifest: &arkret_models_integration::RealmActorArchiveInventoryManifest,
+    manifest: &arkret_models_applet::RealmActorArchiveInventoryManifest,
 ) -> Vec<&arkret::StreamCommit> {
-    use arkret_models_integration::RealmActorArchiveInventoryEntry;
+    use arkret_models_applet::RealmActorArchiveInventoryEntry;
 
     let mut commits = Vec::new();
     for entry in &manifest.entries {
@@ -237,7 +237,7 @@ fn archive_commits(
 /// Preserve the existing Garth Commit rule: its key is qualified at acceptance,
 /// while the SDK addresses that key by the original signature coordinate.
 pub(crate) fn validate_archive_commit_coordinates(
-    manifest: &arkret_models_integration::RealmActorArchiveInventoryManifest,
+    manifest: &arkret_models_applet::RealmActorArchiveInventoryManifest,
     authority: &arkret::identity::VerifiedRealmAuthority,
     keys: &dyn RealmAuthorityKeyDirectory,
 ) -> Result<()> {

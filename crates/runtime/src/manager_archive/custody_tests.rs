@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use arkret_models_applet::RealmActorContentBackupPrivateRecipientKey;
 use arkret_models_crypto::{
     ContentBackupRecipientHpkeSuite, RealmActorContentBackupRecipient, SecretBytes,
 };
-use arkret_models_integration::RealmActorContentBackupPrivateRecipientKey;
 
 use super::*;
 
@@ -118,7 +118,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
         CommitStreamHead, DetachedSignatureContext, RealmAuthorityBundle,
         RealmAuthorityCurrentAssertion,
     };
-    use arkret_models_integration::{
+    use arkret_models_applet::{
         RealmActorArchiveInventoryEntry, RealmActorArchiveInventoryManifest,
         RealmActorContentBackupHandoverOfferSignatureInput,
     };
@@ -158,7 +158,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
         .try_into()
         .unwrap(),
     );
-    let original_offer: arkret_models_integration::RealmActorContentBackupHandoverOffer =
+    let original_offer: arkret_models_applet::RealmActorContentBackupHandoverOffer =
         serde_json::from_value(fixture["private_handover"]["sealed"]["offer"].clone()).unwrap();
     let first_at = original_offer.signature.created_at + chrono::Duration::seconds(1);
     // Rebuild the authenticated carrier from the fixture's unchanged signed

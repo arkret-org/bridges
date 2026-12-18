@@ -1,6 +1,6 @@
 //! Private archive transfer is durable before the public manager acceptance.
 
-use arkret_models_integration::{
+use arkret_models_applet::{
     RealmActorArchiveInventoryEntry, RealmActorArchiveInventoryManifest,
     RealmActorContentBackupHandoverConfirmation, RealmActorContentBackupHandoverOffer,
     RealmActorContentBackupHandoverOfferSignatureInput, RealmActorContentBackupHandoverPlaintext,

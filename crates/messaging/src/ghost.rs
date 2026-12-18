@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use arkret::{AppletId, DidCoreId, RealmId};
 use arkret_bridge_runtime::{BridgeError, PreparedGhost, Result};
-use arkret_models_integration::{AppletBridgeErrorClass, GhostExternalTuple};
+use arkret_models_applet::{AppletBridgeErrorClass, GhostExternalTuple};
 use arkret_wire::{GhostActorId, RealmGhostId};
 use serde::Serialize;
 use serde_json::{Value, json};

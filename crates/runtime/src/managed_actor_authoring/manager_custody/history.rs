@@ -2,8 +2,8 @@
 //! installs an MLS checkpoint or exposes a plaintext-root network endpoint.
 
 use arkret_event_draft::EventContentEnvelopesExt as _;
+use arkret_models_applet::RealmActorArchiveInventoryEntry;
 use arkret_models_crypto::artifacts_keys::SecretStorageEntry;
-use arkret_models_integration::RealmActorArchiveInventoryEntry;
 
 use super::*;
 use crate::realm_governance::invalid;

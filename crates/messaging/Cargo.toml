@@ -21,7 +21,7 @@ arkret-bridge-runtime = { workspace = true, default-features = false }
 arkret-egress-reqwest = { workspace = true }
 arkret-event-draft = { workspace = true }
 arkret-models-collaboration = { workspace = true }
-arkret-models-integration = { workspace = true }
+arkret-models-applet = { workspace = true }
 arkret-signatures = { workspace = true }
 arkret-wire = { workspace = true }
 async-trait = { workspace = true }

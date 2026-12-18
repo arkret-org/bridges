@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use arkret::Did;
 use arkret::signatures::PublicKeyMaterial;
-use arkret_models_integration::AppletWireNamespaces;
+use arkret_models_applet::AppletWireNamespaces;
 use arkret_wire::DidUrl;
 use serde::{Deserialize, Serialize};
 

@@ -30,19 +30,17 @@ use arkret::{
     Ed25519PayloadSigner, EventIntent, RealmId, ScopeRef, project_did_to_core_id,
 };
 use arkret_event_draft::{EventSpec, TypedEventDraft};
+#[cfg(any(feature = "web", test))]
+use arkret_models_applet::{
+    AppletActorView, AppletPingResponseBody, AppletProtocolMetadata, AppletRealmView,
+    AppletTransactionResponseBody,
+};
+use arkret_models_applet::{AppletAuthoringTransactionRequestBody, AppletTransactionRequestBody};
 use arkret_models_collaboration::authority_commit::{
     SelfAuthoritySubmitRequestBody, SelfAuthoritySubmitResponseBody,
 };
 #[cfg(any(feature = "web", test))]
 use arkret_models_discovery::{ServiceDescribe, TransportBinding};
-#[cfg(any(feature = "web", test))]
-use arkret_models_integration::{
-    AppletActorView, AppletPingResponseBody, AppletProtocolMetadata, AppletRealmView,
-    AppletTransactionResponseBody,
-};
-use arkret_models_integration::{
-    AppletAuthoringTransactionRequestBody, AppletTransactionRequestBody,
-};
 use arkret_wire::{
     AuthorityRejectionStatus, AuthoritySubmitResponseBody, DidUrl, EventAdmissionSubmission,
 };
@@ -247,10 +245,7 @@ impl ArkretEdge {
         .map_err(|e| BridgeError::App(e.to_string()))?;
         let outcome = route
             .client
-            .submit_to_realm_authority(
-                &request,
-                &ClientRequestOptions::new(),
-            )
+            .submit_to_realm_authority(&request, &ClientRequestOptions::new())
             .await?;
         let SelfAuthoritySubmitResponseBody::Ordinary(outcome) = outcome else {
             return Err(BridgeError::App(
@@ -730,7 +725,7 @@ impl ArkretEdge {
     #[cfg(test)]
     async fn retained_ghost_mapping(
         &self,
-        query: &arkret_models_integration::AppletGhostLookupQuery,
+        query: &arkret_models_applet::AppletGhostLookupQuery,
     ) -> Result<arkret_wire::RealmGhostId> {
         use arkret_event_draft::EventPayloadExt as _;
         query.validate()?;
@@ -1502,7 +1497,7 @@ mod tests {
     #[test]
     fn native_device_transport_accepts_bound_key_and_rejects_service_key_and_other_realm() {
         let edge = test_edge(Arc::new(MemoryAuthoringStore::default()));
-        let metadata: arkret_models_integration::AppletManagedDeviceMetadata = serde_json::from_value(json!({
+        let metadata: arkret_models_applet::AppletManagedDeviceMetadata = serde_json::from_value(json!({
             "actor_id": {"kind":"realm", "realm_actor_id": {"principal_id":"ak:did_core:webvh:z6mkbot", "realm_id":"ak:realm:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},
             "device_id":"ak:device:01904100-0000-7000-8000-000000000003",
             "authorization_event_id":"ak:event:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -1657,7 +1652,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let query = arkret_models_integration::AppletGhostLookupQuery {
+        let query = arkret_models_applet::AppletGhostLookupQuery {
             applet_id: edge.applet_id.clone(),
             realm_id: realm.clone(),
             protocol: "slack".into(),

@@ -416,7 +416,7 @@ impl Fixture {
                 arkret::EventAdmissionSubmission::new(event.event().clone()),
             );
         let mut outcome = current.clone();
-        outcome.purpose = arkret_models_integration::RealmActorMaterialPurpose::RequestStatus;
+        outcome.purpose = arkret_models_applet::RealmActorMaterialPurpose::RequestStatus;
         outcome.request_nonce = "CCCCCCCCCCCCCCCCCCCCCC".into();
         outcome.material = RealmActorMaterial::RequestStatus {
             target_request_digest: Hash::new(canonical_sha256(&request).unwrap()).unwrap(),

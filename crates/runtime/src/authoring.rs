@@ -134,7 +134,7 @@ impl AuthoringJournal {
     #[cfg(test)]
     pub(crate) async fn accepted_ghost(
         &self,
-        query: &arkret_models_integration::AppletGhostLookupQuery,
+        query: &arkret_models_applet::AppletGhostLookupQuery,
     ) -> Result<AuthoredEvent> {
         let key = ghost_key(
             &query.realm_id,

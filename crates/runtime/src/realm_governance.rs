@@ -3,7 +3,7 @@
 use arkret::http_client::{Client, HttpMessageSigner};
 use arkret::identity::{RealmAuthorityKeyMap, VerifiedRealmActorMaterial, VerifiedRealmAuthority};
 use arkret::{ActorId, DidUrl, RealmId};
-use arkret_models_integration::{RealmActorMaterialRequestBody, RealmActorMaterialResponseBody};
+use arkret_models_applet::{RealmActorMaterialRequestBody, RealmActorMaterialResponseBody};
 use chrono::{DateTime, Utc};
 
 use crate::{ArkretEdge, BridgeError, Result};
