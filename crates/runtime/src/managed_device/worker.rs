@@ -78,6 +78,8 @@ impl ManagedDeviceWorkers {
     }
 
     pub async fn tick(&mut self) -> Result<()> {
+        // These operations carry native HTTP/MLS futures with substantial state.
+        // Keep their storage outside the caller's and worker's default thread stacks.
         if self
             .configuration_recovery
             .as_ref()
@@ -92,10 +94,10 @@ impl ManagedDeviceWorkers {
         if self.configuration_recovery.is_none() {
             let configurations = self.configurations.clone();
             self.configuration_recovery = Some(tokio::spawn(async move {
-                configurations.recover_accepted_configurations().await
+                Box::pin(configurations.recover_accepted_configurations()).await
             }));
         }
-        let fenced = self.runtime.reconcile_device_revocations().await?;
+        let fenced = Box::pin(self.runtime.reconcile_device_revocations()).await?;
         let mut settled_revocations = Vec::new();
         for (id, worker) in &mut self.workers {
             if fenced.iter().any(|(actor, device)| {
@@ -104,7 +106,7 @@ impl ManagedDeviceWorkers {
                 worker.retired = true;
                 worker.reader.retire();
                 worker.task.abort();
-                if self.runtime.erase_revoked_device(&worker.device).await? {
+                if Box::pin(self.runtime.erase_revoked_device(&worker.device)).await? {
                     settled_revocations.push(id.clone());
                 }
             }
@@ -112,7 +114,7 @@ impl ManagedDeviceWorkers {
         for id in settled_revocations {
             self.workers.remove(&id);
         }
-        let devices = self.runtime.bootstrap_configured_devices().await?;
+        let devices = Box::pin(self.runtime.bootstrap_configured_devices()).await?;
         if !self
             .runtime
             .edge
@@ -155,7 +157,7 @@ impl ManagedDeviceWorkers {
             {
                 continue;
             }
-            let reader = match self.runtime.open_reader(&device).await {
+            let reader = match Box::pin(self.runtime.open_reader(&device)).await {
                 Ok(reader) => Arc::new(reader),
                 Err(error) => {
                     tracing::warn!(account = %device.actor_id, %error, "native reader remains unavailable");
@@ -198,7 +200,7 @@ impl ManagedDeviceWorkers {
             if !worker.retired && !worker.task.is_finished() {
                 continue;
             }
-            if let Err(error) = cleanup(&self.runtime, &worker.device).await {
+            if let Err(error) = Box::pin(cleanup(&self.runtime, &worker.device)).await {
                 tracing::warn!(account = %worker.device.actor_id, %error, "retired native Device cleanup remains pending");
                 continue;
             }
@@ -303,13 +305,17 @@ fn spawn_worker(
                 }
                 let result = limits
                     .receive(&ready, async {
-                        cleanup(&runtime, &device).await?;
+                        Box::pin(cleanup(&runtime, &device)).await?;
                         reader.check_device(&device)?;
-                        if let Err(error) = runtime.poll_welcome_queue(&device, &reader).await {
+                        if let Err(error) =
+                            Box::pin(runtime.poll_welcome_queue(&device, &reader)).await
+                        {
                             tracing::warn!(account = %device.actor_id, %error,
                                 "native recipient recovery remains pending");
                         }
-                        if let Err(error) = runtime.poll_content_stream(&device, &reader).await {
+                        if let Err(error) =
+                            Box::pin(runtime.poll_content_stream(&device, &reader)).await
+                        {
                             tracing::warn!(account = %device.actor_id, %error,
                                 "native stream recovery remains pending");
                         }
@@ -341,7 +347,7 @@ fn spawn_worker(
                             .await?;
                         drive_output(
                             replay,
-                            runtime.drain_content(&device, &reader, sink.as_ref()),
+                            Box::pin(runtime.drain_content(&device, &reader, sink.as_ref())),
                             sink.flush(&device, &reader),
                         )
                         .await
