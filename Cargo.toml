@@ -49,9 +49,9 @@ async-trait = "0.1.92"
 base64 = "0.23"
 cbc = { version = "0.2", features = ["block-padding"] }
 chacha20poly1305 = "0.11"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde", "js"] }
 clap = { version = "4.6", features = ["string"] }
-diesel = { version = "2.3", default-features = false, features = ["chrono"] }
+diesel = { version = "2.3", default-features = false, features = [] }
 diesel_migrations = "2.3"
 ed25519-dalek = "3.0"
 futures = "0.3"

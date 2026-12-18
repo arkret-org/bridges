@@ -148,7 +148,8 @@ mod tests {
                     None,
                     ReplyPhase::Started {
                         owner: "original-owner".into(),
-                        expires_at: Utc::now() - chrono::Duration::seconds(1),
+                        expires_at: arkret_canonical::Timestamp::now()
+                            - jiff::SignedDuration::from_secs(1),
                         request_digest: canonical_sha256(&"request").unwrap(),
                     },
                 )
@@ -207,7 +208,7 @@ enum ReplyPhase {
     Ready,
     Started {
         owner: String,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
         request_digest: String,
     },
     UnknownSettled,
@@ -296,7 +297,9 @@ impl ManagedDeviceRuntime {
             if let Some((raw, record)) = self.reply_record(&ticket).await? {
                 let state = match record.phase {
                     ReplyPhase::Ready => NativeReplyPreparation::Ready,
-                    ReplyPhase::Started { expires_at, .. } if expires_at > Utc::now() => {
+                    ReplyPhase::Started { expires_at, .. }
+                        if expires_at > arkret_canonical::Timestamp::now() =>
+                    {
                         NativeReplyPreparation::InFlight
                     }
                     ReplyPhase::Started { .. } => {
@@ -407,7 +410,7 @@ impl ManagedDeviceRuntime {
             let owner = crate::realm_governance::nonce()?.to_string();
             let phase = ReplyPhase::Started {
                 owner: owner.clone(),
-                expires_at: Utc::now() + chrono::Duration::minutes(5),
+                expires_at: arkret_canonical::Timestamp::now() + jiff::SignedDuration::from_mins(5),
                 request_digest: canonical_sha256(provider_request)?,
             };
             if self.save_reply(ticket, Some(raw), phase).await? {
@@ -436,7 +439,7 @@ impl ManagedDeviceRuntime {
             match record.phase {
                 ReplyPhase::Started {
                     owner, expires_at, ..
-                } if owner == claim.owner && expires_at > Utc::now() => {}
+                } if owner == claim.owner && expires_at > arkret_canonical::Timestamp::now() => {}
                 ReplyPhase::Output {
                     owner,
                     text: original,

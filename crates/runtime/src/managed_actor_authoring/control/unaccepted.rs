@@ -127,10 +127,9 @@ fn require_outcome(
     outcome: &RealmActorMaterialResponseBody,
     service: &DidCoreId,
 ) -> Result<()> {
-    let request =
-        arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
-            arkret::EventAdmissionSubmission::new(prepared.event.event().clone()),
-        );
+    let request = arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
+        arkret::EventAdmissionSubmission::new(prepared.event.event().clone()),
+    );
     if prepared.outcome.is_some()
         || outcome.actor_id != prepared.actor_id
         || outcome.requester_actor_id != ActorId::service(service.clone())

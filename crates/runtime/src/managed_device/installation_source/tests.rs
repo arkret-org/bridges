@@ -13,7 +13,7 @@ use serde_json::json;
 use super::*;
 
 fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
-    let now: DateTime<Utc> = "2026-10-21T01:00:00.000Z".parse().unwrap();
+    let now: Timestamp = "2026-10-21T01:00:00.000Z".parse().unwrap();
     let applet: arkret::AppletId = "ak:applet:01964137-0000-7000-8000-000000000081"
         .parse()
         .unwrap();

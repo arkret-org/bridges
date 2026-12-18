@@ -11,14 +11,19 @@ use arkret::{
     ActorId, AppletManagedDeviceMetadata, AuthoredEvent, DeviceId, Did, EventAdmissionSubmission,
     ScopeRef, StreamCommit,
 };
+use arkret_canonical::Timestamp;
 use arkret_event_draft::TypedEventDraft;
-use arkret_models_kernel::authority_commit::{SelfAuthoritySubmitRequestBody, SelfAuthoritySubmitResponseBody};
-use arkret_models_kernel::events_payloads::device_identity::{AppletManagedDeviceScopes, DeviceAuthorizationBindingKind, DeviceAuthorizationScopes, DeviceAuthorizePayload, DeviceOrPrincipalRef};
+use arkret_models_kernel::authority_commit::{
+    SelfAuthoritySubmitRequestBody, SelfAuthoritySubmitResponseBody,
+};
+use arkret_models_kernel::events_payloads::device_identity::{
+    AppletManagedDeviceScopes, DeviceAuthorizationBindingKind, DeviceAuthorizationScopes,
+    DeviceAuthorizePayload, DeviceOrPrincipalRef,
+};
 use arkret_models_kernel::events_payloads::signature::SignatureMaterial;
 use arkret_wire::{
     AuthorityRejectionStatus, AuthoritySubmitResponseBody, DetachedSignatureContext, event_spec,
 };
-use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde::{Deserialize, Serialize};
 
@@ -60,8 +65,8 @@ pub struct InitialManagedDevicePlan {
     pub operation_id: String,
     pub actor_id: ActorId,
     pub scopes: AppletManagedDeviceScopes,
-    pub not_before: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub not_before: Timestamp,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -291,7 +296,7 @@ impl ManagedDeviceRuntime {
         let seconds: i64 = config.lifetime_seconds.try_into().map_err(|_| {
             BridgeError::Config("managed Device lifetime exceeds the clock range".into())
         })?;
-        let lifetime = chrono::TimeDelta::try_seconds(seconds).ok_or_else(|| {
+        let lifetime = Some(jiff::SignedDuration::from_secs(seconds)).ok_or_else(|| {
             BridgeError::Config("managed Device lifetime exceeds the clock range".into())
         })?;
         let mut actions = config.actions.clone();
@@ -330,7 +335,7 @@ impl ManagedDeviceRuntime {
         &self,
         actor: &ActorId,
         actions: &[arkret_wire::CapabilityActionId],
-        lifetime: chrono::TimeDelta,
+        lifetime: jiff::SignedDuration,
     ) -> Result<ManagedDevice> {
         if actor.as_realm_actor_id().is_none() {
             return Err(invalid("managed creation requires a Realm actor"));
@@ -352,8 +357,9 @@ impl ManagedDeviceRuntime {
         {
             return Ok(device);
         }
-        let now = arkret::canonical::normalize_timestamp_canonical(Utc::now());
-        let expires_at = now.checked_add_signed(lifetime).ok_or_else(|| {
+        let now =
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
+        let expires_at = now.checked_add(lifetime).ok_or_else(|| {
             BridgeError::Config("managed Device expiry exceeds the clock range".into())
         })?;
         let scopes = AppletManagedDeviceScopes::new(vec![
@@ -580,7 +586,7 @@ impl ManagedDeviceRuntime {
             self.decode(operation_key, &raw, plan).await?;
             return Ok(raw);
         }
-        if plan.expires_at <= Utc::now() {
+        if plan.expires_at <= arkret_canonical::Timestamp::now() {
             return Err(BridgeError::App(
                 "new managed Device authorization already expired".into(),
             ));
@@ -612,9 +618,10 @@ impl ManagedDeviceRuntime {
         }
         let hpke = arkret::crypto::hpke::generate_x25519_keypair()
             .map_err(|e| BridgeError::Runtime(e.to_string()))?;
-        let now = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+        let now =
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
         let device_id = DeviceId::new_v7_at(
-            now.timestamp_millis()
+            now.as_millisecond()
                 .try_into()
                 .map_err(|_| invalid("Device clock predates UUID epoch"))?,
         );
@@ -876,7 +883,7 @@ impl ManagedDeviceRuntime {
             ));
         };
         let p = payload(&record)?;
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         if now < p.not_before || now >= plan.expires_at {
             return Err(BridgeError::App(
                 "managed Device authorization is outside its lifetime".into(),

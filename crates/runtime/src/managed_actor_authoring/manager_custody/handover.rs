@@ -23,7 +23,7 @@ struct ImportedArchive {
     sealed_digest: Hash,
     sealed: RealmActorContentBackupSealedHandover,
     #[serde(with = "arkret::canonical::serde_helpers::canonical_timestamp")]
-    imported_at: chrono::DateTime<Utc>,
+    imported_at: arkret_canonical::Timestamp,
     plaintext: RealmActorContentBackupHandoverPlaintext,
 }
 
@@ -150,7 +150,10 @@ impl ManagedActorManagerService {
         Ok(commit)
     }
 
-    fn service_document_at(&self, at: chrono::DateTime<Utc>) -> Result<arkret::W3cDidDocument> {
+    fn service_document_at(
+        &self,
+        at: arkret_canonical::Timestamp,
+    ) -> Result<arkret::W3cDidDocument> {
         let resolution = crate::service_identity::validate(&self.authoring.config)?;
         arkret::identity::authenticated_service_document_at(
             resolution,
@@ -202,7 +205,8 @@ impl ManagedActorManagerService {
             RealmActorArchiveInventoryEntry::Recipient(entry) if entry.content_backup_recipient.public_key_base64url == encoded)) {
             return Err(invalid("future archive recipient must be fresh"));
         }
-        let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+        let at =
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
         let descriptor = arkret_models_crypto::RealmActorContentBackupRecipient {
             key_agreement_ref: DidUrl::new(format!("{did}#content-backup-{encoded}"))
                 .map_err(invalid)?,
@@ -217,7 +221,7 @@ impl ManagedActorManagerService {
                 next_content_backup_recipient: descriptor,
                 inventory_digest: inventory.inventory_digest()?,
                 archive_revision: inventory.archive_revision,
-                expires_at: at + chrono::Duration::minutes(10),
+                expires_at: at + jiff::SignedDuration::from_mins(10),
                 nonce: crate::realm_governance::nonce()?,
             },
             self.authoring.edge.service_verification_method()?,
@@ -276,7 +280,8 @@ impl ManagedActorManagerService {
         // SDK import selects the actual coordinates only after opening the cut.
         let history_keys = route.historical_key_directory().await?;
         let offer_document = self.service_document_at(sealed.offer.signature.created_at)?;
-        let confirmed_at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+        let confirmed_at =
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
         let confirmation_document = self.service_document_at(confirmed_at)?;
         let method = self.authoring.edge.service_verification_method()?;
         let signing = SigningKey::from_bytes(&self.authoring.config.signing_seed()?);
@@ -408,7 +413,7 @@ impl ManagedActorManagerService {
                     &document,
                     inventory,
                     keys,
-                    Utc::now(),
+                    arkret_canonical::Timestamp::now(),
                 )
                 .map_err(invalid)
             })

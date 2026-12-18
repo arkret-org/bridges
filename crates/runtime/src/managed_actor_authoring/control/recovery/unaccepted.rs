@@ -64,10 +64,9 @@ fn validate_closure(
             "unaccepted recovery proof has another subject or an accepted begin",
         ));
     }
-    let request =
-        arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
-            arkret::EventAdmissionSubmission::new(prepared.begin.event().clone()),
-        );
+    let request = arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
+        arkret::EventAdmissionSubmission::new(prepared.begin.event().clone()),
+    );
     let RealmActorMaterial::RequestStatus {
         target_request_digest,
         request_status:

@@ -135,7 +135,9 @@ impl ManagedActorManagerService {
         scope: &ScopeRef,
     ) -> Result<arkret_models_collaboration::RealmActorKeyBackupActiveSeriesValue> {
         use arkret_models_applet::{RealmActorArchiveInventoryEntry, RealmActorRecoveryValue};
-        use arkret_models_kernel::events_payloads::key_backup::{KeyBackupActiveSeries, UnsignedRealmActorKeyBackupActiveSeries};
+        use arkret_models_kernel::events_payloads::key_backup::{
+            KeyBackupActiveSeries, UnsignedRealmActorKeyBackupActiveSeries,
+        };
         use ed25519_dalek::Signer as _;
         let subject = actor
             .as_realm_actor_id()
@@ -268,10 +270,12 @@ impl ManagedActorManagerService {
         let record: KeyBackupActiveSeries = if let Some(stored) = stored {
             serde_json::from_slice(stored.as_slice())?
         } else {
-            let now = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+            let now = arkret::canonical::normalize_timestamp_canonical(
+                arkret_canonical::Timestamp::now(),
+            );
             let series_id = arkret::BackupSeriesId::new(format!(
                 "ak:backup_series:{}",
-                arkret_identifiers::uuid_v7_at(now.timestamp_millis().max(0) as u64)
+                arkret_identifiers::uuid_v7_at(now.as_millisecond().max(0) as u64)
             ))?;
             let signing = SigningKey::from_bytes(&self.authoring.config.signing_seed()?);
             let unsigned = UnsignedRealmActorKeyBackupActiveSeries::new(

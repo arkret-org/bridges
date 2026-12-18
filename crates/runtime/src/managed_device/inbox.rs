@@ -39,7 +39,7 @@ impl ConsumeRoute {
     fn fresh(&self) -> bool {
         self.authority
             .current_assertion_expires_at()
-            .is_some_and(|expiry| Utc::now() < expiry)
+            .is_some_and(|expiry| arkret_canonical::Timestamp::now() < expiry)
     }
 }
 
@@ -475,7 +475,7 @@ impl ManagedDeviceRuntime {
             },
             &outcome.claim_receipt.destination_id,
             group.epoch(),
-            arkret::canonical::normalize_timestamp_canonical(Utc::now()),
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now()),
             |kid, input| {
                 if kid != method.as_str() {
                     return Err(garth::Error::Protocol(

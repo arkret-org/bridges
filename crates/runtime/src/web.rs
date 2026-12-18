@@ -20,7 +20,6 @@ use arkret::signatures::http_signature::{
 use arkret::{AppletHandler, DidCoreId, project_did_to_core_id};
 use arkret_models_applet::AppletTransactionRequestBody;
 use arkret_wire::{DidUrl, ServiceOperationId};
-use chrono::Utc;
 #[cfg(feature = "runtime")]
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use salvo::affix_state;
@@ -1248,8 +1247,8 @@ fn verify_http_applet_request_with_scenario(
         .ok_or_else(|| http_signature_required("Signature-Input header is required"))?;
     let signature_input = parse_signature_input(&signature_input_header)
         .map_err(|err| http_signature_invalid(err.to_string()))?;
-    let now = Utc::now();
-    let now_unix_seconds = now.timestamp();
+    let now = arkret_canonical::Timestamp::now();
+    let now_unix_seconds = now.as_second();
     let key_id_url = DidUrl::new(signature_input.key_id.clone()).map_err(|err| {
         http_signature_invalid(format!(
             "HTTP signature keyid `{}` is not a valid DID URL: {err}",
@@ -1359,7 +1358,7 @@ fn verify_http_applet_request_with_scenario(
 }
 
 fn seed_source_service_bindings(authority: &DidAuthority, config: &Config) -> Result<()> {
-    let now = Utc::now();
+    let now = arkret_canonical::Timestamp::now();
     for method in &config.arkret.trusted_verification_methods {
         // Normalize every accepted key form (raw / multibase / JWK) to the
         // multibase representation a DID document publishes, so the pinned
@@ -1540,7 +1539,7 @@ fn unsupported_feature(res: &mut Response, message: impl Into<String>) {
 mod tests {
     use arkret::TrustDomainId;
     use arkret::signatures::Ed25519PayloadSigner;
-    use chrono::DateTime;
+    use arkret_canonical::Timestamp;
 
     use super::*;
 
@@ -1582,7 +1581,7 @@ mod tests {
         DidAuthority::new(trust_domain()).expect("authority")
     }
 
-    fn seed_source_service(authority: &DidAuthority, seed: u8, now: DateTime<Utc>) {
+    fn seed_source_service(authority: &DidAuthority, seed: u8, now: Timestamp) {
         authority
             .accept_configured_source_service_key(
                 &server_verification_method(),
@@ -1599,7 +1598,7 @@ mod tests {
     #[test]
     fn the_configured_anchor_answers_the_http_signature_lookup() {
         let authority = authority();
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         seed_source_service(&authority, 7, now);
 
         let accepted = authority
@@ -1618,7 +1617,7 @@ mod tests {
     #[test]
     fn an_unconfigured_verification_method_has_no_binding_to_fall_back_on() {
         let authority = authority();
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         assert_eq!(
             authority
                 .bindings()
@@ -1636,7 +1635,7 @@ mod tests {
     #[test]
     fn rotating_the_source_service_key_replaces_the_http_signature_material() {
         let authority = authority();
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
 
         seed_source_service(&authority, 7, now);
         // Operator rotates the configured anchor.
@@ -1692,7 +1691,7 @@ mod tests {
     #[tokio::test]
     async fn the_admin_endpoint_invalidates_the_accepted_binding() {
         let authority = Arc::new(authority());
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         seed_source_service(&authority, 7, now);
         assert!(
             authority
@@ -1724,7 +1723,7 @@ mod tests {
     #[tokio::test]
     async fn a_matching_trust_domain_guard_still_sweeps() {
         let authority = Arc::new(authority());
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         seed_source_service(&authority, 7, now);
         let service = admin_service(authority.clone());
 
@@ -1743,7 +1742,7 @@ mod tests {
     #[tokio::test]
     async fn a_foreign_trust_domain_is_refused_and_the_binding_survives() {
         let authority = Arc::new(authority());
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         seed_source_service(&authority, 7, now);
         let service = admin_service(authority.clone());
 
@@ -1767,7 +1766,7 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_did_is_rejected_without_touching_the_store() {
         let authority = Arc::new(authority());
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         seed_source_service(&authority, 7, now);
         let service = admin_service(authority.clone());
 
@@ -1804,14 +1803,14 @@ mod tests {
 
     #[tokio::test]
     async fn service_describe_validates_service_kind_and_advertises_applet_bundle() {
-        let now = chrono::Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         let identity =
             arkret_test_kit::service_identity::ServiceIdentityFixture::webvh_applet_service(
                 &"https://applet.example/".parse().unwrap(),
                 802,
                 [0x22; 32],
                 "key-1",
-                now - chrono::Duration::minutes(1),
+                now - jiff::SignedDuration::from_mins(1),
                 now,
             )
             .unwrap();

@@ -11,13 +11,14 @@ use std::sync::Arc;
 
 use arkret::identity::{
     AcceptedDidBinding, BindingInvalidation, DidBindingEvidenceReceipt, DidBindingPurpose,
-    DidBindingStatus, W3cDidDocument, InMemoryVerifiedDidBindingStore, LimitedTrust, MethodEvidence,
+    DidBindingStatus, InMemoryVerifiedDidBindingStore, LimitedTrust, MethodEvidence,
     ResolverFailMode, ResolverPolicy, VerifiedDidBinding, VerifiedDidBindingDocumentInput,
-    VerifiedDidBindingKey, VerifiedDidBindingStore, document_canonical_digest, policy_digest,
+    VerifiedDidBindingKey, VerifiedDidBindingStore, W3cDidDocument, document_canonical_digest,
+    policy_digest,
 };
 use arkret::{Did, DidBindingEvidenceReceiptExt, Hash, TrustDomainId};
+use arkret_canonical::Timestamp;
 use arkret_wire::DidUrl;
-use chrono::{DateTime, Utc};
 
 use crate::error::{BridgeError, Result};
 
@@ -130,7 +131,7 @@ impl AcceptedDidBindings {
         did: &Did,
         purpose: DidBindingPurpose,
         verification_method: &DidUrl,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> std::result::Result<AcceptedDidBinding, BindingLookupError> {
         let key = self.key(did, purpose, verification_method);
         let accepted = self
@@ -152,7 +153,7 @@ impl AcceptedDidBindings {
         &self,
         did: &Did,
         verification_method: &DidUrl,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> std::result::Result<AcceptedDidBinding, BindingLookupError> {
         self.get(did, DidBindingPurpose::Service, verification_method, now)
     }
@@ -233,7 +234,7 @@ impl DidAuthority {
         &self,
         verification_method: &DidUrl,
         public_key_multibase: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> std::result::Result<AcceptedDidBinding, String> {
         let did = verification_method_did(verification_method)?;
         let document = W3cDidDocument::new(
@@ -295,7 +296,7 @@ impl DidAuthority {
     pub fn service_verification_method(
         &self,
         verification_method: &DidUrl,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> std::result::Result<AcceptedDidBinding, String> {
         let did = verification_method_did(verification_method)?;
         self.bindings
@@ -378,7 +379,7 @@ mod tests {
         let authority = authority();
         let vm = DidUrl::new("did:webvh:z6mkfixture:server.example#key-1").expect("did url");
         let key = multibase(7);
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
 
         let accepted = authority
             .accept_configured_source_service_key(&vm, &key, now)
@@ -418,7 +419,7 @@ mod tests {
         let configured =
             DidUrl::new("did:webvh:z6mkfixture:server.example#key-1").expect("did url");
         let foreign = DidUrl::new("did:webvh:z6mkfixture:attacker.example#key-1").expect("did url");
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
 
         authority
             .accept_configured_source_service_key(&configured, &multibase(7), now)
@@ -442,7 +443,7 @@ mod tests {
         let vm = DidUrl::new("did:webvh:z6mkfixture:server.example#key-1").expect("did url");
         let did = verification_method_did(&vm).expect("did");
         let key = multibase(9);
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
 
         authority
             .accept_configured_source_service_key(&vm, &key, now)
@@ -463,7 +464,7 @@ mod tests {
         let authority = authority();
         let vm = DidUrl::new("did:webvh:z6mkfixture:server.example#key-1").expect("did url");
         let did = verification_method_did(&vm).expect("did");
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
 
         let old = multibase(1);
         authority
@@ -490,7 +491,7 @@ mod tests {
         let authority = authority();
         let left = DidUrl::new("did:webvh:z6mkfixture:a.example#key-1").expect("did url");
         let right = DidUrl::new("did:webvh:z6mkfixture:b.example#key-1").expect("did url");
-        let now = Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         let key = multibase(3);
 
         for vm in [&left, &right] {

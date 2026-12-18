@@ -1,8 +1,13 @@
 //! Native Realm Device publication, with the send ratchet and original bytes
 //! committed in the same encrypted custody CAS before network submission.
 use arkret_event_draft::EventSpec;
-use arkret_models_kernel::events_payloads::capability::{CapabilityGrantCreateBody, CapabilityGrantPayload};
-use arkret_models_collaboration::events_payloads::{MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE, MESSAGE_METADATA_MLS_CONTENT_TYPE, MessageCreatePayload, MessageRedactPayload, StrandCreatePayload};
+use arkret_models_collaboration::events_payloads::{
+    MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE, MESSAGE_METADATA_MLS_CONTENT_TYPE,
+    MessageCreatePayload, MessageRedactPayload, StrandCreatePayload,
+};
+use arkret_models_kernel::events_payloads::capability::{
+    CapabilityGrantCreateBody, CapabilityGrantPayload,
+};
 use arkret_models_kernel::governance::grant_constraint::{
     CapabilityGrant, CapabilitySubject, GrantConstraintEffect, GrantConstraintKind,
     GrantConstraintSubkind, IssuerAuthorityRef, ManagedActorRole,
@@ -23,7 +28,7 @@ pub(super) struct ManagedPublication {
 struct ContentIntent<P> {
     operation: String,
     digest: String,
-    at: chrono::DateTime<Utc>,
+    at: arkret_canonical::Timestamp,
     content: P,
     external: serde_json::Map<String, serde_json::Value>,
     encrypt: bool,
@@ -53,7 +58,7 @@ impl ManagedDeviceRuntime {
         config.validate()?;
         let seconds = i64::try_from(config.lifetime_seconds)
             .map_err(|_| invalid("Device lifetime overflow"))?;
-        let lifetime = chrono::TimeDelta::try_seconds(seconds)
+        let lifetime = Some(jiff::SignedDuration::from_secs(seconds))
             .ok_or_else(|| invalid("Device lifetime overflow"))?;
         let mut actions = config.actions.clone();
         actions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -155,7 +160,8 @@ impl ManagedDeviceRuntime {
                 c.authority_regrant_allowed = Some(false);
             }
         }
-        let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+        let at =
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
         let body = CapabilityGrantPayload {
             grant: CapabilityGrantCreateBody {
                 schema: parent.schema,
@@ -263,7 +269,7 @@ impl ManagedDeviceRuntime {
             self.edge.config().arkret.applet_id.clone(),
         )?)
         .with_authorization_ref(installation_source.into())
-        .into_intent(Utc::now())?;
+        .into_intent(arkret_canonical::Timestamp::now())?;
         let event = self
             .freeze_device_intent(device, "realm-self-join", &digest, intent)
             .await?;
@@ -763,7 +769,7 @@ impl ManagedDeviceRuntime {
         // A create embeds its timestamp in the payload. Recover that one
         // producer input before comparing a retry, just as for the envelope.
         let at = saved.as_ref().map_or_else(
-            || arkret::canonical::normalize_timestamp_canonical(Utc::now()),
+            || arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now()),
             |(_, _, saved)| saved.event.created_at,
         );
         let content = if K::KIND == arkret::EventKind::StrandCreate {

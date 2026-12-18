@@ -36,9 +36,11 @@ use arkret_models_applet::{
     AppletTransactionResponseBody,
 };
 use arkret_models_applet::{AppletAuthoringTransactionRequestBody, AppletTransactionRequestBody};
-use arkret_models_kernel::authority_commit::{SelfAuthoritySubmitRequestBody, SelfAuthoritySubmitResponseBody};
 #[cfg(any(feature = "web", test))]
 use arkret_models_discovery::{ServiceDescribe, TransportBinding};
+use arkret_models_kernel::authority_commit::{
+    SelfAuthoritySubmitRequestBody, SelfAuthoritySubmitResponseBody,
+};
 use arkret_wire::{
     AuthorityRejectionStatus, AuthoritySubmitResponseBody, DidUrl, EventAdmissionSubmission,
 };
@@ -456,9 +458,8 @@ impl ArkretEdge {
                 "current manager read returned a different creation acceptance".into(),
             ));
         }
-        let arkret_models_kernel::authority_commit::HistoricalProducerSignerFact::Service(
-            fact,
-        ) = producer_signer_fact
+        let arkret_models_kernel::authority_commit::HistoricalProducerSignerFact::Service(fact) =
+            producer_signer_fact
         else {
             return Err(BridgeError::App(
                 "creation completion requires its historical Service signer fact".into(),
@@ -481,7 +482,7 @@ impl ArkretEdge {
         material.validate_for_request(
             &request,
             &ActorId::service(self.service_actor_id.clone()),
-            chrono::Utc::now(),
+            arkret_canonical::Timestamp::now(),
         )?;
         let (method, service_key) = self.journal.prepared_service_root(body)?;
         let roots = ManagedAuthoringRoots {
@@ -551,7 +552,7 @@ impl ArkretEdge {
             content,
         )?
         .with_applet_id(self.applet_id.clone())
-        .into_intent(chrono::Utc::now())?)
+        .into_intent(arkret_canonical::Timestamp::now())?)
     }
 
     /// Derive the one content-bound identity of `intent` and attach the service
@@ -890,8 +891,8 @@ impl ArkretEdge {
             // This branch carries only that Event, never non-idempotent Signals.
             // SDK retries within this call retain this one delivery key/body.
             let delivery_id = arkret::RequestId::new_v7_at(
-                chrono::Utc::now()
-                    .timestamp_millis()
+                arkret_canonical::Timestamp::now()
+                    .as_millisecond()
                     .try_into()
                     .map_err(|_| {
                         BridgeError::Runtime("delivery clock predates Unix epoch".into())
@@ -1017,7 +1018,7 @@ impl ArkretEdge {
         // binds it inside the content, so it rides the intent and the one
         // derived identity covers it.
         let intent = builder
-            .build(chrono::Utc::now())?
+            .build(arkret_canonical::Timestamp::now())?
             .with_applet_id(self.applet_id.clone());
         let failed = intent
             .payload()
@@ -1262,7 +1263,7 @@ impl arkret::AppletHandler for BridgeAppletHandler {
     ) -> std::result::Result<VerificationMethodDocument, WireError> {
         let accepted = self
             .did_authority
-            .service_verification_method(verification_method, chrono::Utc::now())
+            .service_verification_method(verification_method, arkret_canonical::Timestamp::now())
             .map_err(WireError::Protocol)?;
         let public_key = public_key_material_from_binding(&accepted, verification_method)
             .map_err(|error| WireError::Protocol(error.to_string()))?;
@@ -1574,7 +1575,9 @@ mod tests {
     fn ghost_payload(
         edge: &ArkretEdge,
     ) -> arkret_models_kernel::events_payloads::realm::RealmGhostCreatePayload {
-        use arkret_models_kernel::events_payloads::realm::{GhostExternalRef, RealmGhostCreatePayload};
+        use arkret_models_kernel::events_payloads::realm::{
+            GhostExternalRef, RealmGhostCreatePayload,
+        };
         let grant = arkret::GrantId::from_event_id(
             &arkret::EventId::new("ak:event:AdkQ-RmB1a8zyc52yl9GWAsodQ_EUle1WAVZqbO7pc19").unwrap(),
         );
@@ -1900,7 +1903,7 @@ mod tests {
         // A later authored delivery of the same text has a different canonical
         // identity. Operation ids alone are not part of the Event preimage.
         let later_intent = message_intent(&edge, &realm, "identical text")
-            .with_created_at(old.event().created_at + chrono::TimeDelta::milliseconds(1));
+            .with_created_at(old.event().created_at + jiff::SignedDuration::from_millis(1));
         let new = edge
             .author_and_sign(&realm, "new-key-delivery", later_intent)
             .await
@@ -2027,7 +2030,7 @@ mod tests {
         .with_authorization_ref(arkret::AuthorizationRef::new(grant).unwrap())
         .with_applet_id(edge.applet_id.clone())
         .into_intent(arkret::canonical::normalize_timestamp_canonical(
-            chrono::Utc::now(),
+            arkret_canonical::Timestamp::now(),
         ))
         .unwrap();
         let mut authored = intent
@@ -2065,13 +2068,13 @@ mod tests {
     fn publication_rotation(
         store: Arc<dyn AuthoringStore>,
         reuse_method: bool,
-    ) -> (ArkretEdge, ArkretEdge, chrono::DateTime<chrono::Utc>) {
+    ) -> (ArkretEdge, ArkretEdge, arkret_canonical::Timestamp) {
         use arkret::signatures::webvh::{
             ServiceInceptionInput, ServiceRotationInput,
             prepare_applet_service_inception_with_did_key_seed, prepare_service_rotation,
         };
         use rand_chacha::rand_core::SeedableRng as _;
-        let at: chrono::DateTime<chrono::Utc> = "2026-09-16T00:00:00.000Z".parse().unwrap();
+        let at: arkret_canonical::Timestamp = "2026-09-16T00:00:00.000Z".parse().unwrap();
         let endpoint = "https://bridge.example/".parse().unwrap();
         let mut rng = rand_chacha::ChaCha20Rng::from_seed([200; 32]);
         let inception = prepare_applet_service_inception_with_did_key_seed(
@@ -2094,7 +2097,7 @@ mod tests {
             serde_json::from_value(inception.log_entry["state"].clone()).unwrap(),
             vec![inception.log_entry.clone()],
             vec![],
-            at + chrono::Duration::seconds(2),
+            at + jiff::SignedDuration::from_secs(2),
         )
         .unwrap();
         let fragment = if reuse_method { "key-a" } else { "key-b" };
@@ -2122,7 +2125,7 @@ mod tests {
                         .verifying_key()
                         .as_bytes(),
                 ),
-            version_created_at: at + chrono::Duration::seconds(10),
+            version_created_at: at + jiff::SignedDuration::from_secs(10),
         })
         .unwrap();
         let current_resolution = arkret::identity::build_authenticated_webvh_service_resolution(
@@ -2131,7 +2134,7 @@ mod tests {
             serde_json::from_value(state).unwrap(),
             vec![inception.log_entry.clone(), rotation.log_entry.clone()],
             vec![],
-            at + chrono::Duration::seconds(20),
+            at + jiff::SignedDuration::from_secs(20),
         )
         .unwrap();
         let mut old_config = (*test_edge(store.clone()).config).clone();
@@ -2145,14 +2148,14 @@ mod tests {
         current_config.arkret.service_resolution = Some(current_resolution);
         let old = ArkretEdge::new(Arc::new(old_config), store.clone()).unwrap();
         let current = ArkretEdge::new(Arc::new(current_config), store).unwrap();
-        (old, current, at + chrono::Duration::seconds(1))
+        (old, current, at + jiff::SignedDuration::from_secs(1))
     }
 
     async fn freeze_publication_at(
         edge: &ArkretEdge,
         realm: &RealmId,
         operation: &str,
-        at: chrono::DateTime<chrono::Utc>,
+        at: arkret_canonical::Timestamp,
     ) -> AuthoredEvent {
         let intent =
             message_intent(edge, realm, "original response still unobserved").with_created_at(at);

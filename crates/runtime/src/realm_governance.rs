@@ -3,8 +3,8 @@
 use arkret::http_client::{Client, HttpMessageSigner};
 use arkret::identity::{RealmAuthorityKeyMap, VerifiedRealmActorMaterial, VerifiedRealmAuthority};
 use arkret::{ActorId, DidUrl, RealmId};
+use arkret_canonical::Timestamp;
 use arkret_models_applet::{RealmActorMaterialRequestBody, RealmActorMaterialResponseBody};
-use chrono::{DateTime, Utc};
 
 use crate::{ArkretEdge, BridgeError, Result};
 
@@ -53,7 +53,10 @@ impl ArkretEdge {
         .map_err(invalid)?;
         let authority = arkret::identity::verify_realm_authority_bundle(
             &bundle,
-            &arkret::identity::RealmAuthorityFreshness::new(Utc::now(), request.nonce),
+            &arkret::identity::RealmAuthorityFreshness::new(
+                arkret_canonical::Timestamp::now(),
+                request.nonce,
+            ),
             &keys,
         )
         .map_err(invalid)?;
@@ -87,7 +90,7 @@ impl RealmRoute {
         &self,
         station: &arkret::DidCoreId,
         method: &DidUrl,
-        signed_at: DateTime<Utc>,
+        signed_at: Timestamp,
     ) -> Result<arkret::signatures::PublicKeyMaterial> {
         if !self
             .authority
@@ -125,7 +128,7 @@ impl RealmRoute {
     pub fn station_key(
         &self,
         method: &DidUrl,
-        signed_at: DateTime<Utc>,
+        signed_at: Timestamp,
     ) -> Result<arkret::signatures::PublicKeyMaterial> {
         let document = arkret::identity::authenticated_service_document_at(
             &self.resolution,
@@ -186,7 +189,7 @@ impl RealmRoute {
             &self.authority,
             &self.resolution,
             &keys,
-            Utc::now(),
+            arkret_canonical::Timestamp::now(),
         )
         .map_err(invalid)
     }

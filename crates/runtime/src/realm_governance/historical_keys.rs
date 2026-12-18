@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use arkret::identity::{DidVerificationRelationship, RealmAuthorityKeyDirectory};
 use arkret::signatures::PublicKeyMaterial;
 use arkret::{AuthenticatedServiceResolution, DidCoreId, DidUrl};
-use chrono::{DateTime, Utc};
+use arkret_canonical::Timestamp;
 
 use super::{RealmRoute, invalid};
 use crate::Result;
@@ -14,14 +14,14 @@ use crate::Result;
 /// These public candidates never establish a Commit's governance or permission.
 pub(crate) struct HistoricalStationKeys {
     histories: BTreeMap<DidCoreId, Vec<AuthenticatedServiceResolution>>,
-    bundle_pins: BTreeMap<(DidUrl, DateTime<Utc>), [u8; 32]>,
+    bundle_pins: BTreeMap<(DidUrl, Timestamp), [u8; 32]>,
 }
 
 impl HistoricalStationKeys {
     fn new(
         known: &BTreeSet<DidCoreId>,
         histories: Vec<AuthenticatedServiceResolution>,
-        bundle_pins: BTreeMap<(DidUrl, DateTime<Utc>), [u8; 32]>,
+        bundle_pins: BTreeMap<(DidUrl, Timestamp), [u8; 32]>,
     ) -> Result<Self> {
         let mut by_station: BTreeMap<DidCoreId, Vec<AuthenticatedServiceResolution>> =
             BTreeMap::new();
@@ -65,11 +65,7 @@ impl RealmAuthorityKeyDirectory for HistoricalStationKeys {
         None
     }
 
-    fn public_key_at(
-        &self,
-        method: &DidUrl,
-        signed_at: DateTime<Utc>,
-    ) -> Option<PublicKeyMaterial> {
+    fn public_key_at(&self, method: &DidUrl, signed_at: Timestamp) -> Option<PublicKeyMaterial> {
         let did = arkret::verification_method_did(method.as_str()).ok()?;
         let station = arkret::project_did_to_core_id(&did).ok()?;
         let mut selected = None;
@@ -295,8 +291,8 @@ mod tests {
         method: DidUrl,
         signing: ed25519_dalek::SigningKey,
         original_signing: ed25519_dalek::SigningKey,
-        inception_at: DateTime<Utc>,
-        signed_at: DateTime<Utc>,
+        inception_at: Timestamp,
+        signed_at: Timestamp,
     }
 
     fn native_rotation(seed: u8, assertion: bool, foreign_controller: bool) -> NativeRotation {
@@ -309,7 +305,7 @@ mod tests {
         foreign_controller: bool,
         replace_method: bool,
     ) -> NativeRotation {
-        let at: DateTime<Utc> = "2026-11-15T00:00:00Z".parse().unwrap();
+        let at: Timestamp = "2026-11-15T00:00:00Z".parse().unwrap();
         let mut rng = rand_chacha::ChaCha20Rng::from_seed([42; 32]);
         let registration = arkret::ServiceRegistrationKey::new(
             arkret::ServiceKind::Station,
@@ -391,10 +387,10 @@ mod tests {
                         .verifying_key()
                         .as_bytes(),
                 ),
-            version_created_at: at + chrono::Duration::seconds(1),
+            version_created_at: at + jiff::SignedDuration::from_secs(1),
         })
         .unwrap();
-        let signed_at = at + chrono::Duration::seconds(2);
+        let signed_at = at + jiff::SignedDuration::from_secs(2);
         let later = arkret::identity::build_authenticated_webvh_service_resolution(
             issuer,
             "station".into(),
@@ -417,14 +413,14 @@ mod tests {
 
     #[test]
     fn public_native_history_has_no_unqualified_or_pre_inception_key() {
-        let at = "2026-11-15T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = "2026-11-15T00:00:00Z".parse::<Timestamp>().unwrap();
         let fixture = arkret_test_kit::service_identity::ServiceIdentityFixture::webvh(
             &"https://governor.example/".parse().unwrap(),
             31,
             [71; 32],
             "governor-key",
             at,
-            at + chrono::Duration::seconds(5),
+            at + jiff::SignedDuration::from_secs(5),
         )
         .unwrap();
         let keys = unanchored(
@@ -436,14 +432,14 @@ mod tests {
         assert!(
             keys.public_key_at(
                 &fixture.verification_method,
-                at - chrono::Duration::seconds(1)
+                at - jiff::SignedDuration::from_secs(1)
             )
             .is_none()
         );
         assert_eq!(
             keys.public_key_at(
                 &fixture.verification_method,
-                at + chrono::Duration::seconds(2)
+                at + jiff::SignedDuration::from_secs(2)
             )
             .unwrap()
             .ed25519_bytes()
@@ -642,7 +638,7 @@ mod tests {
         commit.committed_at = fixture.signed_at;
         sign(&mut commit, fixture.inception_at, &fixture.original_signing);
         assert!(validate_commit_key_times(&commit, &keys).is_err());
-        commit.committed_at = fixture.signed_at + chrono::Duration::seconds(1);
+        commit.committed_at = fixture.signed_at + jiff::SignedDuration::from_secs(1);
         sign(&mut commit, fixture.signed_at, &fixture.signing);
         assert_ne!(commit.signature.created_at, commit.committed_at);
         validate_commit_key_times(&commit, &keys).unwrap();

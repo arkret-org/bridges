@@ -29,7 +29,7 @@ edge     = []
 managed-authoring = [ "dep:chacha20poly1305", "dep:futures", "arkret/mls", "arkret/blob-aead", "arkret/native-backup"]
 db       = ["dep:diesel", "dep:diesel_migrations", "dep:horme", "dep:diesel-async", "dep:deadpool"]
 sqlite   = ["db", "diesel/sqlite", "horme/sqlite", "dep:libsqlite3-sys"]
-postgres = ["db", "diesel/postgres", "horme/postgres"]
+postgres = ["arkret-canonical/postgres", "db", "diesel/postgres", "horme/postgres"]
 web      = ["dep:metrics", "dep:metrics-exporter-prometheus", "dep:salvo"]
 runtime  = ["db", "web"]
 
@@ -55,7 +55,7 @@ chacha20poly1305 = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 garth = { workspace = true }
 getrandom = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 diesel = { workspace = true, optional = true }
 diesel_migrations = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true }

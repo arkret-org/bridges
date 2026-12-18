@@ -346,7 +346,7 @@ mod idempotency_schema {
 }
 
 fn now_ts() -> i64 {
-    chrono::Utc::now().timestamp()
+    arkret_canonical::Timestamp::now().as_second()
 }
 
 const STATUS_PENDING: &str = "pending";

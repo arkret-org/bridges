@@ -65,7 +65,7 @@ impl Fixture {
             730,
             [0x73; 32],
             "closure",
-            at - chrono::Duration::days(1),
+            at - jiff::SignedDuration::from_hours((1) * 24),
             at,
         )
         .unwrap();
@@ -75,7 +75,7 @@ impl Fixture {
             DidCoreId::new("ak:did_core:web:closure-owner.example").unwrap(),
             station.service_id.clone(),
             json!({"object":{"purpose":"collaboration","governance_station_id":station.service_id}}),
-            at - chrono::Duration::hours(1),
+            at - jiff::SignedDuration::from_hours(1),
         )
         .unwrap();
         let mut genesis_commit = arkret_wire::test_support::structural_stream_commit_at(
@@ -102,7 +102,7 @@ impl Fixture {
             last_handoff_ref: None,
             realm_stream_head: head.clone(),
             nonce: nonce.clone(),
-            expires_at: at + chrono::Duration::seconds(60),
+            expires_at: at + jiff::SignedDuration::from_secs(60),
             signature: genesis_commit.signature.clone(),
         };
         assertion.signature = sign_detached_object(
@@ -327,7 +327,7 @@ impl Fixture {
             "governance_generation":"0","authority_ref":genesis.event_id,
             "control_stream_head":{"stream_ref":stream,"commit_id":StreamCommitId::from_digest([0x45;32]),"stream_position":10},
             "issued_at":arkret_canonical::format_timestamp_canonical(at),
-            "expires_at":arkret_canonical::format_timestamp_canonical(at+chrono::Duration::seconds(60)),
+            "expires_at":arkret_canonical::format_timestamp_canonical(at+jiff::SignedDuration::from_secs(60)),
             "material":{"entries":entries},"signature":bundle.current_assertion.signature
         }))
         .unwrap();
@@ -411,10 +411,9 @@ impl Fixture {
         } else {
             &self.prepared.begin
         };
-        let request =
-            arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
-                arkret::EventAdmissionSubmission::new(event.event().clone()),
-            );
+        let request = arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
+            arkret::EventAdmissionSubmission::new(event.event().clone()),
+        );
         let mut outcome = current.clone();
         outcome.purpose = arkret_models_applet::RealmActorMaterialPurpose::RequestStatus;
         outcome.request_nonce = "CCCCCCCCCCCCCCCCCCCCCC".into();

@@ -96,7 +96,7 @@ async fn fetch_service_account_token(
     ctx: &Arc<MessageContext>,
     key: &ServiceAccountKey,
 ) -> Result<(String, Duration)> {
-    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let now = arkret_canonical::Timestamp::now().as_second().max(0) as u64;
     let claims = JwtBearerClaims {
         iss: &key.client_email,
         scope: CHAT_BOT_SCOPE,

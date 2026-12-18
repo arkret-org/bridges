@@ -217,7 +217,8 @@ impl ManagedActorAuthoringService {
             recovery_begin_ref: begin_ref,
             published_method_history_evidence: retained.publication.clone(),
         };
-        let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+        let at =
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
         let mut event = arkret_event_draft::TypedEventDraft::<
             arkret_wire::event_spec::RealmActorControlReset,
         >::new(
@@ -272,10 +273,9 @@ impl ManagedActorAuthoringService {
         verified: &arkret::identity::VerifiedRealmActorMaterial,
     ) -> Result<()> {
         let material = verified.material();
-        let request =
-            arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
-                arkret::EventAdmissionSubmission::new(prepared.begin.event().clone()),
-            );
+        let request = arkret_models_kernel::authority_commit::SelfAuthoritySubmitRequestBody::Event(
+            arkret::EventAdmissionSubmission::new(prepared.begin.event().clone()),
+        );
         let arkret::RealmActorMaterial::RequestStatus {
             target_request_digest,
             request_status:
@@ -465,17 +465,17 @@ fn prepare(
             "recovery current manager, permission, pending intent or retirement prevents a new plan",
         ));
     }
-    let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+    let at = arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
     let previous = custody
         .log_entries
         .last()
         .ok_or_else(|| invalid("native recovery history is empty"))?;
-    let previous_at: chrono::DateTime<Utc> = previous["versionTime"]
+    let previous_at: arkret_canonical::Timestamp = previous["versionTime"]
         .as_str()
         .ok_or_else(|| invalid("native history timestamp missing"))?
         .parse()
         .map_err(|_| invalid("native history timestamp invalid"))?;
-    if at.timestamp() <= previous_at.timestamp() {
+    if at.as_second() <= previous_at.as_second() {
         return Err(invalid(
             "wait until the next native log second before preparing recovery",
         ));
@@ -537,7 +537,7 @@ fn prepare(
         },
         next_control_method_kid: method.clone(),
         next_content_backup_recipient: None,
-        expires_at: at + chrono::Duration::minutes(5),
+        expires_at: at + jiff::SignedDuration::from_mins(5),
     };
     let transcript = arkret::RealmActorRecoveryAcceptanceTranscript {
         applet_id: applet.clone(),

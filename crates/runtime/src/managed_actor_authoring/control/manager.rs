@@ -140,21 +140,23 @@ pub(crate) fn reference(commit: &StreamCommit) -> CommittedEventRef {
     }
 }
 
-pub(crate) async fn next_native_time(entries: &[Value]) -> Result<chrono::DateTime<Utc>> {
-    let previous: chrono::DateTime<Utc> = entries
+pub(crate) async fn next_native_time(entries: &[Value]) -> Result<arkret_canonical::Timestamp> {
+    let previous: arkret_canonical::Timestamp = entries
         .last()
         .and_then(|e| e["versionTime"].as_str())
         .ok_or_else(|| invalid("native transfer history time missing"))?
         .parse()
         .map_err(|_| invalid("native transfer history time invalid"))?;
-    let wait = previous.timestamp() + 1 - Utc::now().timestamp();
+    let wait = previous.as_second() + 1 - arkret_canonical::Timestamp::now().as_second();
     if wait > 2 {
         return Err(invalid("local clock precedes native transfer history"));
     }
     if wait > 0 {
         tokio::time::sleep(std::time::Duration::from_secs(wait as u64)).await;
     }
-    Ok(arkret::canonical::normalize_timestamp_canonical(Utc::now()))
+    Ok(arkret::canonical::normalize_timestamp_canonical(
+        arkret_canonical::Timestamp::now(),
+    ))
 }
 
 fn native_material(
@@ -576,7 +578,8 @@ impl ManagedActorAuthoringService {
             return Err(invalid("control acceptance differs from receiving offer"));
         }
         let (_, entries, _) = transcript.method_history_evidence.webvh_material();
-        let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+        let at =
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
         let document = arkret::identity::verify_realm_actor_native_history(
             &plan.actor_id,
             &transcript.next_resolution,
@@ -643,7 +646,8 @@ impl ManagedActorAuthoringService {
             next_control_method_kid: transcript.next_control_method_kid.clone(),
             next_method_signature: signature.clone(),
         };
-        let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+        let at =
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
         arkret::identity::verify_realm_actor_control_successor(
             &plan.actor_id,
             &outgoing.previous_control.resolution,
@@ -986,7 +990,8 @@ impl ManagedActorAuthoringService {
             &document,
         )
         .map_err(|error| invalid(error.to_string()))?;
-        let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+        let at =
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
         let transcript = arkret::RealmActorManagerAcceptanceTranscript {
             actor_id: actor_id.clone(),
             applet_id: payload.applet_id,

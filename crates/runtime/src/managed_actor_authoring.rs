@@ -19,7 +19,6 @@ use arkret::{AppletManagedActorAuthorRequestBody, AppletManagedActorAuthorRespon
 use arkret_wire::DidUrl;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use chrono::Utc;
 use ed25519_dalek::SigningKey;
 #[cfg(feature = "web")]
 use salvo::http::StatusCode;
@@ -463,12 +462,14 @@ impl ManagedActorAuthoringService {
                 "managed actor authoring request is invalid: {error}"
             ))
         })?;
-        if require_fresh && request.expires_at <= Utc::now() {
+        if require_fresh && request.expires_at <= arkret_canonical::Timestamp::now() {
             return Err(BridgeError::App(
                 "managed actor authoring request has expired".to_owned(),
             ));
         }
-        if request.proof.created_at > Utc::now() + chrono::Duration::seconds(30) {
+        if request.proof.created_at
+            > arkret_canonical::Timestamp::now() + jiff::SignedDuration::from_secs(30)
+        {
             return Err(BridgeError::App(
                 "managed actor authoring proof is in the future".to_owned(),
             ));
@@ -1113,7 +1114,9 @@ impl ManagedActorManagerService {
         external_ref: &arkret::GhostExternalTuple,
         display_name: Option<String>,
     ) -> Result<PreparedGhost> {
-        use arkret_models_kernel::events_payloads::realm::{GhostExternalRef, RealmGhostCreatePayload};
+        use arkret_models_kernel::events_payloads::realm::{
+            GhostExternalRef, RealmGhostCreatePayload,
+        };
         use arkret_models_kernel::governance::grant_constraint::{
             CapabilitySubject, GrantConstraintSubkind,
         };
@@ -1431,9 +1434,9 @@ mod ghost_bundle_tests {
     use arkret::canonical::DigestSuite;
     use arkret::webvh::{RealmActorInceptionInput, prepare_realm_actor_inception};
     use arkret::{AppletDidMethodVersionEvidence, AppletRegistrationEpochEvidence, W3cDidDocument};
+    use arkret_canonical::Timestamp;
     use arkret_signatures::Ed25519PayloadSigner;
     use arkret_wire::{DidUrl, EventId, GrantId, RealmId, TrustDomainId};
-    use chrono::{DateTime, TimeZone};
 
     use super::*;
     use crate::AuthoringStore as _;
@@ -1483,8 +1486,8 @@ mod ghost_bundle_tests {
     const STATION_DID: &str = "did:webvh:zstationscid:station.example";
     const SERVICE_DID: &str = "did:webvh:zservicescid:applet.example";
 
-    fn issued_at() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 17, 0, 0, 0).unwrap()
+    fn issued_at() -> Timestamp {
+        arkret_canonical::Timestamp::from_utc_calendar(2026, 9, 17, 0, 0, 0).unwrap()
     }
 
     fn did(value: &str) -> Did {
@@ -1701,7 +1704,7 @@ mod ghost_bundle_tests {
             },
             core_id(STATION_DID),
             issued_at(),
-            issued_at() + chrono::Duration::minutes(2),
+            issued_at() + jiff::SignedDuration::from_mins(2),
             &signer(0x11, STATION_DID),
         )
         .unwrap()
@@ -1758,7 +1761,7 @@ mod ghost_bundle_tests {
                 .freeze_creation(&request, &event, &identity)
                 .unwrap();
             let mut changed = event.clone();
-            changed.created_at += chrono::Duration::seconds(1);
+            changed.created_at += jiff::SignedDuration::from_secs(1);
             assert!(
                 service
                     .freeze_creation(&request, &changed, &identity)

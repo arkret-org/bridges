@@ -97,7 +97,10 @@ fn realm_self_join_payload_binds_realm_id_and_rejects_mismatched_scope() {
     )
     .unwrap();
     let mut authored = draft
-        .author_with_digest_suite(Utc::now(), crate::PRODUCER_DIGEST_SUITE)
+        .author_with_digest_suite(
+            arkret_canonical::Timestamp::now(),
+            crate::PRODUCER_DIGEST_SUITE,
+        )
         .unwrap();
     let signer = arkret::signatures::Ed25519PayloadSigner::new(
         ed25519_dalek::SigningKey::from_bytes(&[73; 32]),

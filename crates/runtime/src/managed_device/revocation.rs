@@ -3,7 +3,9 @@ use arkret::{
     CommittedEventRef, Hash, RealmActorDeviceRevocationState, RealmActorMaterial,
     RealmActorMaterialRequestBody, RealmActorMaterialResponseBody, RealmActorRequestStatus,
 };
-use arkret_models_kernel::events_payloads::device_identity::{DeviceOrPrincipalRef, DeviceRevocationReason, DeviceRevokePayload};
+use arkret_models_kernel::events_payloads::device_identity::{
+    DeviceOrPrincipalRef, DeviceRevocationReason, DeviceRevokePayload,
+};
 
 use super::*;
 
@@ -207,7 +209,9 @@ impl ManagedDeviceRuntime {
                     "local controller no longer controls this Realm actor",
                 ));
             }
-            let at = arkret::canonical::normalize_timestamp_canonical(Utc::now());
+            let at = arkret::canonical::normalize_timestamp_canonical(
+                arkret_canonical::Timestamp::now(),
+            );
             let revocation_reason = DeviceRevocationReason::new(
                 reason
                     .as_deref()
@@ -389,10 +393,7 @@ impl ManagedDeviceRuntime {
                     arkret::VerifiedSubmission::verify(saved.request(), |_| Ok(producer.clone()))
                         .map_err(|error| invalid(error.to_string()))?;
                 let SelfAuthoritySubmitResponseBody::Ordinary(outcome) = client
-                    .submit_to_realm_authority(
-                        &request,
-                        &arkret::ClientRequestOptions::new(),
-                    )
+                    .submit_to_realm_authority(&request, &arkret::ClientRequestOptions::new())
                     .await?
                 else {
                     return Err(invalid("revoke proposal returned an aggregate result"));

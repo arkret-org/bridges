@@ -160,7 +160,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
     );
     let original_offer: arkret_models_applet::RealmActorContentBackupHandoverOffer =
         serde_json::from_value(fixture["private_handover"]["sealed"]["offer"].clone()).unwrap();
-    let first_at = original_offer.signature.created_at + chrono::Duration::seconds(1);
+    let first_at = original_offer.signature.created_at + jiff::SignedDuration::from_secs(1);
     // Rebuild the authenticated carrier from the fixture's unchanged signed
     // native logs; its older wrapper receipt is not itself a trusted proof.
     let native = &fixture["native_source"]["governance_history"]["genesis_resolution"]["method_history_evidence"];
@@ -193,7 +193,8 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
                     .verifying_key()
                     .as_bytes(),
                 ),
-            version_created_at: original_commit.committed_at - chrono::Duration::days(1),
+            version_created_at: original_commit.committed_at
+                - jiff::SignedDuration::from_hours((1) * 24),
         },
     )
     .unwrap();
@@ -247,7 +248,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
             last_handoff_ref: None,
             realm_stream_head: head.clone(),
             nonce: nonce.clone(),
-            expires_at: first_at + chrono::Duration::seconds(60),
+            expires_at: first_at + jiff::SignedDuration::from_secs(60),
             signature: commit.signature.clone(),
         };
         assertion.signature = sign_detached_object(
@@ -316,7 +317,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
     };
     let (valid_authority, valid_keys) = authorities(original_commit.committed_at);
     let (late_authority, late_keys) =
-        authorities(series_commit.committed_at + chrono::Duration::seconds(1));
+        authorities(series_commit.committed_at + jiff::SignedDuration::from_secs(1));
     late_authority
         .verify_commit(&series_commit, &late_keys)
         .unwrap();
@@ -467,7 +468,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
         &vault,
         &late_authority,
         &late_keys,
-        first_at + chrono::Duration::seconds(2),
+        first_at + jiff::SignedDuration::from_secs(2),
     );
     assert!(
         reached,

@@ -13,7 +13,6 @@ use arkret::{
     AppletDeliveryDirection, DidCoreId, DidUrl, Hash, HttpMessageSignatureAlgorithm,
     ServiceOperationId,
 };
-use chrono::Utc;
 
 use crate::{ArkretEdge, BridgeError, VerifiedManagedCompletion};
 
@@ -111,7 +110,7 @@ pub fn precheck_applet_completion_envelope(
         .validate(
             &input,
             digest.as_ref().map(|digest| digest.wire_value.as_str()),
-            Utc::now().timestamp(),
+            arkret_canonical::Timestamp::now().as_second(),
         )
         .map_err(|error| {
             CompletionAdmissionError::from(HttpMessageVerificationError::Policy(error))
@@ -185,7 +184,7 @@ fn authenticate_http_delivery(
     })?)
     .map_err(CompletionAdmissionError::invalid)?;
     let method = DidUrl::new(input.key_id.clone()).map_err(CompletionAdmissionError::invalid)?;
-    let now = Utc::now();
+    let now = arkret_canonical::Timestamp::now();
     let key = completion.route.station_key(&method, now)?;
     verify_delivery_signature(
         request,
@@ -194,7 +193,7 @@ fn authenticate_http_delivery(
         completion.route.authority.current_service_id(),
         &completion.destination_id,
         &completion.registration_epoch,
-        now.timestamp(),
+        now.as_second(),
     )
 }
 

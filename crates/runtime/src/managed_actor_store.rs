@@ -35,7 +35,7 @@ pub(crate) enum ManagedActorAuthoringClaim {
 }
 
 fn now_ts() -> i64 {
-    chrono::Utc::now().timestamp()
+    arkret_canonical::Timestamp::now().as_second()
 }
 fn identity_key(subject: &str) -> String {
     format!("managed-identity/v1/{subject}")

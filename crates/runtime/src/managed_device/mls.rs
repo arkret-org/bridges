@@ -135,7 +135,9 @@ fn validate_publication(
                 "MLS inventory record has another complete endpoint",
             ));
         }
-        let live = original.expires_at.is_none_or(|expiry| expiry > Utc::now());
+        let live = original
+            .expires_at
+            .is_none_or(|expiry| expiry > arkret_canonical::Timestamp::now());
         // Expired originals remain authenticated audit, not current RFC
         // candidates. Their expiry must not block an unrelated fresh batch.
         let expected = if live {
@@ -222,7 +224,9 @@ fn inventory(record: &DeviceRecord, scope: &ScopeRef) -> Result<LocalMlsKeyPacka
                     MlsKeyPackageState::Retired
                 },
                 has_private_state: package.state == MlsKeyPackageState::Published
-                    && package.expires_at.is_none_or(|expiry| expiry > Utc::now())
+                    && package
+                        .expires_at
+                        .is_none_or(|expiry| expiry > arkret_canonical::Timestamp::now())
                     && private_identity
                         .holds_private_key_package(package)
                         .map_err(|error| invalid(error.to_string()))?,
@@ -296,7 +300,7 @@ impl ManagedDeviceRuntime {
         }
         for _ in 0..CAS_ATTEMPTS {
             let (operation_key, previous, mut record) = self.accepted_device_record(device).await?;
-            let now = Utc::now();
+            let now = arkret_canonical::Timestamp::now();
             if now < record.plan.not_before || now >= record.plan.expires_at {
                 return Err(invalid(
                     "MLS publication Device is outside its original lifetime",

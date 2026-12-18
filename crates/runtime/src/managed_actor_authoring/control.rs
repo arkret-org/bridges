@@ -352,7 +352,7 @@ impl ManagedActorAuthoringService {
             reference,
             &controller.signer,
             creation.applet_id,
-            arkret::canonical::normalize_timestamp_canonical(Utc::now()),
+            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now()),
             retire_previous,
             target_did,
         )?;
@@ -422,7 +422,7 @@ fn prepare_successor(
     reference: &arkret::CommittedEventRef,
     controller: &arkret::Ed25519PayloadSigner,
     applet_id: AppletId,
-    at: chrono::DateTime<Utc>,
+    at: arkret_canonical::Timestamp,
     retire_previous: bool,
     target_did: Option<&Did>,
 ) -> Result<PreparedControlRotation> {
@@ -436,12 +436,12 @@ fn prepare_successor(
         .log_entries
         .last()
         .ok_or_else(|| invalid("control history is empty"))?;
-    let previous_at: chrono::DateTime<Utc> = last["versionTime"]
+    let previous_at: arkret_canonical::Timestamp = last["versionTime"]
         .as_str()
         .ok_or_else(|| invalid("control history time missing"))?
         .parse()
         .map_err(|_| invalid("control history time invalid"))?;
-    if at.timestamp() <= previous_at.timestamp() {
+    if at.as_second() <= previous_at.as_second() {
         return Err(invalid(
             "control rotation must wait for the next native log second",
         ));
@@ -652,7 +652,7 @@ mod tests {
         let edge = Arc::new(super::super::ghost_bundle_tests::edge(store.clone()));
         let service = ManagedActorAuthoringService::new(edge.clone()).unwrap();
         let at = "2026-10-01T00:00:00Z"
-            .parse::<chrono::DateTime<Utc>>()
+            .parse::<arkret_canonical::Timestamp>()
             .unwrap();
         let root = [11; 32];
         let next = [12; 32];
@@ -716,7 +716,7 @@ mod tests {
             &reference,
             &signer,
             applet,
-            at + chrono::Duration::seconds(1),
+            at + jiff::SignedDuration::from_secs(1),
             false,
             None,
         )
@@ -729,7 +729,7 @@ mod tests {
             &current.resolution,
             &method,
             &payload,
-            at + chrono::Duration::seconds(1),
+            at + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
         assert_eq!(
@@ -801,7 +801,7 @@ mod tests {
                 method_history_head: payload.next_resolution.method_history_head,
                 version_id: payload.next_resolution.version_id,
                 resolution_event_ref: prepared.event.event_id().to_string(),
-                updated_at: at + chrono::Duration::seconds(1),
+                updated_at: at + jiff::SignedDuration::from_secs(1),
             },
             control_method_kid: payload.next_control_method_kid.clone(),
         };
@@ -824,7 +824,7 @@ mod tests {
             &accepted_reference,
             &signer,
             AppletId::new(reopened.edge.applet_id()).unwrap(),
-            at + chrono::Duration::seconds(2),
+            at + jiff::SignedDuration::from_secs(2),
             true,
             None,
         )
@@ -871,7 +871,7 @@ mod tests {
                 method_history_head: cleanup.next_resolution.method_history_head,
                 version_id: cleanup.next_resolution.version_id,
                 resolution_event_ref: retired.event.event_id().to_string(),
-                updated_at: at + chrono::Duration::seconds(2),
+                updated_at: at + jiff::SignedDuration::from_secs(2),
             },
             control_method_kid: accepted.control_method_kid.clone(),
         };
@@ -889,7 +889,7 @@ mod tests {
             &reference,
             &signer,
             AppletId::new(reopened.edge.applet_id()).unwrap(),
-            at + chrono::Duration::seconds(3),
+            at + jiff::SignedDuration::from_secs(3),
             false,
             Some(&target),
         )

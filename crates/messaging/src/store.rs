@@ -29,7 +29,7 @@ const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/sqlite");
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/postgres");
 
 pub(crate) fn now_ts() -> i64 {
-    chrono::Utc::now().timestamp()
+    arkret_canonical::Timestamp::now().as_second()
 }
 
 /// Channel/message/user mapping store persisted through the runtime database.
@@ -603,7 +603,7 @@ mod tests {
         path.push(format!(
             "arkret-bridge-messaging-{name}-{}-{}.sqlite",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            arkret_canonical::Timestamp::now().as_nanosecond()
         ));
         let db = DatabaseManager::connect(&DatabaseConfig {
             url: format!("sqlite://{}", path.display()),

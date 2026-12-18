@@ -10,7 +10,6 @@ use arkret_models_applet::{
     AppletConfigurationExecutionStatus as Status, AppletConfigurationSelection as Selection,
     AppletConfigurationSignature,
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::managed_actor_authoring::{ManagedActorAuthoringService, ManagedActorManagerService};
@@ -72,7 +71,7 @@ impl AppletConfigurationService {
     }
 
     pub(crate) async fn verify_request(&self, request: &Request) -> Result<RealmRoute> {
-        request.validate_at(Utc::now())?;
+        request.validate_at(arkret_canonical::Timestamp::now())?;
         if request.intent.applet_id.as_str() != self.edge.config().arkret.applet_id
             || &request.intent.service_id != self.edge.service_actor_id()
         {
@@ -259,7 +258,9 @@ impl AppletConfigurationService {
             status,
             actor_id: None,
             creation_refs: None,
-            evaluated_at: arkret::canonical::normalize_timestamp_canonical(Utc::now()),
+            evaluated_at: arkret::canonical::normalize_timestamp_canonical(
+                arkret_canonical::Timestamp::now(),
+            ),
             proof: AppletConfigurationSignature {
                 verification_method: self.edge.service_verification_method()?,
                 signature: String::new(),
@@ -562,14 +563,14 @@ mod tests {
             )
             .is_err()
         );
-        let now = chrono::Utc::now();
+        let now = arkret_canonical::Timestamp::now();
         let identity =
             arkret_test_kit::service_identity::ServiceIdentityFixture::webvh_applet_service(
                 &"https://applet.example/".parse().unwrap(),
                 801,
                 [0x22; 32],
                 "key-1",
-                now - chrono::Duration::minutes(1),
+                now - jiff::SignedDuration::from_mins(1),
                 now,
             )
             .unwrap();

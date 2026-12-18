@@ -26,7 +26,7 @@ impl ManagedDeviceRuntime {
         // WebVH successor timestamps have one-second precision. Waiting here
         // leaves the accepted phase durable and recoverable across shutdown.
         let previous = payload.next_method_signature.created_at;
-        let wait = previous.timestamp() + 1 - Utc::now().timestamp();
+        let wait = previous.as_second() + 1 - arkret_canonical::Timestamp::now().as_second();
         if wait > 2 {
             return Err(invalid(
                 "local clock precedes the retained control operation",

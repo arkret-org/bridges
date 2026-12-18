@@ -257,7 +257,9 @@ impl ManagedDeviceRuntime {
             let arkret_models_kernel::authority_commit::HistoricalProducerSignerFact::Service(fact) =
                 producer_signer_fact
             else {
-                return Err(invalid("creation source requires its historical Service fact"));
+                return Err(invalid(
+                    "creation source requires its historical Service fact",
+                ));
             };
             registration = Some((
                 creation.registration_ref,

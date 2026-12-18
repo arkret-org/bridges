@@ -22,8 +22,9 @@ pub(crate) fn validate(config: &Config) -> Result<&arkret::AuthenticatedServiceR
     {
         return Err(invalid("the history does not identify this Applet Service"));
     }
-    let document = authenticated_service_document_at(resolution, &service, chrono::Utc::now())
-        .map_err(invalid)?;
+    let document =
+        authenticated_service_document_at(resolution, &service, arkret_canonical::Timestamp::now())
+            .map_err(invalid)?;
     if arkret::identity::document_canonical_digest(&document).map_err(invalid)?
         != arkret::identity::document_canonical_digest(&resolution.normalized_did_document)
             .map_err(invalid)?

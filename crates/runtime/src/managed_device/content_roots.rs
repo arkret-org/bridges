@@ -195,7 +195,7 @@ impl ManagedDeviceRuntime {
         reader: &ManagedDeviceReader,
         operation: &str,
         root: &ContentRootBackupEntry,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
     ) -> Result<garth::mls::content_roots::NativeRootPublicationOutcome> {
         reader.check_device(device)?;
         let (_, _, record) = self.accepted_device_record(device).await?;
