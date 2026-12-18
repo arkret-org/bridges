@@ -62,7 +62,7 @@ impl ManagedDeviceRuntime {
             if &checkpoint.state.actor_id == actor
                 && checkpoint.state.endpoint
                     == arkret::MlsEndpointIdentity::human_device(
-                        actor.signing_principal_id().clone(),
+                        actor.require_signing_principal_id()?.clone(),
                         device_id.clone(),
                     )
             {

@@ -182,7 +182,7 @@ impl ManagedActorAuthoringService {
         if latest != did {
             return Ok(None);
         }
-        if project_did_to_core_id(&did)? != *custody.actor_id.signing_principal_id()
+        if project_did_to_core_id(&did)? != *custody.actor_id.require_signing_principal_id()?
             || arkret::identity::DidWebvhResolver::document_url(&did)
                 .map_err(|error| invalid(error.to_string()))?
                 != url
@@ -226,7 +226,7 @@ impl ManagedActorAuthoringService {
         let signing = SigningKey::from_bytes(&decode_managed_actor_seed("controller", seed)?);
         let did =
             arkret::verification_method_did(method.as_str()).map_err(|e| invalid(e.to_string()))?;
-        if project_did_to_core_id(&did)? != *actor.signing_principal_id() {
+        if project_did_to_core_id(&did)? != *actor.require_signing_principal_id()? {
             return Err(invalid("control method belongs to another principal"));
         }
         let original = self.managed_creation(actor).await?;
@@ -900,7 +900,7 @@ mod tests {
         assert_eq!(&restored.log_entries[..3], old_entries.as_slice());
         assert_eq!(
             project_did_to_core_id(&target).unwrap(),
-            *actor.signing_principal_id()
+            *actor.signing_principal_id().unwrap()
         );
         let url = arkret::identity::DidWebvhResolver::document_url(&target).unwrap();
         assert!(

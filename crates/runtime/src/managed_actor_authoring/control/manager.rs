@@ -316,7 +316,7 @@ impl ManagedActorAuthoringService {
         }
         let key = transfer_key(plan, "incoming")?;
         if plan.new_service_id != *self.edge.service_actor_id()
-            || project_did_to_core_id(did)? != *plan.actor_id.signing_principal_id()
+            || project_did_to_core_id(did)? != *plan.actor_id.require_signing_principal_id()?
         {
             return Err(invalid(
                 "management offer targets another Service or principal",

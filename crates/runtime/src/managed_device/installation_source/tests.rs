@@ -49,9 +49,9 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
     let epoch: arkret::Hash = format!("sha256:{}", "4".repeat(64)).parse().unwrap();
     let payload = AppletRegistrationPayload {
         applet_id: applet.clone(),
-        service_id: service.signing_principal_id().clone(),
+        service_id: service.signing_principal_id().unwrap().clone(),
         expected_commit_id: None,
-        controller_principal_id: service.signing_principal_id().clone(),
+        controller_principal_id: service.signing_principal_id().unwrap().clone(),
         base_url: "https://applet.example".into(),
         claimed_profiles: vec![],
         protocols: vec![],

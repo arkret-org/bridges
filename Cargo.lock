@@ -2789,7 +2789,6 @@ dependencies = [
  "hkdf",
  "hpke-rs-crypto",
  "k256",
- "ml-kem",
  "p256",
  "p384",
  "rand 0.10.2",
@@ -2797,7 +2796,6 @@ dependencies = [
  "rand_core 0.10.1",
  "sha2 0.11.1",
  "subtle",
- "x-wing",
  "x25519-dalek",
 ]
 
@@ -2852,7 +2850,6 @@ version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "707114b52a152fa7bdb290cd7cd5912d9467273b6d74e21b8d81aca1f8533f6b"
 dependencies = [
- "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -3368,26 +3365,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "keccak"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.0",
-]
-
-[[package]]
-name = "kem"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
-dependencies = [
- "crypto-common 0.2.2",
- "rand_core 0.10.1",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3744,6 +3721,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "maybe-async"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "746873a384ad60adc5db74471dfaba74bd278afbdcfd81db93fafcdfc8b5ca0c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3879,31 +3867,6 @@ dependencies = [
  "libc",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "ml-kem"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9ba01ebcf90f6aff8e9b9f55bb69b19e6250e4ade5787d0040eaa27dd226238"
-dependencies = [
- "hybrid-array",
- "kem",
- "module-lattice",
- "rand_core 0.10.1",
- "sha3",
- "shake",
-]
-
-[[package]]
-name = "module-lattice"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c61b87c9683ab7cb1c6871d261ad5479b6b10ceb52c4352aaca3b5d35a8febe"
-dependencies = [
- "ctutils",
- "hybrid-array",
- "num-traits",
 ]
 
 [[package]]
@@ -4108,8 +4071,9 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "openmls"
-version = "0.9.1"
-source = "git+https://github.com/arkret-org/openmls?rev=a5640e0239fc8d8ee2f6856f7d2590c77d176e72#a5640e0239fc8d8ee2f6856f7d2590c77d176e72"
+version = "0.10.0-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10c13c64238215febc0655af0b8145a427da65fe6bb163490910ba3ef32f3b15"
 dependencies = [
  "getrandom 0.4.3",
  "log",
@@ -4126,8 +4090,9 @@ dependencies = [
 
 [[package]]
 name = "openmls_basic_credential"
-version = "0.6.0"
-source = "git+https://github.com/arkret-org/openmls?rev=a5640e0239fc8d8ee2f6856f7d2590c77d176e72#a5640e0239fc8d8ee2f6856f7d2590c77d176e72"
+version = "0.7.0-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3ee37802fc143b3aea6060a5fd6492dacd6fa83f937d78d0c5276a51cf0f0b1"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -4142,8 +4107,9 @@ dependencies = [
 
 [[package]]
 name = "openmls_memory_storage"
-version = "0.6.0"
-source = "git+https://github.com/arkret-org/openmls?rev=a5640e0239fc8d8ee2f6856f7d2590c77d176e72#a5640e0239fc8d8ee2f6856f7d2590c77d176e72"
+version = "0.7.0-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4aa4a64fcbf010b12053b2941b280da02cef1e91b90aa47b2dce00973808665"
 dependencies = [
  "log",
  "openmls_traits",
@@ -4154,8 +4120,9 @@ dependencies = [
 
 [[package]]
 name = "openmls_rust_crypto"
-version = "0.6.0"
-source = "git+https://github.com/arkret-org/openmls?rev=a5640e0239fc8d8ee2f6856f7d2590c77d176e72#a5640e0239fc8d8ee2f6856f7d2590c77d176e72"
+version = "0.7.0-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b6198bde6f2746fe595c65e41230b054a33c5406ec6a4559cad7727910cf55f"
 dependencies = [
  "aes-gcm 0.11.1",
  "chacha20poly1305",
@@ -4179,20 +4146,23 @@ dependencies = [
 
 [[package]]
 name = "openmls_serialization_helpers"
-version = "0.1.0"
-source = "git+https://github.com/arkret-org/openmls?rev=a5640e0239fc8d8ee2f6856f7d2590c77d176e72#a5640e0239fc8d8ee2f6856f7d2590c77d176e72"
+version = "0.1.1-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c93dbb1f174d010030dff20e9599d16a595887b01063a2479c29c092848b5ac"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.4",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "openmls_traits"
-version = "0.6.0"
-source = "git+https://github.com/arkret-org/openmls?rev=a5640e0239fc8d8ee2f6856f7d2590c77d176e72#a5640e0239fc8d8ee2f6856f7d2590c77d176e72"
+version = "0.7.0-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de82498bf48138dde3d90f13c71b35f0a075135c3777648000196cdeee7a1cac"
 dependencies = [
+ "maybe-async",
  "serde",
  "tls_codec",
 ]
@@ -5742,28 +5712,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha3"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
-dependencies = [
- "digest 0.11.3",
- "keccak",
- "sponge-cursor",
-]
-
-[[package]]
-name = "shake"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
-dependencies = [
- "digest 0.11.3",
- "keccak",
- "sponge-cursor",
-]
-
-[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5880,12 +5828,6 @@ dependencies = [
  "base64ct",
  "der",
 ]
-
-[[package]]
-name = "sponge-cursor"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "sqlite-wasm-rs"
@@ -7151,19 +7093,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "x-wing"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01576e56599d01d75c5efcd5b30fa5de29e776f5a225e43fbf8c92c7302d4c8b"
-dependencies = [
- "kem",
- "ml-kem",
- "sha3",
- "shake",
- "x25519-dalek",
-]
 
 [[package]]
 name = "x25519-dalek"

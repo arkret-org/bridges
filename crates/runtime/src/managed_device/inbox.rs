@@ -810,7 +810,7 @@ pub(super) fn restore_group(
         || group.identity().actor_id != device.actor_id.clone()
         || group.identity().endpoint
             != MlsEndpointIdentity::human_device(
-                device.actor_id.signing_principal_id().clone(),
+                device.actor_id.require_signing_principal_id()?.clone(),
                 device.device_id.clone(),
             )
     {

@@ -1741,7 +1741,7 @@ mod ghost_bundle_tests {
             );
             assert_ne!(
                 payload.actor_id.signing_principal_id(),
-                edge.service_actor_id()
+                Some(edge.service_actor_id())
             );
             assert_eq!(payload.initial_resolution, identity.initial_resolution);
             arkret::identity::verify_realm_actor_initial_resolution(&payload, event.created_at)

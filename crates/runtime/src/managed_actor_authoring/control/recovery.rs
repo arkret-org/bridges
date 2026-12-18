@@ -135,7 +135,7 @@ impl ManagedActorAuthoringService {
                 .await?
                 .ok_or_else(|| invalid("native recovery custody is missing"))?;
             let identity = self.decode_identity(&subject, record.clone())?;
-            if identity.actor_id != *actor.signing_principal_id() {
+            if identity.actor_id != *actor.require_signing_principal_id()? {
                 return Err(invalid("native recovery principal differs"));
             }
             let native: ManagedActorKeyMaterial =

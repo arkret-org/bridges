@@ -475,12 +475,12 @@ impl ManagedDeviceRuntime {
         };
         if record.authorization.actor_id != record.plan.actor_id.clone()
             || arkret::project_did_to_core_id(&record.principal_did)?
-                != *record.plan.actor_id.signing_principal_id()
+                != *record.plan.actor_id.require_signing_principal_id()?
             || p.device_public_key_did.as_str() != device_did
             || p.hpke_key.as_str() != arkret::identity_root::x25519_public_multikey(&hpke_public)
             || p.authorization_binding_kind
                 != DeviceAuthorizationBindingKind::RealmManagedDelegation
-            || !matches!(&p.authorized_by, DeviceOrPrincipalRef::Principal(id) if id == record.plan.actor_id.signing_principal_id())
+            || !matches!(&p.authorized_by, DeviceOrPrincipalRef::Principal(id) if Some(id) == record.plan.actor_id.signing_principal_id())
             || p.device_key_algorithm.as_str() != "Ed25519"
             || p.recovery_session_id.is_some()
             || p.pairing_challenge_transcript_digest.is_some()
@@ -642,7 +642,7 @@ impl ManagedDeviceRuntime {
             )?],
             device_key_algorithm: nonempty("Ed25519")?,
             authorized_by: DeviceOrPrincipalRef::Principal(
-                plan.actor_id.signing_principal_id().clone(),
+                plan.actor_id.require_signing_principal_id()?.clone(),
             ),
             scopes: Some(DeviceAuthorizationScopes::AppletManaged(
                 plan.scopes.clone(),

@@ -221,7 +221,7 @@ impl ManagedDeviceRuntime {
             let payload = DeviceRevokePayload {
                 device_id: device.device_id.clone(),
                 revoked_by: DeviceOrPrincipalRef::Principal(
-                    device.actor_id.signing_principal_id().clone(),
+                    device.actor_id.require_signing_principal_id()?.clone(),
                 ),
                 revoked_at: at,
                 reason: revocation_reason,

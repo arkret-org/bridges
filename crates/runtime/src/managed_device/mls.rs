@@ -40,7 +40,7 @@ struct Publication {
 
 fn endpoint(record: &DeviceRecord) -> Result<MlsEndpointIdentity> {
     Ok(MlsEndpointIdentity::human_device(
-        record.plan.actor_id.signing_principal_id().clone(),
+        record.plan.actor_id.require_signing_principal_id()?.clone(),
         payload(record)?.device_id,
     ))
 }
