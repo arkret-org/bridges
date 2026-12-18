@@ -359,8 +359,6 @@ dependencies = [
  "arkret-egress-reqwest",
  "arkret-event-draft",
  "arkret-models-applet",
- "arkret-models-collaboration",
- "arkret-signatures",
  "arkret-wire",
  "async-trait",
  "base64 0.23.1",
