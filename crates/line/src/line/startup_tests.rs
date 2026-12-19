@@ -59,7 +59,7 @@ fn run_in_private_archive() -> bool {
 
 fn config() -> runtime::Config {
     serde_json::from_value(json!({
-        "bridge": {"bridge_id": "line-startup-test"},
+        "bridge": {"bridge_id": "line-startup-test", "tenant_id": "line-startup-tenant"},
         "database": {"url": "sqlite://:memory:", "pool_size": 1},
         "arkret": {
             "server_url": "https://station.example",
@@ -72,7 +72,7 @@ fn config() -> runtime::Config {
             "trusted_server_did": "did:webvh:z6mkstation:station.example",
             "applet_namespaces": {"realms": [], "handles": []},
             "managed_actor_authoring": {
-                "principal_endpoint": "https://ghost.example",
+                "principal_endpoint": "https://managed-actors.example/identities/",
                 "key_encryption_key_hex": "22".repeat(32)
             }
         }

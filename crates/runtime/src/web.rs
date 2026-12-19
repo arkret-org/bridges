@@ -77,6 +77,34 @@ fn authenticated_body<'a>(
     }
 }
 
+/// Check canonical JSON only after authenticating the exact request bytes.
+pub(crate) fn admit_authenticated_json(
+    operation: &ServiceOperationId,
+    bytes: &[u8],
+) -> std::result::Result<(), (StatusCode, &'static str, String)> {
+    let limit =
+        if operation.as_str() == ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1 {
+            Some(262_144)
+        } else {
+            operation.descriptor().max_canonical_body_bytes
+        };
+    arkret_wire::WireBodyClass::NonStreamingJsonOperation {
+        max_canonical_body_bytes: limit,
+    }
+    .admit_canonical(bytes)
+    .map(|_| ())
+    .map_err(|error| {
+        let (status, code) = match error {
+            arkret_wire::WireError::BodyCanonicalBytesExceeded { .. }
+            | arkret_wire::WireError::BodyWireBytesExceeded { .. } => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+            }
+            _ => (StatusCode::BAD_REQUEST, "schema_violation"),
+        };
+        (status, code, error.to_string())
+    })
+}
+
 /// Select the exact registered operation before its handler reads a body.
 pub(crate) struct OperationBinding(pub &'static str);
 
@@ -188,25 +216,8 @@ impl Handler for OperationBinding {
                 ctrl.skip_rest();
                 return;
             }
-            let limit =
-                if self.0 == ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1 {
-                    Some(262_144)
-                } else {
-                    operation.descriptor().max_canonical_body_bytes
-                };
-            if let Err(error) = (arkret_wire::WireBodyClass::NonStreamingJsonOperation {
-                max_canonical_body_bytes: limit,
-            })
-            .admit_canonical(&bytes)
-            {
-                let (status, code) = match error {
-                    arkret_wire::WireError::BodyCanonicalBytesExceeded { .. }
-                    | arkret_wire::WireError::BodyWireBytesExceeded { .. } => {
-                        (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
-                    }
-                    _ => (StatusCode::BAD_REQUEST, "schema_violation"),
-                };
-                applet_error(res, status, code, error.to_string());
+            if let Err((status, code, message)) = admit_authenticated_json(&operation, &bytes) {
+                applet_error(res, status, code, message);
                 ctrl.skip_rest();
                 return;
             }

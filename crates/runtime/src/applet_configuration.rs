@@ -650,16 +650,20 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(status, salvo::http::StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(status, salvo::http::StatusCode::UNAUTHORIZED, "{path}");
             let problem: arkret::Problem = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(problem.code(), "schema_violation", "{path}");
+            assert_eq!(problem.code(), "http_signature_required", "{path}");
         }
         let mut headers = salvo::http::HeaderMap::new();
         let uri = "https://applet.example/_arkret/edge/applets/configurations/execute"
             .parse::<salvo::http::uri::Uri>()
             .unwrap();
-        // The framework default must not truncate a permitted operation body.
+        // Authentication precedes canonicalization. Only the transport bound
+        // and content encoding are checked before the sender is authenticated.
+        let operation =
+            arkret_wire::ServiceOperationId::from_http_request("POST", uri.path()).unwrap();
         let padded = format!("{{\"padding\":\"{}\"}}", "a".repeat(80_000)).into_bytes();
+        crate::web::admit_authenticated_json(&operation, &padded).unwrap();
         let (status, _, bytes) = embedded
             .receive(
                 salvo::http::Method::POST,
@@ -669,37 +673,35 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(status, salvo::http::StatusCode::BAD_REQUEST);
-        assert!(
-            String::from_utf8(bytes)
-                .unwrap()
-                .contains("Idempotency-Key")
-        );
+        assert_eq!(status, salvo::http::StatusCode::UNAUTHORIZED);
+        let problem: arkret::Problem = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(problem.code(), "http_signature_required");
         let oversized = format!("{{\"padding\":\"{}\"}}", "a".repeat(262_144)).into_bytes();
+        let (status, code, _) =
+            crate::web::admit_authenticated_json(&operation, &oversized).unwrap_err();
+        assert_eq!(status, salvo::http::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(code, "payload_too_large");
+        for invalid in [
+            b"not-json".as_slice(),
+            br#"{"command":"configure","command":"recover"}"#,
+        ] {
+            let (status, code, _) =
+                crate::web::admit_authenticated_json(&operation, invalid).unwrap_err();
+            assert_eq!(status, salvo::http::StatusCode::BAD_REQUEST);
+            assert_eq!(code, "schema_violation");
+        }
         let (status, _, bytes) = embedded
             .receive(
                 salvo::http::Method::POST,
                 uri.clone(),
                 headers.clone(),
-                oversized,
+                vec![b' '; crate::web::MAX_APPLET_TRANSACTION_BODY_BYTES + 1],
             )
             .await
             .unwrap();
         assert_eq!(status, salvo::http::StatusCode::PAYLOAD_TOO_LARGE);
         let problem: arkret::Problem = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(problem.code(), "payload_too_large");
-        let (status, _, bytes) = embedded
-            .receive(
-                salvo::http::Method::POST,
-                uri.clone(),
-                headers.clone(),
-                br#"{"command":"configure","command":"recover"}"#.to_vec(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(status, salvo::http::StatusCode::BAD_REQUEST);
-        let problem: arkret::Problem = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(problem.code(), "schema_violation");
         headers.insert("content-encoding", "identity".parse().unwrap());
         let (status, ..) = embedded
             .receive(salvo::http::Method::POST, uri, headers, b"{}".to_vec())

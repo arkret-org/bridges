@@ -24,9 +24,6 @@ arkret:
   # Copy these claims exactly from the installed canonical Applet package.
   # Empty arrays are fail-closed: no Realm transaction is accepted.
   applet_namespaces:
-    actors:
-      - exclusive: true
-        pattern: "did:webvh:*:managed-actors.example:identities:*"
     realms: []
     handles: []
   # Manager archive secrets are separate deployment inputs, never Config members.
