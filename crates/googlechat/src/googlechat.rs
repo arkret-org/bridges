@@ -139,8 +139,16 @@ impl MessageBridge for GoogleChatApp {
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
         // app_channel is the space resource name, like `spaces/AAAAAAAAAAA`.
-        let space = msg.app_channel.trim_matches('/');
-        let url = format!("{CHAT_API_BASE}/{space}/messages");
+        let space = msg
+            .app_channel
+            .strip_prefix("spaces/")
+            .filter(|id| {
+                !matches!(*id, "" | "." | "..")
+                    && !id.contains(['/', '\\', '?', '#', '%'])
+                    && !id.chars().any(char::is_control)
+            })
+            .ok_or_else(|| BridgeError::App("invalid Google Chat space resource name".into()))?;
+        let url = format!("{CHAT_API_BASE}/spaces/{space}/messages");
         let body = msg.rendered_body(SenderRenderStyle::Plain);
         let payload = json!({ "text": body });
 

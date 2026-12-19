@@ -43,9 +43,11 @@ Cargo workspace,所有 crate 位于 `crates/`(文件夹名去掉 `arkret-bridge-
 
 - **管理接入**：HTTPS `arkret.applet_base_url` 用于发现、主体 authoring 与签名 completion。安装只接纳 Service，Bot 通过 `ak.realm.actor.create` 建立 Realm Actor 身份。Ghost 通过 `ak.realm.ghost.create` 建档，没有独立签名密钥。
 - **入站(arkret → app)**：群内容由具体 Realm Actor 的 accepted Device 从原生数据面获取。`BridgeAppletHandler` 拒绝群 transaction 推送；启用 `device.mls` 后，Device reader 验证 Welcome、原签 stream 与 MLS 群状态，并耐久交付解密消息。支持媒体的消费者单独取得经过当前权限核验和解密的附件。
-- **外部用户代发和撤回（app → arkret）** 当前 SDK 无法同时表达 Ghost 作者和实际签名网关。
-  对于需要新签名的消息和撤回，共享层核对 Ghost 映射后会返回可重试的
-  `unsupported Ghost delivery` 错误，防止把用户消息署名为网关。已有事件的去重查询和网关自身操作保持可用。
+- **外部用户代发和撤回（app → arkret）** 外部用户的 Ghost 是消息作者。每个 Realm 在
+  `arkret.managed_actor_authoring.gateway_actors` 中指定一个已受管的网关，列表每项填写
+  `realm_id` 和 `principal_id`（完整的 `ak:did_core:webvh:…` 标识）。网关 Device 负责签名和 MLS，
+  `executed_by` 记录该网关。Service 的业务父授权与网关子授权必须同时覆盖相同的
+  `protocol`、`instance_id`、`location_id` 和 `strand_id`。撤回前还要读取原始消息，核对作者与频道。
   纯 HTTP 桥通过各自的
   `MessageBridge::webhook_router` 挂到 web 服务,平台来源验签在 handler 解析 JSON 前完成。
   部分桥(WeChat / Feishu / DingTalk / iMessage / QQ / LINE 等)的入站还需要 body-bound

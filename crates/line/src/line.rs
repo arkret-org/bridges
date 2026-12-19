@@ -69,7 +69,7 @@ impl MessageBridge for LineApp {
         let app_message_id = response
             .pointer("/sentMessages/0/id")
             .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty())
+            .filter(|id| !id.is_empty())
             .ok_or_else(|| BridgeError::App("LINE push returned no sent message ID".into()))?
             .to_owned();
 

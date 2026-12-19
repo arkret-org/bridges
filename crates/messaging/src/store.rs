@@ -253,13 +253,13 @@ impl MessageStore {
         self.db.block_on(async {
             use schema::message_mappings::dsl;
 
-            if app_channel.location_id.trim().is_empty() {
+            if app_channel.location_id.is_empty() {
                 return Err(BridgeError::App("app_channel must not be empty".into()));
             }
-            if app_message_id.trim().is_empty() {
+            if app_message_id.is_empty() {
                 return Err(BridgeError::App("app_message_id must not be empty".into()));
             }
-            if normalized_sender.trim().is_empty() {
+            if normalized_sender.is_empty() {
                 return Err(BridgeError::App(
                     "normalized_sender must not be empty".into(),
                 ));

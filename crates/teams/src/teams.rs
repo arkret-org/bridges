@@ -123,7 +123,7 @@ impl MessageBridge for TeamsApp {
         app_channel: &str,
         app_message_id: &str,
     ) -> Result<()> {
-        if app_channel.trim().is_empty() || app_message_id.trim().is_empty() {
+        if app_channel.is_empty() || app_message_id.is_empty() {
             return Err(BridgeError::App(
                 "Teams deletion requires conversation and activity ids".to_owned(),
             ));

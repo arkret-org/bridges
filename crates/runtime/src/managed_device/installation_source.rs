@@ -276,7 +276,7 @@ impl ManagedDeviceRuntime {
             .id)
     }
 
-    async fn exact_source_grant(
+    pub(super) async fn exact_source_grant(
         &self,
         scope: &ScopeRef,
         id: &arkret::GrantId,

@@ -9,11 +9,13 @@ use arkret_models_kernel::events_payloads::capability::{
     CapabilityGrantCreateBody, CapabilityGrantPayload,
 };
 use arkret_models_kernel::governance::grant_constraint::{
-    CapabilityGrant, CapabilitySubject, GrantConstraintEffect, GrantConstraintKind,
-    GrantConstraintSubkind, IssuerAuthorityRef, ManagedActorRole,
+    CapabilityGrant, CapabilitySubject, GhostChannelBinding, GrantConstraintEffect,
+    GrantConstraintKind, GrantConstraintSubkind, IssuerAuthorityRef, ManagedActorRole,
 };
 
 use super::*;
+
+mod gateway;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,7 +33,7 @@ struct ContentIntent<P> {
     at: arkret_canonical::Timestamp,
     content: P,
     external: serde_json::Map<String, serde_json::Value>,
-    encrypt: bool,
+    author: ActorId,
 }
 
 /// Candidate selection for the registered finite terminal-child profile.
@@ -94,10 +96,11 @@ impl ManagedDeviceRuntime {
 
     /// Select only an actual Service parent; the governing Station validates
     /// its current installation, role, narrowing, quotas and approval constraints.
-    pub(super) async fn terminal_child(
+    async fn terminal_child(
         &self,
         device: &ManagedDevice,
         action: &str,
+        binding: Option<&GhostChannelBinding>,
     ) -> Result<arkret::GrantId> {
         let original = self.authoring.managed_creation(&device.actor_id).await?;
         let creation = crate::managed_authoring::creation_payload(&original.event)?;
@@ -110,47 +113,71 @@ impl ManagedDeviceRuntime {
             .await?
             .into_iter()
             .find(|grant| {
-                parent_scope_candidate(grant, &device.effective_scope)
+                let mut authorities = grant.constraints.iter().filter(|c| {
+                    c.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority)
+                });
+                let Some(authority) = authorities.next() else {
+                    return false;
+                };
+                authorities.next().is_none()
+                    && authority.constraint_kind == GrantConstraintKind::AuthorityControl
+                    && authority.effect == GrantConstraintEffect::Allow
+                    && authority.applet_id.as_ref() == Some(&creation.applet_id)
+                    && authority.executed_by.as_ref() == Some(&service)
+                    && authority.registration_epoch.is_some()
+                    && authority.validate_identifiers().is_ok()
+                    && (authority.applies_to_actions.is_empty()
+                        || authority.applies_to_actions.iter().any(|a| a == action))
+                    && binding.is_none_or(|binding| {
+                        authority
+                            .allowed_channel_bindings
+                            .as_ref()
+                            .is_some_and(|allowed| allowed.contains(binding))
+                    })
+                    && !grant.actions.iter().any(|a| a == "ak.realm.ghost.resolve")
+                    && parent_scope_candidate(grant, &device.effective_scope)
                     && grant.actions.iter().any(|item| item == action)
                     && grant.constraints.iter().any(|c| {
                         c.constraint_kind == GrantConstraintKind::AuthorityControl
                             && c.constraint_subkind.is_none()
                             && c.effect == GrantConstraintEffect::Allow
+                            && c.max_authority_depth != Some(0)
+                            && (c.applies_to_actions.is_empty()
+                                || c.applies_to_actions.iter().any(|a| a == action))
                             && c.allowed_managed_actor_roles.contains(&role)
                     })
-                    && grant
-                        .constraints
-                        .iter()
-                        .filter(|c| {
-                            c.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority)
-                                && c.applet_id.as_ref() == Some(&creation.applet_id)
-                                && c.executed_by.as_ref() == Some(&service)
-                        })
-                        .count()
-                        == 1
             })
             .ok_or_else(|| {
                 BridgeError::App(format!(
                     "no current approved Service parent covers {action}"
                 ))
             })?;
-        let operation = format!("managed-child/{}/{action}/{}", device.actor_id, parent.id);
-        if let Some(event) = self
-            .edge
-            .retained_publication(
-                device.effective_scope.require_realm_id()?,
-                &service,
-                &operation,
-            )
-            .await?
-        {
-            self.edge.submit_event(&event).await?;
-            return Ok(arkret::GrantId::from_event_id(event.event_id()));
+        let mut operation = format!("managed-child/{}/{action}/{}", device.actor_id, parent.id);
+        if let Some(binding) = binding {
+            // Read the Service parent from its accepted installation material, not
+            // just the effective-grant index. A child is never an install source.
+            let current = self
+                .exact_source_grant(&device.effective_scope, &parent.id, None)
+                .await?;
+            if canonical_sha256(&current)? != canonical_sha256(&parent)? {
+                return Err(invalid("gateway parent changed during selection"));
+            }
+            operation.push('/');
+            operation.push_str(&canonical_sha256(binding)?);
         }
         let mut constraints = parent.constraints.clone();
-        for c in &mut constraints {
+        for (original, c) in parent.constraints.iter().zip(&mut constraints) {
             if c.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority) {
                 c.executed_by = Some(device.actor_id.clone());
+                if let Some(binding) = binding {
+                    c.allowed_channel_bindings = Some(vec![binding.clone()]);
+                    c.ghost_lookup_namespaces = None;
+                    if !original.permits_gateway_child(c) {
+                        return Err(invalid(
+                            "gateway child exceeds its approved channel binding",
+                        ));
+                    }
+                }
             } else if c.constraint_kind == GrantConstraintKind::AuthorityControl
                 && c.constraint_subkind.is_none()
                 && c.effect == GrantConstraintEffect::Allow
@@ -160,8 +187,18 @@ impl ManagedDeviceRuntime {
                 c.authority_regrant_allowed = Some(false);
             }
         }
-        let at =
-            arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now());
+        let retained = self
+            .edge
+            .retained_publication(
+                device.effective_scope.require_realm_id()?,
+                &service,
+                &operation,
+            )
+            .await?;
+        let at = retained.as_ref().map_or_else(
+            || arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now()),
+            |event| event.created_at,
+        );
         let body = CapabilityGrantPayload {
             grant: CapabilityGrantCreateBody {
                 schema: parent.schema,
@@ -177,6 +214,21 @@ impl ManagedDeviceRuntime {
                 }],
             },
         };
+        if let Some(event) = retained {
+            if event.kind != arkret::EventKind::CapabilityGrant
+                || event.actor_id != service
+                || event.executed_by.is_some()
+                || event.applet_id.as_ref() != Some(&creation.applet_id)
+                || event.authorization_ref != Some(parent.id.clone().into())
+                || serde_json::to_value(&event.payload)? != serde_json::to_value(&body)?
+            {
+                return Err(invalid(
+                    "retained terminal child differs from approved delegation",
+                ));
+            }
+            self.edge.submit_event(&event).await?;
+            return Ok(arkret::GrantId::from_event_id(event.event_id()));
+        }
         let intent = TypedEventDraft::<event_spec::CapabilityGrant>::new(
             ScopeRef::Realm {
                 realm_id: device.effective_scope.require_realm_id()?.clone(),
@@ -337,10 +389,7 @@ impl ManagedDeviceRuntime {
         };
         let record: ManagedPublication = self.authoring.decrypt_key_material(&key, &raw)?;
         record.event.verify_identity()?;
-        if &record.event.actor_id != actor
-            || &record.event.scope_ref != scope
-            || record.event.executed_by.is_some()
-        {
+        if !self.matches_producer(record.event.event(), actor, scope) {
             return Err(invalid(
                 "publication index differs from its original actor or scope",
             ));
@@ -486,9 +535,11 @@ impl ManagedDeviceRuntime {
         if saved.event.event_id() != &commit.event_ref {
             return Err(invalid("local publication index names another Event"));
         }
-        if saved.event.actor_id != device.actor_id
-            || saved.event.scope_ref != device.effective_scope
-            || saved.device_operation_id != device.operation_id
+        if !self.matches_producer(
+            saved.event.event(),
+            &device.actor_id,
+            &device.effective_scope,
+        ) || saved.device_operation_id != device.operation_id
             || !matches!(
                 saved.event.kind,
                 arkret::EventKind::MessageCreate
@@ -518,15 +569,15 @@ impl ManagedDeviceRuntime {
         device: &ManagedDevice,
         intent: arkret::EventIntent,
     ) -> Result<AuthoredEvent> {
-        if intent.actor_id() != &device.actor_id
-            || intent.realm_id_opt() != Some(device.effective_scope.require_realm_id()?)
-        {
-            return Err(invalid("Device intent belongs to another actor or Realm"));
-        }
         let at = arkret::canonical::normalize_timestamp_canonical(intent.created_at());
         let mut event = intent
             .with_created_at(at)
             .author_with_digest_suite(crate::PRODUCER_DIGEST_SUITE)?;
+        if !self.matches_producer(event.event(), &device.actor_id, &device.effective_scope) {
+            return Err(invalid(
+                "Device intent belongs to another producer or scope",
+            ));
+        }
         sign_event(
             &mut event,
             device.signer(),
@@ -580,9 +631,7 @@ impl ManagedDeviceRuntime {
             return Err(invalid("Device publication bytes changed"));
         }
         event.verify_identity()?;
-        if event.actor_id != device.actor_id
-            || event.scope_ref != device.effective_scope
-            || event.executed_by.is_some()
+        if !self.matches_producer(event.event(), &device.actor_id, &device.effective_scope)
             || event
                 .producer_proof
                 .as_ref()
@@ -688,6 +737,30 @@ impl ManagedDeviceRuntime {
         payload: MessageCreatePayload,
         external: E,
     ) -> Result<String> {
+        Self::validate_message(scope, &payload)?;
+        self.submit_content::<event_spec::MessageCreate, _>(actor, scope, payload, external, None)
+            .await
+    }
+
+    /// A Bot retracts its own message using its accepted Device. A gateway
+    /// acting for an external author must use submit_ghost_redaction instead.
+    pub async fn redact_bot_message<E: Serialize>(
+        &self,
+        device: &ManagedDevice,
+        payload: MessageRedactPayload,
+        external: E,
+    ) -> Result<String> {
+        self.submit_content::<event_spec::MessageRedact, _>(
+            &device.actor_id,
+            &device.effective_scope,
+            payload,
+            external,
+            None,
+        )
+        .await
+    }
+
+    fn validate_message(scope: &ScopeRef, payload: &MessageCreatePayload) -> Result<()> {
         if let Some(content) = &payload.content {
             let value = content.to_value()?;
             arkret_models_collaboration::events_payloads::validate_content_block(&value)
@@ -698,18 +771,7 @@ impl ManagedDeviceRuntime {
             )
             .map_err(|error| invalid(error.to_string()))?;
         }
-        self.submit_content::<event_spec::MessageCreate, _>(actor, scope, payload, external, true)
-            .await
-    }
-    pub async fn submit_redaction<E: Serialize>(
-        &self,
-        actor: &ActorId,
-        scope: &ScopeRef,
-        payload: MessageRedactPayload,
-        external: E,
-    ) -> Result<String> {
-        self.submit_content::<event_spec::MessageRedact, _>(actor, scope, payload, external, false)
-            .await
+        Ok(())
     }
 
     /// A portal's title follows the same native MLS custody as message content.
@@ -742,7 +804,7 @@ impl ManagedDeviceRuntime {
                     audience_revision: None,
                 },
                 external,
-                true,
+                None,
             )
             .await?;
         Ok(arkret::StrandId::from_event_id(&arkret::EventId::new(id)?))
@@ -754,17 +816,48 @@ impl ManagedDeviceRuntime {
         scope: &ScopeRef,
         content: K::Payload,
         external: E,
-        encrypt: bool,
+        ghost: Option<(&arkret_wire::GhostActorId, &str)>,
     ) -> Result<String> {
+        let author = if let Some((ghost, _)) = ghost {
+            let realm = &ghost.realm_ghost_id().realm_id;
+            if scope.as_realm_scope() != Some(realm)
+                || &self.gateway_for_realm(realm).await? != actor
+            {
+                return Err(invalid(
+                    "Ghost publication requires the configured gateway in its Realm",
+                ));
+            }
+            ActorId::ghost(ghost.realm_ghost_id().clone())
+        } else {
+            actor.clone()
+        };
         let external = serde_json::to_value(external)?;
         let external_map = external
             .as_object()
             .ok_or_else(|| invalid("external provenance must be an object"))?
             .clone();
-        let operation = format!(
-            "content/{}",
-            canonical_sha256(&(actor, scope, K::KIND, &external))?
-        );
+        // The signed event_id is optional. Delivery still needs the platform
+        // identity and exact sender so two messages cannot share a reservation.
+        let operation = if let Some((_, delivery_id)) = ghost {
+            if delivery_id.is_empty()
+                || external_map
+                    .get("event_id")
+                    .is_some_and(|id| id.as_str() != Some(delivery_id))
+            {
+                return Err(invalid(
+                    "delivery identity differs from signed external provenance",
+                ));
+            }
+            format!(
+                "ghost-content/{}",
+                canonical_sha256(&(actor, &author, scope, K::KIND, &external, delivery_id))?
+            )
+        } else {
+            format!(
+                "content/{}",
+                canonical_sha256(&(actor, scope, K::KIND, &external))?
+            )
+        };
         let saved = self.publication(actor, scope, &operation).await?;
         // A create embeds its timestamp in the payload. Recover that one
         // producer input before comparing a retry, just as for the envelope.
@@ -780,9 +873,9 @@ impl ManagedDeviceRuntime {
         } else {
             content
         };
-        let digest = canonical_sha256(&(actor, scope, K::KIND, &content, &external))?;
+        let digest = canonical_sha256(&(&author, scope, K::KIND, &content, &external))?;
         if let Some((_, _, saved)) = saved {
-            if saved.input_digest != digest {
+            if saved.event.actor_id != author || saved.input_digest != digest {
                 return Err(invalid("delivery identity already binds different content"));
             }
             if let Some(id) = Self::accepted_publication(&saved)? {
@@ -809,7 +902,7 @@ impl ManagedDeviceRuntime {
                 at,
                 content,
                 external: external_map,
-                encrypt,
+                author,
             },
         )
         .await
@@ -830,10 +923,13 @@ impl ManagedDeviceRuntime {
             at,
             content,
             external: external_map,
-            encrypt,
+            author,
         } = intent;
-        if &device.effective_scope != scope {
-            return Err(invalid("content scope differs from Device original"));
+        let encrypt = K::KIND != arkret::EventKind::MessageRedact;
+        if &device.effective_scope != scope || &device.actor_id != actor {
+            return Err(invalid(
+                "content producer or scope differs from Device original",
+            ));
         }
         if let Some(event) = self
             .retained_device_publication(device, &operation, &digest)
@@ -842,7 +938,31 @@ impl ManagedDeviceRuntime {
             return self.submit_device_original(device, &operation, event).await;
         }
         self.ensure_realm_membership(device).await?;
-        let child = self.terminal_child(device, K::KIND.as_str()).await?;
+        let binding = if author.as_realm_ghost_id().is_some() {
+            let value = serde_json::to_value(&content)?;
+            Some(match K::KIND {
+                arkret::EventKind::MessageCreate => {
+                    let payload: MessageCreatePayload = serde_json::from_value(value)?;
+                    gateway::gateway_binding(&external_map, payload.strand_id)?
+                }
+                arkret::EventKind::MessageRedact => {
+                    let payload: MessageRedactPayload = serde_json::from_value(value)?;
+                    self.ghost_target_binding(
+                        device,
+                        &author,
+                        &payload.message_id.event_id(),
+                        &external_map,
+                    )
+                    .await?
+                }
+                _ => return Err(invalid("unsupported Ghost business action")),
+            })
+        } else {
+            None
+        };
+        let child = self
+            .terminal_child(device, K::KIND.as_str(), binding.as_ref())
+            .await?;
         let reader = self.open_reader(device).await?;
         if encrypt {
             let target = self
@@ -867,13 +987,18 @@ impl ManagedDeviceRuntime {
             let (key, previous, mut record) = self.accepted_device_record(device).await?;
             let intent = TypedEventDraft::<K>::new(
                 scope.clone(),
-                actor.clone(),
+                author.clone(),
                 serde_json::from_value(serde_json::to_value(&content)?)?,
             )?
             .with_applet_id(arkret::AppletId::new(
                 self.edge.config().arkret.applet_id.clone(),
             )?)
-            .with_authorization_ref(child.clone().into())
+            .with_authorization_ref(child.clone().into());
+            let intent = if binding.is_some() {
+                intent.with_executed_by(actor.clone())
+            } else {
+                intent
+            }
             .into_intent(at)?
             .with_external_ref(
                 external_map

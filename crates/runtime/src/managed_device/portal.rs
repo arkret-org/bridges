@@ -5,16 +5,36 @@ use serde_json::Value;
 use super::*;
 
 impl ManagedDeviceRuntime {
-    /// Select an existing local identity without minting another Bot or Ghost.
-    /// Device bootstrap and every remote read independently check current access.
-    pub async fn local_actor_for_realm(&self, realm: &arkret::RealmId) -> Result<Option<ActorId>> {
-        let mut actors = self.authoring.managed_actor_ids().await?;
-        actors.sort();
-        Ok(actors.into_iter().find(|actor| {
-            actor
-                .as_realm_actor_id()
-                .is_some_and(|id| &id.realm_id == realm)
-        }))
+    /// Resolve the configured gateway only from accepted local custody.
+    pub async fn gateway_for_realm(&self, realm: &arkret::RealmId) -> Result<ActorId> {
+        let config = self.edge.config();
+        let mut candidates = config
+            .arkret
+            .managed_actor_authoring
+            .gateway_actors
+            .iter()
+            .filter(|id| &id.realm_id == realm);
+        let gateway = candidates.next().ok_or_else(|| {
+            BridgeError::Config(format!(
+                "managed_actor_authoring.gateway_actors has no gateway for {realm}"
+            ))
+        })?;
+        if candidates.next().is_some() {
+            return Err(BridgeError::Config(format!(
+                "multiple gateways configured for {realm}"
+            )));
+        }
+        let actor = ActorId::realm(gateway.clone());
+        if !self.authoring.managed_actor_ids().await?.contains(&actor) {
+            return Err(invalid("configured gateway is not under local management"));
+        }
+        let original = self.authoring.managed_creation(&actor).await?;
+        if &crate::managed_authoring::creation_payload(&original.event)?.applet_id
+            != self.edge.applet_identifier()
+        {
+            return Err(invalid("gateway was provisioned for another Applet"));
+        }
+        Ok(actor)
     }
 
     /// Find the earliest accepted create with this exact signed location.

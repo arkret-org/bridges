@@ -454,7 +454,7 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let user = fields.from_user.unwrap_or_default();
     let channel = user.clone();
     if fields.msg_type.as_deref() != Some("text") {
-        if let Some(message_id) = fields.msg_id.filter(|id| !id.trim().is_empty()) {
+        if let Some(message_id) = fields.msg_id.filter(|id| !id.is_empty()) {
             state
                 .ctx
                 .report_unsupported_inbound_media(
@@ -473,7 +473,7 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         webhook::ok_text(res, "success");
         return;
     };
-    let Some(message_id) = fields.msg_id.filter(|id| !id.trim().is_empty()) else {
+    let Some(message_id) = fields.msg_id.filter(|id| !id.is_empty()) else {
         webhook::bad_request(res, "WeChat MsgId missing");
         return;
     };
@@ -674,7 +674,7 @@ mod tests {
     fn wechat_msgid_accepts_numeric_and_string_values() {
         assert_eq!(
             json_scalar_id_string(&json!(" 12345 ")).as_deref(),
-            Some("12345")
+            Some(" 12345 ")
         );
         assert_eq!(
             json_scalar_id_string(&json!(12345)).as_deref(),

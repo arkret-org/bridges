@@ -16,32 +16,22 @@ use crate::{EXTERNAL_REF_SCHEMA, runtime};
 
 static GHOST_PROVISION_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
-pub(crate) fn normalized_external_id(value: &str) -> String {
-    value.trim().to_owned()
-}
-
 pub(crate) fn external_id_object_ref_digest(value: &str) -> String {
     use sha2::{Digest, Sha256};
 
-    let normalized = normalized_external_id(value);
-    format!(
-        "sha256:{}",
-        hex::encode(Sha256::digest(normalized.as_bytes()))
-    )
+    format!("sha256:{}", hex::encode(Sha256::digest(value.as_bytes())))
 }
 
 pub(crate) fn bridge_protocol(config: &runtime::Config) -> String {
-    normalized_external_id(&config.bridge.bridge_id)
+    config.bridge.bridge_id.clone()
 }
 
 pub(crate) fn bridge_tenant(config: &runtime::Config) -> String {
     config
         .bridge
         .tenant_id
-        .as_deref()
-        .map(normalized_external_id)
-        .filter(|tenant| !tenant.is_empty())
-        .unwrap_or_else(|| normalized_external_id(config.arkret.service_did.as_str()))
+        .clone()
+        .unwrap_or_else(|| config.arkret.service_did.to_string())
 }
 
 /// The Realm and Applet are both part of the durable external identity key.
@@ -89,9 +79,6 @@ impl MessageChannel {
         for id in [instance_id.as_str(), channel] {
             arkret_wire::validate_bounded_non_typed_identifier(id, 256)
                 .map_err(|reason| BridgeError::App(reason.into()))?;
-            if id.trim() != id {
-                return Err(BridgeError::App("channel identifiers must be exact".into()));
-            }
         }
         Ok(Self {
             protocol,
@@ -105,49 +92,24 @@ impl MessageChannel {
 pub(crate) struct ChannelOrigin {
     #[serde(flatten)]
     channel: MessageChannel,
-    event_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_id: Option<String>,
 }
 
 impl ChannelOrigin {
-    fn new(protocol: String, instance_id: String, channel: &str, event: &str) -> Result<Self> {
-        if event.is_empty() || event.starts_with("ak:") {
+    fn new(
+        protocol: String,
+        instance_id: String,
+        channel: &str,
+        event: Option<&str>,
+    ) -> Result<Self> {
+        if event.is_some_and(|id| id.is_empty() || id.starts_with("ak:")) {
             return Err(BridgeError::App("invalid external event identity".into()));
         }
         Ok(Self {
             channel: MessageChannel::new(protocol, instance_id, channel)?,
-            event_id: event.into(),
+            event_id: event.map(str::to_owned),
         })
-    }
-}
-
-/// A Ghost cannot be converted into a signing Realm actor. The managed
-/// publication API currently binds author and signer to one Device. Until
-/// both the wire envelope and Device custody can retain separate identities,
-/// leave the webhook unacknowledged instead of signing as the gateway.
-pub(crate) fn require_ghost_delivery(ghost: &GhostActorId, realm: &RealmId) -> Result<()> {
-    if &ghost.realm_ghost_id().realm_id != realm {
-        return Err(BridgeError::App(
-            "Ghost mapping belongs to another Realm".into(),
-        ));
-    }
-    Err(BridgeError::Runtime(
-        "unsupported Ghost delivery: cannot retain Ghost actor_id and gateway executed_by separately".into()
-    ))
-}
-
-#[test]
-fn two_keyless_authors_cannot_fall_back_to_gateway_signatures() {
-    let id = |seed| arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [seed; 32]);
-    let realm = RealmId::from_event_id(&id(1));
-    for seed in [2, 3] {
-        let author = GhostActorId::new(RealmGhostId::from_creation(realm.clone(), &id(seed)));
-        let decoded: arkret::ActorId =
-            serde_json::from_value(serde_json::to_value(&author).unwrap()).unwrap();
-        assert_eq!(decoded.as_realm_ghost_id(), Some(author.realm_ghost_id()));
-        assert!(decoded.require_signing_principal_id().is_err());
-        let error = require_ghost_delivery(&author, &realm).unwrap_err();
-        assert!(error.is_retriable());
-        assert!(error.to_string().contains("unsupported Ghost delivery"));
     }
 }
 
@@ -155,7 +117,7 @@ fn two_keyless_authors_cannot_fall_back_to_gateway_signatures() {
 /// Realm-scoped managed gateway Device.
 pub(crate) struct ProvisionedGhostActor {
     pub(crate) actor_id: GhostActorId,
-    pub(crate) realm_ghost_id: RealmGhostId,
+    pub(crate) display_name: String,
     pub(crate) creation_ref: arkret::CommittedEventRef,
 }
 
@@ -212,9 +174,9 @@ pub(crate) async fn provision_ghost_actor(
         .lock()
         .await;
     let external_ref = GhostExternalTuple {
-        protocol: normalized_external_id(protocol),
-        instance_id: normalized_external_id(tenant),
-        external_id: normalized_external_id(external_user_id),
+        protocol: protocol.to_owned(),
+        instance_id: tenant.to_owned(),
+        external_id: external_user_id.to_owned(),
     };
     if external_ref.protocol.is_empty()
         || external_ref.instance_id.is_empty()
@@ -258,12 +220,13 @@ pub(crate) async fn provision_ghost_actor(
     let prepared: PreparedGhost = serde_json::from_str(&request_json).map_err(|error| {
         BridgeError::Database(format!("stored Ghost creation invalid: {error}"))
     })?;
-    let realm_ghost_id = validate_authored_ghost_request(&authoring_request, &prepared)?;
+    let (realm_ghost_id, display_name) =
+        validate_authored_ghost_request(&authoring_request, &prepared)?;
     let creation_ref = edge.submit_event_committed(&prepared.create_event).await?;
-    let actor_id = GhostActorId::new(realm_ghost_id.clone());
+    let actor_id = GhostActorId::new(realm_ghost_id);
     Ok(ProvisionedGhostActor {
         actor_id,
-        realm_ghost_id,
+        display_name,
         creation_ref,
     })
 }
@@ -271,7 +234,7 @@ pub(crate) async fn provision_ghost_actor(
 fn validate_authored_ghost_request(
     expected: &GhostProvisionAuthoringRequest,
     prepared: &PreparedGhost,
-) -> Result<RealmGhostId> {
+) -> Result<(RealmGhostId, String)> {
     use arkret_event_draft::EventPayloadExt as _;
 
     if prepared.realm_id != expected.realm_id {
@@ -310,9 +273,9 @@ fn validate_authored_ghost_request(
                 .into(),
         ));
     }
-    Ok(RealmGhostId::from_creation(
-        expected.realm_id.clone(),
-        prepared.create_event.event_id(),
+    Ok((
+        RealmGhostId::from_creation(expected.realm_id.clone(), prepared.create_event.event_id()),
+        payload.display_name,
     ))
 }
 
@@ -349,7 +312,7 @@ pub(crate) fn external_ref_for_message(
         bridge_protocol(config),
         bridge_tenant(config),
         &msg.app_channel,
-        &msg.app_message_id,
+        Some(&msg.app_message_id),
     )
 }
 
@@ -361,17 +324,14 @@ pub(crate) fn external_ref_for_delete(
         bridge_protocol(config),
         bridge_tenant(config),
         &delete.app_channel,
-        delete
-            .source_event_id
-            .as_deref()
-            .unwrap_or(&delete.app_message_id),
+        delete.source_event_id.as_deref(),
     )
 }
 
 #[test]
 fn business_origin_is_closed_and_channel_scoped() {
     let origin = |instance: &str, channel: &str| {
-        ChannelOrigin::new("slack".into(), instance.into(), channel, "42")
+        ChannelOrigin::new("slack".into(), instance.into(), channel, Some("42"))
     };
     let value = serde_json::to_value(origin("a", "channel").unwrap()).unwrap();
     assert_eq!(
@@ -383,7 +343,14 @@ fn business_origin_is_closed_and_channel_scoped() {
         serde_json::to_value(origin("b", "channel").unwrap()).unwrap()
     );
     assert!(origin("a", "ak:channel").is_err());
-    assert!(origin("a", " channel ").is_err());
+    let location_only =
+        ChannelOrigin::new("slack".into(), " a ".into(), " channel ", None).unwrap();
+    assert_eq!(
+        serde_json::to_value(location_only).unwrap(),
+        json!({
+            "protocol":"slack", "instance_id":" a ", "location_id":" channel "
+        })
+    );
     assert!(origin("a", &"x".repeat(257)).is_err());
 }
 
@@ -394,7 +361,7 @@ pub(crate) fn portal_location_ref(config: &runtime::Config, app_channel: &str) -
         "schema": EXTERNAL_REF_SCHEMA,
         "protocol": bridge_protocol(config),
         "network_id": bridge_tenant(config),
-        "location_id": normalized_external_id(app_channel),
+        "location_id": app_channel,
     })
 }
 

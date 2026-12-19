@@ -264,7 +264,7 @@ mod tests {
     fn json_scalar_id_string_accepts_string_and_integer_ids() {
         assert_eq!(
             json_scalar_id_string(&json!(" msg-1 ")).as_deref(),
-            Some("msg-1")
+            Some(" msg-1 ")
         );
         assert_eq!(json_scalar_id_string(&json!(42)).as_deref(), Some("42"));
         assert_eq!(
@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn json_scalar_id_string_rejects_empty_or_non_scalar_ids() {
-        assert!(json_scalar_id_string(&json!("   ")).is_none());
+        assert!(json_scalar_id_string(&json!("")).is_none());
         assert!(json_scalar_id_string(&json!(null)).is_none());
         assert!(json_scalar_id_string(&json!({"id": "nested"})).is_none());
     }

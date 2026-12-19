@@ -10,7 +10,7 @@ use std::time::Duration;
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppMessageRef, InboundAppMessage, MessageBridge, MessageContext, OutboundAppMessage,
-    SenderRenderStyle, non_empty_owned, send_json_expect_status, webhook,
+    SenderRenderStyle, external_id, non_empty_owned, send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
@@ -289,32 +289,32 @@ impl IMessageWebhookPayload {
     fn message_id(&self) -> Option<String> {
         self.data
             .as_ref()
-            .and_then(|data| non_empty_owned(data.guid.clone()))
-            .or_else(|| non_empty_owned(self.guid.clone()))
-            .or_else(|| non_empty_owned(self.id.clone()))
+            .and_then(|data| external_id(data.guid.clone()))
+            .or_else(|| external_id(self.guid.clone()))
+            .or_else(|| external_id(self.id.clone()))
     }
 
     fn app_channel(&self) -> String {
         self.data
             .as_ref()
-            .and_then(|data| non_empty_owned(data.chat_guid_camel.clone()))
+            .and_then(|data| external_id(data.chat_guid_camel.clone()))
             .or_else(|| {
                 self.data
                     .as_ref()
-                    .and_then(|data| non_empty_owned(data.chat_guid.clone()))
+                    .and_then(|data| external_id(data.chat_guid.clone()))
             })
-            .or_else(|| non_empty_owned(self.chat_guid_camel.clone()))
-            .or_else(|| non_empty_owned(self.chat_guid.clone()))
+            .or_else(|| external_id(self.chat_guid_camel.clone()))
+            .or_else(|| external_id(self.chat_guid.clone()))
             .or_else(|| {
                 self.data
                     .as_ref()
                     .and_then(|data| data.chat.as_ref())
-                    .and_then(|chat| non_empty_owned(chat.guid.clone()))
+                    .and_then(|chat| external_id(chat.guid.clone()))
             })
             .or_else(|| {
                 self.chat
                     .as_ref()
-                    .and_then(|chat| non_empty_owned(chat.guid.clone()))
+                    .and_then(|chat| external_id(chat.guid.clone()))
             })
             .unwrap_or_default()
     }
@@ -323,24 +323,24 @@ impl IMessageWebhookPayload {
         self.data
             .as_ref()
             .and_then(|data| data.handle.as_ref())
-            .and_then(|handle| non_empty_owned(handle.address.clone()))
+            .and_then(|handle| external_id(handle.address.clone()))
             .or_else(|| {
                 self.handle
                     .as_ref()
-                    .and_then(|handle| non_empty_owned(handle.address.clone()))
+                    .and_then(|handle| external_id(handle.address.clone()))
             })
             .or_else(|| {
                 self.data
                     .as_ref()
-                    .and_then(|data| non_empty_owned(data.from.clone()))
+                    .and_then(|data| external_id(data.from.clone()))
             })
             .or_else(|| {
                 self.data
                     .as_ref()
-                    .and_then(|data| non_empty_owned(data.sender.clone()))
+                    .and_then(|data| external_id(data.sender.clone()))
             })
-            .or_else(|| non_empty_owned(self.from.clone()))
-            .or_else(|| non_empty_owned(self.sender.clone()))
+            .or_else(|| external_id(self.from.clone()))
+            .or_else(|| external_id(self.sender.clone()))
             .unwrap_or_default()
     }
 

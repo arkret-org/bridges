@@ -715,7 +715,7 @@ pub fn first_string_at(value: &Value, pointers: &[&str]) -> Option<String> {
 }
 
 pub fn non_empty_string_at(value: &Value, pointer: &str) -> Option<String> {
-    string_at(value, pointer).filter(|s| !s.trim().is_empty())
+    string_at(value, pointer).filter(|s| !s.is_empty())
 }
 
 pub fn first_non_empty_string_at(value: &Value, pointers: &[&str]) -> Option<String> {

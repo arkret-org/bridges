@@ -11,7 +11,7 @@ use arkret_bridge_messaging::runtime::cache::TokenCache;
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppMessageRef, InboundAppMessage, MessageBridge, MessageContext, OutboundAppMessage,
-    SenderRenderStyle, VendorTokenCheck, fetch_vendor_token, non_empty_owned,
+    SenderRenderStyle, VendorTokenCheck, external_id, fetch_vendor_token, non_empty_owned,
     send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
@@ -279,24 +279,24 @@ impl DingTalkInboundPayload {
     }
 
     fn message_id(&self) -> Option<String> {
-        non_empty_owned(self.msg_id.clone())
-            .or_else(|| non_empty_owned(self.message_id.clone()))
-            .or_else(|| non_empty_owned(self.event_id.clone()))
+        external_id(self.msg_id.clone())
+            .or_else(|| external_id(self.message_id.clone()))
+            .or_else(|| external_id(self.event_id.clone()))
     }
 
     fn app_channel(&self) -> String {
-        non_empty_owned(self.open_conversation_id.clone())
-            .or_else(|| non_empty_owned(self.conversation_id_camel.clone()))
-            .or_else(|| non_empty_owned(self.conversation_id.clone()))
-            .or_else(|| non_empty_owned(self.chatbot_corp_id.clone()))
+        external_id(self.open_conversation_id.clone())
+            .or_else(|| external_id(self.conversation_id_camel.clone()))
+            .or_else(|| external_id(self.conversation_id.clone()))
+            .or_else(|| external_id(self.chatbot_corp_id.clone()))
             .unwrap_or_default()
     }
 
     fn app_user(&self) -> String {
-        non_empty_owned(self.sender_staff_id.clone())
-            .or_else(|| non_empty_owned(self.sender_id.clone()))
-            .or_else(|| non_empty_owned(self.user_id.clone()))
-            .or_else(|| non_empty_owned(self.open_id.clone()))
+        external_id(self.sender_staff_id.clone())
+            .or_else(|| external_id(self.sender_id.clone()))
+            .or_else(|| external_id(self.user_id.clone()))
+            .or_else(|| external_id(self.open_id.clone()))
             .unwrap_or_default()
     }
 

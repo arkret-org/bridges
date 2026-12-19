@@ -1182,11 +1182,14 @@ impl ManagedActorManagerService {
                 "no active standing ak.realm.ghost.create Grant covers this namespace".into(),
             )
         })?;
+        // An opaque identifier may contain characters forbidden in display text.
+        // Only the presentation field can fall back to a neutral label.
         let resolved_display_name = display_name
             .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(&external_ref.external_id)
+            .into_iter()
+            .chain(std::iter::once(external_ref.external_id.as_str()))
+            .find(|name| arkret_wire::validate_single_line_display_text(name, 256).is_ok())
+            .unwrap_or("External user")
             .to_owned();
         let payload = RealmGhostCreatePayload {
             applet_id: applet_id.clone(),

@@ -199,6 +199,10 @@ pub struct ManagedActorAuthoringConfig {
     /// Omission leaves Device bootstrap under the host's direct API control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<ManagedDeviceBootstrapConfig>,
+    /// One explicitly designated managed gateway per Realm for Ghost delivery.
+    /// A designation never substitutes for an accepted channel grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_actors: Vec<arkret_wire::RealmActorId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +300,7 @@ impl fmt::Debug for ManagedActorAuthoringConfig {
             .field("principal_endpoint", &self.principal_endpoint)
             .field("key_encryption_key_hex", &"<redacted>")
             .field("device", &self.device)
+            .field("gateway_actors", &self.gateway_actors)
             .finish()
     }
 }
