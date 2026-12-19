@@ -47,21 +47,15 @@ impl ManagedDeviceRuntime {
         if &event.scope_ref != scope || event.actual_signer() != producer {
             return false;
         }
-        let Some(ghost) = event.actor_id.as_realm_ghost_id() else {
+        if event.actor_id.as_realm_ghost_id().is_none() {
             return event.executed_by.is_none();
-        };
-        matches!(scope, ScopeRef::Realm { realm_id } if realm_id == &ghost.realm_id)
-            && producer
-                .as_realm_actor_id()
-                .is_some_and(|gateway| gateway.realm_id == ghost.realm_id)
-            && event.executed_by.as_ref() == Some(producer)
+        }
+        event.ghost_gateway() == Some(producer)
             && matches!(
                 event.kind,
                 arkret::EventKind::MessageCreate | arkret::EventKind::MessageRedact
             )
             && event.applet_id.as_ref() == Some(self.edge.applet_identifier())
-            && event.authorization_ref.is_some()
-            && event.external_ref.is_some()
     }
 
     pub async fn submit_ghost_message<E: Serialize>(
