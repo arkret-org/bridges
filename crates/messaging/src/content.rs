@@ -84,7 +84,10 @@ pub(crate) fn build_message_create_payload(
 }
 
 /// Preserve every leaf in wire order, including repeated blob references.
-pub(crate) fn display_parts(content: &ContentBlock) -> Result<Vec<crate::DisplayPart>> {
+pub(crate) fn display_parts(
+    content: &ContentBlock,
+    actor: &arkret::ActorId,
+) -> Result<Vec<crate::DisplayPart>> {
     use crate::DisplayPart;
     let mut output = Vec::new();
     let mut pending = vec![content];
@@ -94,6 +97,23 @@ pub(crate) fn display_parts(content: &ContentBlock) -> Result<Vec<crate::Display
             ContentBlockKind::Composite => {
                 pending.extend(block.parts.iter().rev());
                 continue;
+            }
+            ContentBlockKind::Forwarded => {
+                let mut summary = format!("Snapshot forwarded by {actor}");
+                if let Some(entries) = block
+                    .extra
+                    .get("forwarded")
+                    .and_then(|v| v["forwarded_messages"].as_array())
+                {
+                    for entry in entries {
+                        if let Some(label) = entry["claimed_sender_label"].as_str() {
+                            summary.push_str(&format!("\nClaimed source (unverified): {label}"));
+                        }
+                    }
+                }
+                summary.push('\n');
+                summary.push_str(&block.body);
+                DisplayPart::Text(summary)
             }
             ContentBlockKind::Code => DisplayPart::Code {
                 language: block

@@ -172,7 +172,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
                             };
                             let msg = OutboundAppMessage {
                                 media_caption: mapping.media_caption,
-                                parts: content::display_parts(content)?,
+                                parts: content::display_parts(content, &event.actor_id)?,
                                 // §9.4.2 requires proof of a newly added target relative to
                                 // the previous visible revision before an edit may notify.
                                 mentioned_users: Vec::new(),
@@ -323,6 +323,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
                 .content
                 .as_ref()
                 .ok_or_else(|| BridgeError::Rejected("no verified message content".into()))?,
+            &event.actor_id,
         )?;
         let mut attachments = extract_attachments(payload)?;
         for attachment in attachments

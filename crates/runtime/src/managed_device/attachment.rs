@@ -525,15 +525,17 @@ impl ManagedDeviceRuntime {
                 }
             })
         };
-        let mut decoder =
-            blob_aead::StreamDecryptor::new(descriptor, &secret, &resolver).map_err(invalid)?;
-        drop(secret);
-        let EncryptedAttachment::Stream(stream) = descriptor else {
-            return Err(invalid("stream attachment required"));
+        let size = descriptor.size_bytes() as usize;
+        let (count, segment) = match descriptor {
+            EncryptedAttachment::Stream(stream) => {
+                let segment = u32::try_from(stream.segment_bytes).map_err(invalid)?;
+                (
+                    blob_aead::stream_segment_count(stream.size_bytes, segment).map_err(invalid)?,
+                    segment,
+                )
+            }
+            EncryptedAttachment::WholeFile(_) => (1, 0),
         };
-        let segment = u32::try_from(stream.segment_bytes).map_err(invalid)?;
-        let count = blob_aead::stream_segment_count(stream.size_bytes, segment).map_err(invalid)?;
-        let size = stream.size_bytes as usize;
         let total = size + count as usize * TAG_BYTES;
         reader.check_device(device)?;
         let mut response = device
@@ -550,32 +552,60 @@ impl ManagedDeviceRuntime {
             return Err(invalid("unexpected encrypted Blob response size or status"));
         }
         let mut plaintext = AttachmentWriter::new().await?;
-        let mut pending = Vec::with_capacity(total.min(segment as usize + TAG_BYTES));
-        let mut index = 0;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| BridgeError::Runtime("Blob download interrupted".into()))?
-        {
-            reader.check_device(device)?;
-            let mut remaining = &chunk[..];
-            while !remaining.is_empty() {
-                if index >= count {
+        if matches!(descriptor, EncryptedAttachment::WholeFile(_)) {
+            let mut bytes = Vec::with_capacity(total);
+            while let Some(chunk) = response.chunk().await.map_err(invalid)? {
+                reader.check_device(device)?;
+                if bytes.len().saturating_add(chunk.len()) > total {
                     return Err(invalid("extra encrypted attachment data"));
                 }
-                let needed = (size - plaintext.len()).min(segment as usize) + TAG_BYTES;
-                let take = remaining.len().min(needed - pending.len());
-                pending.extend_from_slice(&remaining[..take]);
-                remaining = &remaining[take..];
-                if pending.len() == needed {
-                    let piece = decoder.push_segment(index, &pending).map_err(invalid)?;
-                    plaintext.push(&piece).await?;
-                    pending.clear();
-                    index += 1;
+                bytes.extend_from_slice(&chunk);
+            }
+            let (mut clear, _) =
+                blob_aead::open_whole_file_attachment(&bytes, descriptor, &secret, &root_context)
+                    .map_err(invalid)?;
+            let result = plaintext.push(&clear).await;
+            clear.fill(0);
+            result?;
+        } else {
+            let mut decoder =
+                blob_aead::StreamDecryptor::new(descriptor, &secret, &resolver).map_err(invalid)?;
+            let mut pending = Vec::with_capacity(total.min(segment as usize + TAG_BYTES));
+            let mut index = 0;
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| BridgeError::Runtime("Blob download interrupted".into()))?
+            {
+                reader.check_device(device)?;
+                let mut remaining = &chunk[..];
+                while !remaining.is_empty() {
+                    if index >= count {
+                        return Err(invalid("extra encrypted attachment data"));
+                    }
+                    let needed = (size - plaintext.len()).min(segment as usize) + TAG_BYTES;
+                    let take = remaining.len().min(needed - pending.len());
+                    pending.extend_from_slice(&remaining[..take]);
+                    remaining = &remaining[take..];
+                    if pending.len() == needed {
+                        let piece = decoder.push_segment(index, &pending).map_err(invalid)?;
+                        plaintext.push(&piece).await?;
+                        pending.clear();
+                        index += 1;
+                    }
                 }
             }
+            decoder.finish().map_err(invalid)?;
         }
-        decoder.finish().map_err(invalid)?;
+        drop(secret);
+        let store = self.content_root_store(device)?;
+        let endpoint = arkret::EndpointId::Device {
+            device_id: device.device_id.clone(),
+        };
+        garth::mls::content_roots::ContentRootVault::new(&store, &device.actor_id, &endpoint)
+            .bind_authenticated_attachment(&context, descriptor.blob_ref())
+            .await
+            .map_err(invalid)?;
         read.full().map_err(invalid)?;
         reader.check_device(device)?;
         plaintext.finish().await

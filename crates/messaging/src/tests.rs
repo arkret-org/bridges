@@ -176,7 +176,22 @@ fn extraction_handles_composite_payloads() {
     let duplicate = content.parts[1].clone();
     content.parts.push(content.parts[0].clone());
     content.parts.push(duplicate);
-    let display = crate::content::display_parts(content).unwrap();
+    let actor = arkret::ActorId::account(arkret::AccountId::new(
+        serde_json::from_value(json!("ak:did_core:web:holder.example")).unwrap(),
+        serde_json::from_value(json!("ak:did_core:web:a.example")).unwrap(),
+    ));
+    let forwarded = arkret::ContentBlock::from_value(json!({
+        "kind":"ak.content.forwarded", "body":"summary",
+        "forwarded":{"forwarded_messages":[{
+            "claimed_sender_label":"Alice",
+            "snapshot_content":{"kind":"ak.content.text","body":"original"}
+        }]}
+    }))
+    .unwrap();
+    let snapshot = crate::content::display_parts(&forwarded, &actor).unwrap();
+    assert!(matches!(&snapshot[..], [crate::DisplayPart::Text(text)]
+        if text.contains(&actor.to_string()) && text.contains("unverified): Alice")));
+    let display = crate::content::display_parts(content, &actor).unwrap();
     assert!(matches!(
         &display[..],
         [
