@@ -26,7 +26,7 @@ pub(super) struct ManagedMlsState {
 #[serde(deny_unknown_fields)]
 struct ScopeInventory {
     scope: ScopeRef,
-    identity: Vec<u8>,
+    identity: zeroize::Zeroizing<Vec<u8>>,
     publications: Vec<Publication>,
 }
 
@@ -381,7 +381,7 @@ impl ManagedDeviceRuntime {
                     .entry(group.clone())
                     .or_insert_with(|| ScopeInventory {
                         scope: scope.clone(),
-                        identity: Vec::new(),
+                        identity: Default::default(),
                         publications: Vec::new(),
                     });
             scope_state.identity = private_identity;
@@ -543,7 +543,7 @@ pub(super) fn mark_welcome_package(
 pub(super) fn retain_scope_identity(
     record: &mut DeviceRecord,
     scope: &ScopeRef,
-    bytes: Vec<u8>,
+    bytes: zeroize::Zeroizing<Vec<u8>>,
 ) -> Result<()> {
     let state = record
         .mls

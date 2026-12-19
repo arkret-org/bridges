@@ -401,16 +401,24 @@ mod tests {
             first.idempotency_key.clone(),
         );
         let body_hash = Hash::new(arkret::canonical::canonical_digest(body)).unwrap();
-        assert!(matches!(
-            window.claim(&identity, &body_hash, binding.as_str()),
-            IdempotencyClaim::Fresh
-        ));
+        let IdempotencyClaim::Fresh(lease) = window.claim(&identity, &body_hash, binding.as_str())
+        else {
+            panic!("expected fresh claim")
+        };
         let outcome = AppletTransactionResponseBody::Accepted {
             committed_event_refs: Vec::new(),
             rejections: Vec::new(),
             retry_after_ms: None,
         };
-        assert!(window.complete(&identity, outcome.clone()));
+        arkret::TransactionIdempotencyStore::record(
+            &window,
+            lease,
+            &identity,
+            body_hash.as_str(),
+            binding.as_str(),
+            &outcome,
+        )
+        .unwrap();
         match window.claim(
             &identity,
             &body_hash,
