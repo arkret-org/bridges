@@ -155,9 +155,7 @@ admin 面默认回环绑定隔离,无请求级鉴权;若显式放宽 `admin_bind
 
 ## 外发结果核对
 
-已有数据库升级前，在对应后端的 `crates/messaging/migrations/<backend>/00000000000000_initial/up.sql`
-中只应用标有 `outbound delivery section` 的末段。服务启动会检查表是否可读。
-新数据库通过原有初始迁移建立全部结构。
+桥启动时通过初始迁移建立数据库结构，并检查发送意图表是否可读。
 
 向应用发送消息前，桥按频道和事件 ID 持久化发送意图。可通过
 `SELECT channel_key, event_id, created_at FROM unresolved_outbound_intents`

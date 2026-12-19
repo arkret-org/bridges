@@ -1,28 +1,3 @@
-CREATE TABLE IF NOT EXISTS transaction_idempotency (
-    operation_id VARCHAR(96) NOT NULL,
-    direction VARCHAR(32) NOT NULL,
-    source_id VARCHAR(191) NOT NULL,
-    destination_id VARCHAR(191) NOT NULL,
-    idempotency_key VARCHAR(191) NOT NULL,
-    body_hash TEXT NOT NULL,
-    delivery_authentication_record_digest TEXT NOT NULL,
-    status TEXT NOT NULL,
-    outcome TEXT,
-    expires_at BIGINT NOT NULL,
-    created_at BIGINT NOT NULL,
-    PRIMARY KEY (
-        operation_id,
-        direction,
-        source_id,
-        destination_id,
-        idempotency_key
-    ));
-
-CREATE TABLE IF NOT EXISTS event_dedup (
-    event_id VARCHAR(191) PRIMARY KEY,
-    fingerprint BIGINT NOT NULL,
-    expires_at BIGINT NOT NULL);
-
 CREATE TABLE IF NOT EXISTS authoring_journal (
     entry_key TEXT PRIMARY KEY,
     entry_value TEXT NOT NULL);
@@ -36,10 +11,6 @@ CREATE TABLE IF NOT EXISTS token_cache (
     token_value TEXT NOT NULL,
     expires_at BIGINT NOT NULL);
 
-CREATE INDEX IF NOT EXISTS transaction_idempotency_expires_at_idx
-    ON transaction_idempotency (expires_at);
-CREATE INDEX IF NOT EXISTS event_dedup_expires_at_idx
-    ON event_dedup (expires_at);
 CREATE INDEX IF NOT EXISTS webhook_replay_guard_expires_at_idx
     ON webhook_replay_guard (expires_at);
 CREATE INDEX IF NOT EXISTS token_cache_expires_at_idx

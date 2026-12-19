@@ -35,7 +35,6 @@ CREATE TABLE IF NOT EXISTS prepared_ghost_provisions (
     request_json TEXT NOT NULL,
     created_at BIGINT NOT NULL);
 
--- Existing installations can apply only the outbound delivery section below.
 CREATE TABLE IF NOT EXISTS outbound_intents (
     channel_key TEXT NOT NULL,
     event_id TEXT NOT NULL,

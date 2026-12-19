@@ -1285,7 +1285,7 @@ impl arkret::AppletHandler for BridgeAppletHandler {
             // adapter rather than re-spelled.
             service_id: project_did_to_core_id(&self.service_did)
                 .map_err(|error| WireError::Protocol(error.to_string()))?,
-            protocol_version: arkret::PROTOCOL_VERSION.to_owned(),
+            protocol_version: arkret_wire::ServiceProtocolVersion::V1,
         })
     }
 

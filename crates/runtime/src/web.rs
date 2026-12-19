@@ -337,12 +337,12 @@ struct InvalidateDidBindingsRequest {
 }
 
 /// The operator command surface for `identity/did-usage-and-verification.md`
-/// Â§5.6: rotation, deactivation, witness fork and explicit revocation MUST
+/// §5.6: rotation, deactivation, witness fork and explicit revocation MUST
 /// invalidate the affected bindings. A bridge holds no resolver and receives no
 /// rotation notifications, so the runtime trigger for that obligation is the
 /// operator invoking this endpoint (see the README section on DID binding invalidation).
 ///
-/// Protection model: identical to `/health` and `/metrics` â€” the admin plane
+/// Protection model: identical to `/health` and `/metrics` — the admin plane
 /// binds loopback by default (BRG-06-004) and carries no request-level
 /// authentication of its own. An operator who widens `admin_bind` is expected
 /// to gate the whole plane at the network / reverse-proxy layer.
@@ -395,7 +395,7 @@ async fn admin_invalidate_did_bindings(req: &mut Request, depot: &mut Depot, res
         );
         return;
     }
-    // Â§5.6 `for_did` coarse sweep, scoped to this bridge's trust domain. Zero
+    // §5.6 `for_did` coarse sweep, scoped to this bridge's trust domain. Zero
     // dropped acceptances is still a success: the sweep is idempotent, and an
     // operator retrying a revocation must not read the retry as a failure.
     let invalidated = state.did_authority.invalidate_did(&did);
@@ -419,7 +419,7 @@ struct AppletWebState {
     edge: Arc<crate::ArkretEdge>,
     handler: Arc<BridgeAppletHandler>,
     config: Arc<Config>,
-    /// Inbound DID authority adapter. Handlers may reach its Â§4 entry points;
+    /// Inbound DID authority adapter. Handlers may reach its §4 entry points;
     /// nothing can reach the resolver it wraps.
     did_authority: Arc<DidAuthority>,
 }
@@ -1303,7 +1303,7 @@ fn verify_http_applet_request_with_scenario(
     }
 
     // The HTTP Message Signature is authenticated against the accepted
-    // **source service** binding â€” the only purpose a bridge accepts. The
+    // **source service** binding — the only purpose a bridge accepts. The
     // binding came from configuration at startup, so this is a pure in-memory
     // lookup, and a method with no acceptance fails closed instead of
     // triggering one.
@@ -1656,7 +1656,7 @@ mod tests {
     }
 
     // ========================================================================
-    // The operator invalidation endpoint is a real runtime trigger for Â§5.6.
+    // The operator invalidation endpoint is a real runtime trigger for §5.6.
     // These go through the mounted route and HTTP body parsing, not the
     // `invalidate_did` method in isolation.
     // ========================================================================

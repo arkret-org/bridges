@@ -51,7 +51,6 @@ mod config;
 pub mod did_binding;
 mod error;
 mod file_authoring_store;
-pub mod idempotency;
 pub mod logging;
 #[cfg(feature = "managed-authoring")]
 pub mod managed_actor_authoring;
@@ -64,6 +63,7 @@ pub mod managed_device;
 pub mod manager_archive;
 pub mod queue;
 mod realm_governance;
+mod replay_guard;
 mod service_identity;
 pub mod telemetry;
 
@@ -91,11 +91,11 @@ pub use config::{
     WebhookRateLimitConfig,
 };
 #[cfg(feature = "db")]
-pub use db::{DbEventDedupStore, DbReplayGuardStore, DbTokenStore, DbTransactionIdempotencyStore};
+pub use db::{DbReplayGuardStore, DbTokenStore};
 pub use error::{BridgeError, Result, redact_sensitive_url_values};
 pub use file_authoring_store::FileAuthoringStore;
-pub use idempotency::{DedupVerdict, EventDedupStore, ReplayGuardStore, ReplayGuardVerdict};
 pub use managed_authoring::{PreparedGhost, PreparedManagedActor};
+pub use replay_guard::{ReplayGuardStore, ReplayGuardVerdict};
 #[cfg(feature = "web")]
 pub use salvo;
 pub use telemetry::increment_counter;

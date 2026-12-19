@@ -11,8 +11,6 @@ use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use arkret::{IdempotencyIdentity, TransactionClaim, TransactionIdempotencyStore};
-use arkret_models_applet::AppletTransactionResponseBody;
 use diesel::prelude::*;
 use diesel_async::SimpleAsyncConnection;
 #[cfg(feature = "sqlite")]
@@ -27,13 +25,9 @@ use horme::{OptionalExtension, RunQueryDsl};
 use crate::cache::{PersistedToken, TokenStore};
 use crate::config::DatabaseConfig;
 use crate::error::{BridgeError, Result};
-use crate::idempotency::{
-    DedupVerdict, EventDedupStore, IDEMPOTENCY_TTL_SECS, ReplayGuardStore, ReplayGuardVerdict,
-};
+use crate::replay_guard::{ReplayGuardStore, ReplayGuardVerdict};
 
-/// Embedded migrations for the runtime-owned tables (`transaction_idempotency`,
-/// `event_dedup`, `authoring_journal`). The SQL uses the common subset supported by
-/// SQLite and PostgreSQL, so every backend embeds the same migration.
+/// Runtime journal, webhook replay keys and vendor tokens for both SQL backends.
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 /// Synchronous backend used for migrations and wrapped async execution.
@@ -166,32 +160,14 @@ impl DatabaseManager {
             let mut db = self.queries();
             let now = now_ts();
             db.transaction(async |conn| {
-                let mut deleted = 0;
-                deleted += diesel::delete(
-                    idempotency_schema::transaction_idempotency::table
-                        .filter(idempotency_schema::transaction_idempotency::expires_at.le(now))
-                        .filter(
-                            idempotency_schema::transaction_idempotency::status
-                                .eq(STATUS_COMPLETED),
-                        ),
+                let mut deleted = diesel::delete(
+                    schema::webhook_replay_guard::table
+                        .filter(schema::webhook_replay_guard::expires_at.le(now)),
                 )
                 .execute(conn)
                 .await?;
                 deleted += diesel::delete(
-                    idempotency_schema::event_dedup::table
-                        .filter(idempotency_schema::event_dedup::expires_at.le(now)),
-                )
-                .execute(conn)
-                .await?;
-                deleted += diesel::delete(
-                    idempotency_schema::webhook_replay_guard::table
-                        .filter(idempotency_schema::webhook_replay_guard::expires_at.le(now)),
-                )
-                .execute(conn)
-                .await?;
-                deleted += diesel::delete(
-                    idempotency_schema::token_cache::table
-                        .filter(idempotency_schema::token_cache::expires_at.le(now)),
+                    schema::token_cache::table.filter(schema::token_cache::expires_at.le(now)),
                 )
                 .execute(conn)
                 .await?;
@@ -283,47 +259,7 @@ fn normalize_url(url: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Durable idempotency / dedup stores (applet-integration §7.3 / §13 MUST:
-// persist transaction ids for idempotency and deduplicate external events).
-// These replace the former process-local caches so restarts and TTL expiry no
-// longer turn server retries into duplicate deliveries.
-// ---------------------------------------------------------------------------
-
-mod idempotency_schema {
-    diesel::table! {
-        /// Transaction-level idempotency records, keyed by
-        /// `(operation_id, direction, source_id, destination_id, Idempotency-Key)`.
-        transaction_idempotency (
-            operation_id,
-            direction,
-            source_id,
-            destination_id,
-            idempotency_key
-        ) {
-            operation_id -> Text,
-            direction -> Text,
-            source_id -> Text,
-            destination_id -> Text,
-            idempotency_key -> Text,
-            body_hash -> Text,
-            delivery_authentication_record_digest -> Text,
-            status -> Text,
-            outcome -> Nullable<Text>,
-            expires_at -> BigInt,
-            created_at -> BigInt,
-        }
-    }
-
-    diesel::table! {
-        /// Single-event dedup window: `event_id -> canonical fingerprint`.
-        event_dedup (event_id) {
-            event_id -> Text,
-            fingerprint -> BigInt,
-            expires_at -> BigInt,
-        }
-    }
-
+mod schema {
     diesel::table! {
         /// Public-webhook replay guard window (bridge contract G-4): one row per
         /// accepted replay key, TTL-cleaned via `expires_at`.
@@ -349,275 +285,6 @@ fn now_ts() -> i64 {
     arkret_canonical::Timestamp::now().as_second()
 }
 
-const STATUS_PENDING: &str = "pending";
-const STATUS_COMPLETED: &str = "completed";
-
-/// Diesel-backed [`TransactionIdempotencyStore`]: persists the channel-specific
-/// replay identity plus `(body_hash, delivery_authentication_record_digest, outcome)` so
-/// transaction
-/// idempotency survives restarts (applet-integration §13 MUST).
-pub struct DbTransactionIdempotencyStore {
-    db: Arc<DatabaseManager>,
-}
-
-impl DbTransactionIdempotencyStore {
-    /// Build the store, running its migration (idempotent; shared with
-    /// [`DbEventDedupStore`]).
-    pub fn new(db: Arc<DatabaseManager>) -> Result<Self> {
-        db.run_migrations(MIGRATIONS)?;
-        Ok(Self { db })
-    }
-}
-
-#[derive(Queryable)]
-struct TransactionIdempotencyRow {
-    body_hash: String,
-    delivery_authentication_record_digest: String,
-    status: String,
-    outcome: Option<String>,
-}
-
-impl TransactionIdempotencyStore<AppletTransactionResponseBody> for DbTransactionIdempotencyStore {
-    type Error = BridgeError;
-
-    fn claim(
-        &self,
-        replay: &IdempotencyIdentity,
-        hash: &str,
-        delivery_authentication_record_digest: &str,
-    ) -> Result<TransactionClaim<AppletTransactionResponseBody>> {
-        self.db.block_on(async {
-            use idempotency_schema::transaction_idempotency::dsl;
-
-            let mut conn = self.db.queries();
-            let now = now_ts();
-            // Two attempts: a lost insert race re-reads the winner's row once.
-            for _ in 0..2 {
-                let row = dsl::transaction_idempotency
-                    .filter(dsl::operation_id.eq(&replay.operation_id))
-                    .filter(dsl::direction.eq(replay.direction.as_str()))
-                    .filter(dsl::source_id.eq(replay.source_id.as_str()))
-                    .filter(dsl::destination_id.eq(replay.destination_id.as_str()))
-                    .filter(dsl::idempotency_key.eq(&replay.idempotency_key))
-                    .select((
-                        dsl::body_hash,
-                        dsl::delivery_authentication_record_digest,
-                        dsl::status,
-                        dsl::outcome,
-                    ))
-                    .first::<TransactionIdempotencyRow>(&mut conn)
-                    .await
-                    .optional()?;
-                match row {
-                    Some(row)
-                        if row.body_hash != hash
-                            || row.delivery_authentication_record_digest
-                                != delivery_authentication_record_digest =>
-                    {
-                        return Ok(TransactionClaim::Conflict);
-                    }
-                    Some(row) if row.status == STATUS_COMPLETED => {
-                        let outcome = row.outcome.ok_or_else(|| {
-                            BridgeError::Database(
-                                "completed idempotency record has no outcome".into(),
-                            )
-                        })?;
-                        let response: AppletTransactionResponseBody =
-                            serde_json::from_str(&outcome).map_err(|err| {
-                                BridgeError::Database(format!(
-                                    "recorded transaction outcome is unreadable: {err}"
-                                ))
-                            })?;
-                        return Ok(TransactionClaim::Duplicate(response));
-                    }
-                    Some(_) => {
-                        // An expired lease does not establish that external effects failed.
-                        // Recovery must reconcile the exact transaction before release or record.
-                        return Ok(TransactionClaim::Pending);
-                    }
-                    None => {
-                        let inserted = diesel::insert_into(dsl::transaction_idempotency)
-                            .values((
-                                dsl::operation_id.eq(&replay.operation_id),
-                                dsl::direction.eq(replay.direction.as_str()),
-                                dsl::source_id.eq(replay.source_id.as_str()),
-                                dsl::destination_id.eq(replay.destination_id.as_str()),
-                                dsl::idempotency_key.eq(&replay.idempotency_key),
-                                dsl::body_hash.eq(hash),
-                                dsl::delivery_authentication_record_digest
-                                    .eq(delivery_authentication_record_digest),
-                                dsl::status.eq(STATUS_PENDING),
-                                dsl::outcome.eq(None::<String>),
-                                dsl::created_at.eq(now),
-                                dsl::expires_at.eq(now + IDEMPOTENCY_TTL_SECS),
-                            ))
-                            .execute(&mut conn)
-                            .await;
-                        match inserted {
-                            Ok(_) => return Ok(TransactionClaim::Claimed),
-                            Err(horme::Error::Query(diesel::result::Error::DatabaseError(
-                                diesel::result::DatabaseErrorKind::UniqueViolation,
-                                _,
-                            ))) => continue,
-                            Err(err) => return Err(err.into()),
-                        }
-                    }
-                }
-            }
-            // Lost the insert race twice in a row; let the server retry.
-            Ok(TransactionClaim::Pending)
-        })
-    }
-
-    fn record(
-        &self,
-        replay: &IdempotencyIdentity,
-        hash: &str,
-        delivery_authentication_record_digest: &str,
-        response: &AppletTransactionResponseBody,
-    ) -> Result<()> {
-        self.db.block_on(async {
-            use idempotency_schema::transaction_idempotency::dsl;
-
-            let outcome = serde_json::to_string(response)
-                .map_err(|err| BridgeError::Database(format!("serialize outcome: {err}")))?;
-            let mut conn = self.db.queries();
-            let updated = diesel::update(
-                dsl::transaction_idempotency
-                    .filter(dsl::operation_id.eq(&replay.operation_id))
-                    .filter(dsl::direction.eq(replay.direction.as_str()))
-                    .filter(dsl::source_id.eq(replay.source_id.as_str()))
-                    .filter(dsl::destination_id.eq(replay.destination_id.as_str()))
-                    .filter(dsl::idempotency_key.eq(&replay.idempotency_key))
-                    .filter(dsl::body_hash.eq(hash))
-                    .filter(
-                        dsl::delivery_authentication_record_digest
-                            .eq(delivery_authentication_record_digest),
-                    )
-                    .filter(dsl::status.eq(STATUS_PENDING)),
-            )
-            .set((
-                dsl::status.eq(STATUS_COMPLETED),
-                dsl::outcome.eq(Some(outcome)),
-                dsl::expires_at.eq(now_ts() + IDEMPOTENCY_TTL_SECS),
-            ))
-            .execute(&mut conn)
-            .await?;
-            if updated != 1 {
-                return Err(BridgeError::Database(
-                    "idempotency outcome did not update the exact pending claim".to_owned(),
-                ));
-            }
-            Ok(())
-        })
-    }
-
-    fn release(
-        &self,
-        replay: &IdempotencyIdentity,
-        hash: &str,
-        delivery_authentication_record_digest: &str,
-    ) -> Result<()> {
-        self.db.block_on(async {
-            use idempotency_schema::transaction_idempotency::dsl;
-
-            let mut conn = self.db.queries();
-            diesel::delete(
-                dsl::transaction_idempotency
-                    .filter(dsl::operation_id.eq(&replay.operation_id))
-                    .filter(dsl::direction.eq(replay.direction.as_str()))
-                    .filter(dsl::source_id.eq(replay.source_id.as_str()))
-                    .filter(dsl::destination_id.eq(replay.destination_id.as_str()))
-                    .filter(dsl::idempotency_key.eq(&replay.idempotency_key))
-                    .filter(dsl::body_hash.eq(hash))
-                    .filter(
-                        dsl::delivery_authentication_record_digest
-                            .eq(delivery_authentication_record_digest),
-                    )
-                    .filter(dsl::status.eq(STATUS_PENDING)),
-            )
-            .execute(&mut conn)
-            .await?;
-            Ok(())
-        })
-    }
-}
-
-/// Diesel-backed [`EventDedupStore`]: persists `event_id -> fingerprint` so
-/// single-event dedup (applet-integration §7.3) survives restarts and is not
-/// bounded by an in-memory window.
-pub struct DbEventDedupStore {
-    db: Arc<DatabaseManager>,
-}
-
-impl DbEventDedupStore {
-    /// Build the store, running its migration (idempotent; shared with
-    /// [`DbTransactionIdempotencyStore`]).
-    pub fn new(db: Arc<DatabaseManager>) -> Result<Self> {
-        db.run_migrations(MIGRATIONS)?;
-        Ok(Self { db })
-    }
-}
-
-impl EventDedupStore for DbEventDedupStore {
-    fn check_and_record(&self, event_id: &str, fingerprint: i64) -> Result<DedupVerdict> {
-        self.db.block_on(async {
-            use idempotency_schema::event_dedup::dsl;
-
-            let mut conn = self.db.queries();
-            let now = now_ts();
-            for _ in 0..2 {
-                let seen = dsl::event_dedup
-                    .filter(dsl::event_id.eq(event_id))
-                    .select(dsl::fingerprint)
-                    .first::<i64>(&mut conn)
-                    .await
-                    .optional()?;
-                match seen {
-                    Some(prev) if prev == fingerprint => {
-                        return Ok(DedupVerdict::DuplicateSameContent);
-                    }
-                    Some(_) => return Ok(DedupVerdict::DuplicateConflict),
-                    None => {
-                        let inserted = diesel::insert_into(dsl::event_dedup)
-                            .values((
-                                dsl::event_id.eq(event_id),
-                                dsl::fingerprint.eq(fingerprint),
-                                dsl::expires_at.eq(now + IDEMPOTENCY_TTL_SECS),
-                            ))
-                            .execute(&mut conn)
-                            .await;
-                        match inserted {
-                            Ok(_) => return Ok(DedupVerdict::Fresh),
-                            Err(horme::Error::Query(diesel::result::Error::DatabaseError(
-                                diesel::result::DatabaseErrorKind::UniqueViolation,
-                                _,
-                            ))) => continue,
-                            Err(err) => return Err(err.into()),
-                        }
-                    }
-                }
-            }
-            // Lost the insert race twice: another writer recorded the id; treat the
-            // mismatch case conservatively as a same-content duplicate is wrong, so
-            // re-read once more and fall back to conflict on persistent absence.
-            let seen = {
-                use idempotency_schema::event_dedup::dsl;
-                dsl::event_dedup
-                    .filter(dsl::event_id.eq(event_id))
-                    .select(dsl::fingerprint)
-                    .first::<i64>(&mut conn)
-                    .await
-                    .optional()?
-            };
-            Ok(match seen {
-                Some(prev) if prev == fingerprint => DedupVerdict::DuplicateSameContent,
-                _ => DedupVerdict::DuplicateConflict,
-            })
-        })
-    }
-}
-
 /// Diesel-backed [`ReplayGuardStore`]: persists webhook replay keys so the
 /// bounded replay/dedupe guard (bridge contract G-4) survives restarts and is
 /// shared across horizontally scaled replicas.
@@ -638,7 +305,7 @@ impl DbReplayGuardStore {
 impl ReplayGuardStore for DbReplayGuardStore {
     fn contains(&self, key: &str) -> Result<bool> {
         self.db.block_on(async {
-            use idempotency_schema::webhook_replay_guard::dsl;
+            use schema::webhook_replay_guard::dsl;
 
             let mut conn = self.db.queries();
             let seen = dsl::webhook_replay_guard
@@ -654,7 +321,7 @@ impl ReplayGuardStore for DbReplayGuardStore {
 
     fn check_and_record(&self, key: &str, ttl_secs: i64) -> Result<ReplayGuardVerdict> {
         self.db.block_on(async {
-            use idempotency_schema::webhook_replay_guard::dsl;
+            use schema::webhook_replay_guard::dsl;
 
             let mut conn = self.db.queries();
             let now = now_ts();
@@ -684,7 +351,7 @@ impl ReplayGuardStore for DbReplayGuardStore {
 
     fn forget(&self, key: &str) -> Result<()> {
         self.db.block_on(async {
-            use idempotency_schema::webhook_replay_guard::dsl;
+            use schema::webhook_replay_guard::dsl;
 
             let mut conn = self.db.queries();
             diesel::delete(dsl::webhook_replay_guard.filter(dsl::replay_key.eq(key)))
@@ -715,7 +382,7 @@ impl DbTokenStore {
 impl TokenStore for DbTokenStore {
     fn load(&self, key: &str) -> Result<Option<PersistedToken>> {
         self.db.block_on(async {
-            use idempotency_schema::token_cache::dsl;
+            use schema::token_cache::dsl;
 
             let mut conn = self.db.queries();
             let row = dsl::token_cache
@@ -730,7 +397,7 @@ impl TokenStore for DbTokenStore {
 
     fn store(&self, key: &str, token: &str, expires_at: i64) -> Result<()> {
         self.db.block_on(async {
-            use idempotency_schema::token_cache::dsl;
+            use schema::token_cache::dsl;
 
             let mut conn = self.db.queries();
             conn.transaction(async |conn| {
@@ -755,8 +422,6 @@ impl TokenStore for DbTokenStore {
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
-    use arkret::IdempotencyDirection;
-
     use super::*;
 
     #[test]
@@ -802,148 +467,6 @@ mod tests {
             })
             .unwrap(),
         )
-    }
-
-    fn replay_key(idempotency_key: &str) -> IdempotencyIdentity {
-        replay_key_to("ak:did_core:webvh:bridge", idempotency_key)
-    }
-
-    fn replay_key_to(destination_id: &str, idempotency_key: &str) -> IdempotencyIdentity {
-        IdempotencyIdentity::applet_transaction(
-            IdempotencyDirection::NodeToApplet,
-            arkret::DidCoreId::new("ak:did_core:webvh:server").unwrap(),
-            arkret::DidCoreId::new(destination_id).unwrap(),
-            idempotency_key,
-        )
-    }
-
-    #[test]
-    fn db_idempotency_claim_record_replay() {
-        let store = DbTransactionIdempotencyStore::new(memory_db()).unwrap();
-        assert!(matches!(
-            store.claim(&replay_key("idem-1"), "hash-a", "anchor-a"),
-            Ok(TransactionClaim::Claimed)
-        ));
-        assert!(matches!(
-            store.claim(&replay_key("idem-1"), "hash-a", "anchor-a"),
-            Ok(TransactionClaim::Pending)
-        ));
-        assert!(matches!(
-            store.claim(&replay_key("idem-1"), "hash-b", "anchor-a"),
-            Ok(TransactionClaim::Conflict)
-        ));
-
-        let response = AppletTransactionResponseBody::Accepted {
-            committed_event_refs: Vec::new(),
-            rejections: Vec::new(),
-            retry_after_ms: None,
-        };
-        store
-            .record(&replay_key("idem-1"), "hash-a", "anchor-a", &response)
-            .unwrap();
-        match store.claim(&replay_key("idem-1"), "hash-a", "anchor-a") {
-            Ok(TransactionClaim::Duplicate(cached)) => assert_eq!(
-                cached.status(),
-                arkret_models_applet::AppletTransactionStatus::Accepted
-            ),
-            _ => panic!("expected duplicate replay"),
-        }
-    }
-
-    #[test]
-    fn db_idempotency_record_requires_the_exact_pending_claim() {
-        let store = DbTransactionIdempotencyStore::new(memory_db()).unwrap();
-        let response = AppletTransactionResponseBody::Accepted {
-            committed_event_refs: Vec::new(),
-            rejections: Vec::new(),
-            retry_after_ms: None,
-        };
-        assert!(
-            store
-                .record(&replay_key("missing"), "hash-a", "anchor-a", &response)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn db_idempotency_stale_pending_requires_reconciliation() {
-        use idempotency_schema::transaction_idempotency::dsl;
-
-        let db = memory_db();
-        let store = DbTransactionIdempotencyStore::new(db.clone()).unwrap();
-        let replay = replay_key("crash-after-cas");
-        assert!(matches!(
-            store.claim(&replay, "hash-a", "anchor-a"),
-            Ok(TransactionClaim::Claimed)
-        ));
-        db.block_on(async {
-            let mut conn = db.queries();
-            diesel::update(
-                dsl::transaction_idempotency
-                    .filter(dsl::operation_id.eq(&replay.operation_id))
-                    .filter(dsl::idempotency_key.eq(&replay.idempotency_key)),
-            )
-            .set((
-                dsl::created_at.eq(now_ts() - IDEMPOTENCY_TTL_SECS - 1),
-                dsl::expires_at.eq(now_ts() - 1),
-            ))
-            .execute(&mut conn)
-            .await
-            .unwrap();
-            drop(conn);
-        });
-
-        assert!(matches!(
-            store.claim(&replay, "hash-a", "anchor-a"),
-            Ok(TransactionClaim::Pending)
-        ));
-        assert!(matches!(
-            store.claim(&replay, "hash-b", "anchor-a"),
-            Ok(TransactionClaim::Conflict)
-        ));
-        // A verified no-effect reconciliation can explicitly release the claim.
-        store.release(&replay, "hash-a", "anchor-a").unwrap();
-        assert!(matches!(
-            store.claim(&replay, "hash-a", "anchor-a"),
-            Ok(TransactionClaim::Claimed)
-        ));
-    }
-
-    #[test]
-    fn db_idempotency_release_allows_retry() {
-        let store = DbTransactionIdempotencyStore::new(memory_db()).unwrap();
-        assert!(matches!(
-            store.claim(&replay_key("idem-2"), "hash-a", "anchor-a"),
-            Ok(TransactionClaim::Claimed)
-        ));
-        store
-            .release(&replay_key("idem-2"), "hash-a", "anchor-a")
-            .unwrap();
-        assert!(matches!(
-            store.claim(&replay_key("idem-2"), "hash-a", "anchor-a"),
-            Ok(TransactionClaim::Claimed)
-        ));
-    }
-
-    #[test]
-    fn db_idempotency_binds_replay_to_anchor_and_destination() {
-        let store = DbTransactionIdempotencyStore::new(memory_db()).unwrap();
-        assert!(matches!(
-            store.claim(&replay_key("idem-3"), "hash-a", "anchor-a"),
-            Ok(TransactionClaim::Claimed)
-        ));
-        assert!(matches!(
-            store.claim(&replay_key("idem-3"), "hash-a", "anchor-b"),
-            Ok(TransactionClaim::Conflict)
-        ));
-        assert!(matches!(
-            store.claim(
-                &replay_key_to("ak:did_core:webvh:otherbridge", "idem-3"),
-                "hash-a",
-                "anchor-b"
-            ),
-            Ok(TransactionClaim::Claimed)
-        ));
     }
 
     #[test]
@@ -995,26 +518,5 @@ mod tests {
         let token = store.load("wechat_access_token").unwrap().unwrap();
         assert_eq!(token.value, "tok-2");
         assert_eq!(token.expires_at, 200);
-    }
-
-    #[test]
-    fn db_event_dedup_verdicts() {
-        let store = DbEventDedupStore::new(memory_db()).unwrap();
-        assert!(matches!(
-            store.check_and_record("ev1", 100),
-            Ok(DedupVerdict::Fresh)
-        ));
-        assert!(matches!(
-            store.check_and_record("ev1", 100),
-            Ok(DedupVerdict::DuplicateSameContent)
-        ));
-        assert!(matches!(
-            store.check_and_record("ev1", 200),
-            Ok(DedupVerdict::DuplicateConflict)
-        ));
-        assert!(matches!(
-            store.check_and_record("ev2", 100),
-            Ok(DedupVerdict::Fresh)
-        ));
     }
 }
