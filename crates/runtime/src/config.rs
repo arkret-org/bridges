@@ -39,9 +39,7 @@ pub struct BridgeConfig {
     /// The bridge identifier (e.g. `discord`), used for applet_id / namespace
     /// prefixes.
     pub bridge_id: String,
-    /// Optional upstream tenant/workspace/team identifier. When omitted, the
-    /// bridge's Arkret service DID is used as the tenant boundary for external
-    /// event deduplication.
+    /// Stable upstream instance identifier. Required by messaging adapters.
     #[serde(default)]
     pub tenant_id: Option<String>,
     /// Public webhook listen port. The webhook plane (`/webhooks/*`, plus the
@@ -167,8 +165,8 @@ pub struct ArkretConfig {
     /// The signing verification method id (the kid on the DID).
     #[serde(default = "default_kid")]
     pub verification_method_fragment: String,
-    /// The only arkret server DID accepted for server -> bridge transaction
-    /// pushes.
+    /// Bootstrap Station identity for outbound authoring. Inbound signed calls
+    /// use the locally accepted source keys and verified Realm governance.
     pub trusted_server_did: Did,
     /// Static DID verification-method public keys accepted for HTTP message
     /// signatures and event envelope proofs on transaction pushes.

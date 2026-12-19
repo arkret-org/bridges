@@ -180,11 +180,10 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
         if webhook::str_at(event, "/type") != Some("message") {
             continue;
         }
-        let channel = webhook::first_string_at(
-            event,
-            &["/source/groupId", "/source/roomId", "/source/userId"],
-        )
-        .unwrap_or_default();
+        let Some(channel) = line_channel(event) else {
+            tracing::warn!("Missing LINE source location");
+            continue;
+        };
         let Some(user) = webhook::non_empty_string_at(event, "/source/userId") else {
             tracing::warn!("LINE message has no attributable sender");
             continue;
@@ -204,6 +203,8 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
                 "line",
                 &state.replay,
                 InboundAppMessage {
+                    mentioned_users: Vec::new(),
+                    reply_to_id: None,
                     app_channel: channel,
                     app_user: user,
                     app_message_id: message_id.clone(),
@@ -250,14 +251,21 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
     }
 }
 
+fn line_channel(event: &Value) -> Option<String> {
+    let field = match webhook::str_at(event, "/source/type")? {
+        "group" => "/source/groupId",
+        "room" => "/source/roomId",
+        "user" => "/source/userId",
+        _ => return None,
+    };
+    webhook::non_empty_string_at(event, field)
+}
+
 fn line_unsend(event: &Value) -> Option<InboundAppChange> {
     if webhook::str_at(event, "/type") != Some("unsend") {
         return None;
     }
-    let channel = webhook::first_non_empty_string_at(
-        event,
-        &["/source/groupId", "/source/roomId", "/source/userId"],
-    )?;
+    let channel = line_channel(event)?;
     let user = webhook::non_empty_string_at(event, "/source/userId")?;
     Some(InboundAppChange {
         app_channel: channel,
@@ -282,6 +290,8 @@ async fn forward_line_media(
 ) -> Result<String> {
     let url = format!("https://api-data.line.me/v2/bot/message/{content_id}/content");
     let inbound = InboundAppMessage {
+        mentioned_users: Vec::new(),
+        reply_to_id: None,
         app_channel: channel.to_owned(),
         app_user: user.to_owned(),
         app_message_id: message_id.to_owned(),

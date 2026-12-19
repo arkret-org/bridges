@@ -131,35 +131,6 @@ impl AuthoringJournal {
         crate::run_blocking(move || load_operation(store.as_ref(), &scope, &operation)).await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn accepted_ghost(
-        &self,
-        query: &arkret_models_applet::AppletGhostLookupQuery,
-    ) -> Result<AuthoredEvent> {
-        let key = ghost_key(
-            &query.realm_id,
-            &query.protocol,
-            &query.instance_id,
-            &query.external_id,
-        )?;
-        let store = self.store.clone();
-        crate::run_blocking(move || {
-            let missing = || BridgeError::Database("accepted Ghost original unavailable".into());
-            let id: arkret::EventId =
-                serde_json::from_str(&store.load(&key)?.ok_or_else(missing)?)?;
-            let (scope, operation): (String, String) =
-                serde_json::from_str(&store.load(&event_key(&id))?.ok_or_else(missing)?)?;
-            let record = load_operation(store.as_ref(), &scope, &operation)?.ok_or_else(missing)?;
-            if record.committed.as_ref().map(|r| &r.event_id) != Some(&id)
-                || !matches!(record.outcome, Some(StationAnswer::Applet(_)))
-            {
-                return Err(missing());
-            }
-            Ok(record.authored)
-        })
-        .await
-    }
-
     pub(crate) async fn operation_for_event(
         &self,
         event: &arkret::EventId,

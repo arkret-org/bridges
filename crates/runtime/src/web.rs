@@ -15,7 +15,8 @@ use arkret::identity::public_key_material_from_binding;
 use arkret::signatures::generated::http_signature_contract::HttpSignatureScenario;
 use arkret::signatures::http_signature::{
     HttpMessageVerificationError, SignaturePolicyError, SignatureVerificationPolicy,
-    parse_signature_input, public_key_from_bytes, verify_signed_http_message,
+    parse_signature_input, public_key_from_bytes, verify_signed_canonical_json_message,
+    verify_signed_http_message,
 };
 use arkret::{AppletHandler, DidCoreId, project_did_to_core_id};
 use arkret_models_applet::AppletTransactionRequestBody;
@@ -50,6 +51,31 @@ static PROMETHEUS_HANDLE: OnceLock<std::result::Result<PrometheusHandle, String>
 pub const MAX_APPLET_TRANSACTION_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SOURCE_SERVICE_ID_HEADER: &str = "source-service-id";
 const DESTINATION_SERVICE_ID_HEADER: &str = "destination-service-id";
+
+/// Only OperationBinding can provide the exact bytes authenticated with
+/// an accepted source key. Every Applet POST handler requires this proof.
+struct AuthenticatedAppletPost {
+    operation: &'static str,
+    bytes: Vec<u8>,
+}
+
+fn authenticated_body<'a>(
+    depot: &'a Depot,
+    res: &mut Response,
+    operation: &str,
+) -> Option<&'a [u8]> {
+    match depot.get_typed::<AuthenticatedAppletPost>() {
+        Ok(post) if post.operation == operation => Some(&post.bytes),
+        _ => {
+            unauthorized_code(
+                res,
+                "http_signature_required",
+                "missing authenticated Applet request",
+            );
+            None
+        }
+    }
+}
 
 /// Select the exact registered operation before its handler reads a body.
 pub(crate) struct OperationBinding(pub &'static str);
@@ -91,7 +117,7 @@ impl Handler for OperationBinding {
                 .payload_with_max_size(MAX_APPLET_TRANSACTION_BODY_BYTES)
                 .await
             {
-                Ok(bytes) => bytes,
+                Ok(bytes) => bytes.clone(),
                 Err(salvo::http::ParseError::PayloadTooLarge) => {
                     applet_error(
                         res,
@@ -108,6 +134,60 @@ impl Handler for OperationBinding {
                     return;
                 }
             };
+            // No business decode, retained-state lookup or governance discovery
+            // before local source authentication. Realm checks follow separately.
+            let (config, authority, command) = match self.0 {
+                ServiceOperationId::EDGE_APPLET_ACTOR_READ_RESOLVE_V1 => {
+                    let Some(state) = applet_state(depot, res) else {
+                        ctrl.skip_rest();
+                        return;
+                    };
+                    (&state.config, &state.did_authority, false)
+                }
+                ServiceOperationId::EDGE_APPLET_TRANSACTION_COMMAND_SUBMIT_V1 => {
+                    if let Ok(state) = depot.get_typed::<CompletionWebState>() {
+                        (state.edge.config(), &state.did_authority, true)
+                    } else {
+                        let Some(state) = applet_state(depot, res) else {
+                            ctrl.skip_rest();
+                            return;
+                        };
+                        (&state.config, &state.did_authority, true)
+                    }
+                }
+                #[cfg(feature = "managed-authoring")]
+                ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1 => {
+                    let Ok(state) = depot.get_typed::<ConfigurationWebState>() else {
+                        internal_error(res, "managed Applet state is unavailable");
+                        ctrl.skip_rest();
+                        return;
+                    };
+                    (&state.config, &state.did_authority, true)
+                }
+                _ => {
+                    internal_error(res, "missing Applet POST authentication policy");
+                    ctrl.skip_rest();
+                    return;
+                }
+            };
+            if let Err(error) = verify_http_applet_request_with_scenario(
+                req,
+                &collect_headers(req),
+                &bytes,
+                config,
+                authority.bindings(),
+                None,
+                HttpSignatureScenario::ServiceToServiceV1,
+                if command {
+                    &["content-digest", "idempotency-key"]
+                } else {
+                    &["content-digest"]
+                },
+            ) {
+                unauthorized_code(res, error.code, error.message);
+                ctrl.skip_rest();
+                return;
+            }
             let limit =
                 if self.0 == ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1 {
                     Some(262_144)
@@ -117,7 +197,7 @@ impl Handler for OperationBinding {
             if let Err(error) = (arkret_wire::WireBodyClass::NonStreamingJsonOperation {
                 max_canonical_body_bytes: limit,
             })
-            .admit_canonical(bytes)
+            .admit_canonical(&bytes)
             {
                 let (status, code) = match error {
                     arkret_wire::WireError::BodyCanonicalBytesExceeded { .. }
@@ -130,6 +210,10 @@ impl Handler for OperationBinding {
                 ctrl.skip_rest();
                 return;
             }
+            depot.insert_typed(AuthenticatedAppletPost {
+                operation: self.0,
+                bytes: bytes.to_vec(),
+            });
         }
         ctrl.call_next(req, depot, res).await;
     }
@@ -157,8 +241,7 @@ pub async fn serve(
     // authenticating an inbound push costs zero network calls even on the very
     // first request, and an unconfigured key fails closed rather than
     // triggering a lookup.
-    let did_authority = Arc::new(DidAuthority::new(ctx.config.arkret.trust_domain.clone())?);
-    seed_source_service_bindings(&did_authority, &ctx.config)?;
+    let did_authority = local_source_authority(&ctx.config)?;
     let handler = Arc::new(BridgeAppletHandler::new(
         &ctx.edge,
         ctx.resolver(),
@@ -181,7 +264,9 @@ pub async fn serve(
     let mut admin_router = Router::new()
         .push(Router::with_path("health").get(health))
         .push(Router::with_path("metrics").get(metrics_endpoint))
-        .push(admin_did_bindings_router(AdminWebState { did_authority }))
+        .push(admin_did_bindings_router(AdminWebState {
+            did_authority: did_authority.clone(),
+        }))
         .push(applet);
     #[cfg(feature = "managed-authoring")]
     {
@@ -189,6 +274,7 @@ pub async fn serve(
             ctx.edge.clone(),
             ctx.actor_manager.clone(),
             true,
+            did_authority,
         )?);
     }
     #[cfg(not(feature = "managed-authoring"))]
@@ -428,6 +514,7 @@ struct AppletWebState {
 #[derive(Clone)]
 struct CompletionWebState {
     edge: Arc<crate::ArkretEdge>,
+    did_authority: Arc<DidAuthority>,
 }
 
 struct HttpSignatureReject {
@@ -488,7 +575,7 @@ fn applet_routes() -> Router {
                 .hoop(OperationBinding(
                     ServiceOperationId::EDGE_APPLET_THIRD_PARTY_LOCATION_READ_RESOLVE_V1,
                 ))
-                .get(applet_third_party_unsupported),
+                .get(applet_location),
         )
 }
 
@@ -567,7 +654,13 @@ pub(crate) fn managed_applet_router_with_bundles(
     let manager = Arc::new(
         crate::managed_actor_authoring::ManagedActorManagerService::open_deployment(edge.clone())?,
     );
-    managed_applet_router_with_manager_and_bundles(edge, manager, advertise_applet_bundle)
+    let authority = local_source_authority(edge.config())?;
+    managed_applet_router_with_manager_and_bundles(
+        edge,
+        manager,
+        advertise_applet_bundle,
+        authority,
+    )
 }
 
 #[cfg(feature = "managed-authoring")]
@@ -575,7 +668,8 @@ pub fn managed_applet_router_with_manager(
     edge: Arc<crate::ArkretEdge>,
     author: Arc<crate::managed_actor_authoring::ManagedActorManagerService>,
 ) -> Result<Router> {
-    managed_applet_router_with_manager_and_bundles(edge, author, false)
+    let authority = local_source_authority(edge.config())?;
+    managed_applet_router_with_manager_and_bundles(edge, author, false, authority)
 }
 
 #[cfg(feature = "managed-authoring")]
@@ -583,19 +677,18 @@ fn managed_applet_router_with_manager_and_bundles(
     edge: Arc<crate::ArkretEdge>,
     author: Arc<crate::managed_actor_authoring::ManagedActorManagerService>,
     advertise_applet_bundle: bool,
+    did_authority: Arc<DidAuthority>,
 ) -> Result<Router> {
     let description = service_description_router(&edge, advertise_applet_bundle)?;
     // A full host already registers transactions in applet_routes().
     let router = if advertise_applet_bundle {
         Router::new()
     } else {
-        Router::new().push(managed_completion_router(edge.clone())?)
+        Router::new().push(completion_router(edge.clone(), did_authority.clone()))
     };
     author.require_edge(&edge)?;
     let maintenance = author.start_maintenance()?;
     let config = edge.config().clone();
-    let did_authority = Arc::new(DidAuthority::new(config.arkret.trust_domain.clone())?);
-    seed_source_service_bindings(&did_authority, &config)?;
     let service = Arc::new(
         crate::applet_configuration::AppletConfigurationService::with_manager(
             edge,
@@ -608,14 +701,14 @@ fn managed_applet_router_with_manager_and_bundles(
         .push(author.router())
         .push(
             Router::with_path("_arkret/edge/applets/configurations/execute")
-                .hoop(OperationBinding(
-                    ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1,
-                ))
                 .hoop(affix_state::inject(ConfigurationWebState {
                     service,
                     config,
                     did_authority,
                 }))
+                .hoop(OperationBinding(
+                    ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1,
+                ))
                 .post(applet_configuration),
         ))
 }
@@ -642,8 +735,7 @@ pub fn managed_applet_host_router_with_manager(
     manager: Arc<crate::managed_actor_authoring::ManagedActorManagerService>,
 ) -> Result<Router> {
     let config = edge.config().clone();
-    let did_authority = Arc::new(DidAuthority::new(config.arkret.trust_domain.clone())?);
-    seed_source_service_bindings(&did_authority, &config)?;
+    let did_authority = local_source_authority(&config)?;
     let handler = Arc::new(BridgeAppletHandler::new(
         &edge,
         None,
@@ -654,6 +746,7 @@ pub fn managed_applet_host_router_with_manager(
             edge.clone(),
             manager,
             true,
+            did_authority.clone(),
         )?)
         .push(applet_router(AppletWebState {
             edge,
@@ -711,16 +804,26 @@ impl ManagedAppletHttpHost {
 /// Canonical historical completion receiver for an embedded Applet host.
 /// Uses the edge's durable custody store and current governance verification.
 pub fn managed_completion_router(edge: Arc<crate::ArkretEdge>) -> Result<Router> {
-    Ok(Router::with_path("_arkret/edge/applets/transactions")
+    let authority = local_source_authority(edge.config())?;
+    Ok(completion_router(edge, authority))
+}
+
+fn local_source_authority(config: &Config) -> Result<Arc<DidAuthority>> {
+    let authority = Arc::new(DidAuthority::new(config.arkret.trust_domain.clone())?);
+    seed_source_service_bindings(&authority, config)?;
+    Ok(authority)
+}
+
+fn completion_router(edge: Arc<crate::ArkretEdge>, did_authority: Arc<DidAuthority>) -> Router {
+    Router::with_path("_arkret/edge/applets/transactions")
+        .hoop(affix_state::inject(CompletionWebState {
+            edge,
+            did_authority,
+        }))
         .hoop(OperationBinding(
             ServiceOperationId::EDGE_APPLET_TRANSACTION_COMMAND_SUBMIT_V1,
         ))
-        .hoop(affix_state::inject(completion_state(edge)?))
-        .post(applet_transactions))
-}
-
-fn completion_state(edge: Arc<crate::ArkretEdge>) -> Result<CompletionWebState> {
-    Ok(CompletionWebState { edge })
+        .post(applet_transactions)
 }
 
 fn buffered_response(
@@ -751,34 +854,23 @@ async fn applet_configuration(req: &mut Request, depot: &mut Depot, res: &mut Re
         return;
     };
     let headers = collect_headers(req);
-    if header_value_from(&headers, "idempotency-key").is_none_or(|key| key.trim().is_empty()) {
-        bad_request(res, "Idempotency-Key header is required");
+    let Some(bytes) = authenticated_body(
+        depot,
+        res,
+        ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1,
+    ) else {
         return;
-    }
-    let bytes = match req
-        .payload_with_max_size(MAX_APPLET_TRANSACTION_BODY_BYTES)
-        .await
-    {
-        Ok(bytes) => bytes.to_vec(),
-        Err(salvo::http::ParseError::PayloadTooLarge) => {
-            applet_error(
-                res,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                "configuration exceeds its registered body limit",
-            );
-            return;
-        }
-        Err(error) => {
-            bad_request(res, error.to_string());
-            return;
-        }
     };
     let body: arkret_models_applet::AppletConfigurationExecutionRequestBody =
-        match serde_json::from_slice(&bytes) {
+        match serde_json::from_slice(bytes) {
             Ok(body) => body,
             Err(error) => {
-                bad_request(res, error.to_string());
+                applet_error(
+                    res,
+                    StatusCode::BAD_REQUEST,
+                    "param_invalid",
+                    error.to_string(),
+                );
                 return;
             }
         };
@@ -786,14 +878,20 @@ async fn applet_configuration(req: &mut Request, depot: &mut Depot, res: &mut Re
     let route = match service.verify_request(&body).await {
         Ok(route) => route,
         Err(error) => {
-            unauthorized(res, error.to_string());
+            tracing::warn!(%error, "configuration governance validation failed");
+            applet_error(
+                res,
+                StatusCode::FORBIDDEN,
+                "capability_denied",
+                "configuration governance validation failed",
+            );
             return;
         }
     };
     if let Err(error) = verify_http_applet_request_with_scenario(
         req,
         &headers,
-        &bytes,
+        bytes,
         &state.config,
         state.did_authority.bindings(),
         Some(&route),
@@ -805,7 +903,24 @@ async fn applet_configuration(req: &mut Request, depot: &mut Depot, res: &mut Re
     }
     match service.execute(&body).await {
         Ok(outcome) => res.render(Json(outcome)),
-        Err(error) => bad_request(res, error.to_string()),
+        Err(error) => {
+            tracing::warn!(%error,"configuration execution failed");
+            if error.is_retriable() {
+                applet_error(
+                    res,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "configuration temporarily unavailable",
+                );
+            } else {
+                applet_error(
+                    res,
+                    StatusCode::BAD_REQUEST,
+                    "param_invalid",
+                    "invalid configuration command",
+                );
+            }
+        }
     }
 }
 
@@ -827,16 +942,10 @@ async fn applet_ping(req: &mut Request, depot: &mut Depot, res: &mut Response) {
 }
 
 #[handler]
-async fn applet_describe(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+async fn applet_describe(depot: &mut Depot, res: &mut Response) {
     let Some(state) = applet_state(depot, res) else {
         return;
     };
-    if let Err(err) =
-        verify_http_applet_get_request(req, &state.config, state.did_authority.bindings())
-    {
-        unauthorized_code(res, err.code, err.message);
-        return;
-    }
     match state.handler.describe() {
         Ok(body) => res.render(Json(body)),
         Err(err) => internal_error(res, err.to_string()),
@@ -850,6 +959,7 @@ async fn applet_transactions(req: &mut Request, depot: &mut Depot, res: &mut Res
         Err(_) => match depot.get_typed::<AppletWebState>() {
             Ok(state) => CompletionWebState {
                 edge: state.edge.clone(),
+                did_authority: state.did_authority.clone(),
             },
             Err(_) => {
                 internal_error(res, "completion host is unavailable");
@@ -858,33 +968,18 @@ async fn applet_transactions(req: &mut Request, depot: &mut Depot, res: &mut Res
         },
     };
     let headers = collect_headers(req);
-    let body_bytes = match req.payload().await {
-        Ok(bytes) if bytes.len() <= MAX_APPLET_TRANSACTION_BODY_BYTES => bytes.to_vec(),
-        Ok(bytes) => {
-            record_applet_transaction("payload_too_large");
-            applet_error(
-                res,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                format!(
-                    "transaction body is {} bytes; limit is {MAX_APPLET_TRANSACTION_BODY_BYTES} bytes",
-                    bytes.len()
-                ),
-            );
-            return;
-        }
-        Err(err) => {
-            record_applet_transaction("bad_request");
-            bad_request(res, format!("failed to read request body: {err}"));
-            return;
-        }
+    let Some(body_bytes) = authenticated_body(
+        depot,
+        res,
+        ServiceOperationId::EDGE_APPLET_TRANSACTION_COMMAND_SUBMIT_V1,
+    ) else {
+        return;
     };
-
-    if let Err(error) = crate::precheck_applet_completion_envelope(&headers, &body_bytes) {
+    if let Err(error) = crate::precheck_applet_completion_envelope(&headers, body_bytes) {
         unauthorized_code(res, error.code, error.message);
         return;
     }
-    let value: Value = match serde_json::from_slice(&body_bytes) {
+    let value: Value = match serde_json::from_slice(body_bytes) {
         Ok(value) => value,
         Err(err) => {
             record_applet_transaction("bad_request");
@@ -934,7 +1029,7 @@ async fn applet_transactions(req: &mut Request, depot: &mut Depot, res: &mut Res
     };
     let verified_completion = match state
         .edge
-        .admit_managed_authoring_delivery(&request, &body_bytes, authoring)
+        .admit_managed_authoring_delivery(&request, body_bytes, authoring)
         .await
     {
         Ok(completion) => completion,
@@ -972,35 +1067,37 @@ async fn applet_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     let Some(state) = applet_state(depot, res) else {
         return;
     };
-    let bytes = match req
-        .payload_with_max_size(MAX_APPLET_TRANSACTION_BODY_BYTES)
-        .await
-    {
-        Ok(bytes) => bytes.to_vec(),
-        Err(error) => {
-            bad_request(res, error.to_string());
+    let Some(bytes) = authenticated_body(
+        depot,
+        res,
+        ServiceOperationId::EDGE_APPLET_ACTOR_READ_RESOLVE_V1,
+    ) else {
+        return;
+    };
+    let actor = match serde_json::from_slice::<arkret_models_applet::AppletActorResolveRequestBody>(
+        bytes,
+    ) {
+        Ok(body) => body.actor_id,
+        Err(_) => {
+            applet_error(
+                res,
+                StatusCode::BAD_REQUEST,
+                "param_invalid",
+                "complete canonical ActorId required",
+            );
             return;
         }
     };
-    let actor =
-        match serde_json::from_slice::<arkret_models_applet::AppletActorResolveRequestBody>(&bytes)
-        {
-            Ok(body) => body.actor_id,
-            Err(_) => {
-                applet_error(
-                    res,
-                    StatusCode::BAD_REQUEST,
-                    "param_invalid",
-                    "complete canonical ActorId required",
-                );
-                return;
-            }
-        };
     if actor.validate().is_err() || actor.as_realm_actor_id().is_none() {
-        bad_request(res, "complete Realm ActorId required");
+        applet_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            "param_invalid",
+            "complete Realm ActorId required",
+        );
         return;
     }
-    match managed_actor_view(req, state, &actor, &bytes).await {
+    match managed_actor_view(req, state, &actor, bytes).await {
         Ok(view) => res.render(Json(view)),
         Err(error) => {
             tracing::warn!(%error, "Managed actor lookup remains unavailable");
@@ -1099,12 +1196,29 @@ async fn applet_realm(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     let Some(state) = applet_state(depot, res) else {
         return;
     };
+    if let Err(err) =
+        verify_http_applet_get_request(req, &state.config, state.did_authority.bindings())
+    {
+        unauthorized_code(res, err.code, err.message);
+        return;
+    }
     let alias = req.param::<String>("realm_id_or_alias").unwrap_or_default();
     let handler = state.handler.clone();
     let key = alias.clone();
+    let result = run_blocking(move || handler.resolve_realm(&key).map_err(BridgeError::from)).await;
+    render_portal(req, res, state, result, &alias, false).await;
+}
+
+async fn render_portal(
+    req: &mut Request,
+    res: &mut Response,
+    state: &AppletWebState,
+    result: Result<arkret_models_applet::AppletRealmView>,
+    alias: &str,
+    location: bool,
+) {
     let result: Result<arkret_models_applet::AppletRealmView> = async {
-        let view =
-            run_blocking(move || handler.resolve_realm(&key).map_err(BridgeError::from)).await?;
+        let view = result?;
         let realm = view
             .realm_id
             .as_ref()
@@ -1117,15 +1231,14 @@ async fn applet_realm(req: &mut Request, depot: &mut Depot, res: &mut Response) 
             .realms
             .iter()
             .any(|claim| {
-                arkret_models_applet::namespace_pattern_matches(
-                    arkret_models_applet::AppletNamespaceDomain::Realms,
-                    &claim.pattern,
-                    &alias,
-                ) || arkret_models_applet::namespace_pattern_matches(
-                    arkret_models_applet::AppletNamespaceDomain::Realms,
-                    &claim.pattern,
-                    realm.as_str(),
-                )
+                let matches = |value: &str| {
+                    arkret_models_applet::namespace_pattern_matches(
+                        arkret_models_applet::AppletNamespaceDomain::Realms,
+                        &claim.pattern,
+                        value,
+                    )
+                };
+                matches(alias) || (!location && matches(realm.as_str()))
             })
         {
             return Err(BridgeError::App(
@@ -1169,12 +1282,12 @@ async fn applet_protocol(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let protocol = req.param::<String>("protocol").unwrap_or_default();
     match state.handler.resolve_protocol(&protocol) {
         Ok(body) => res.render(Json(body)),
-        Err(err) => internal_error(res, err.to_string()),
+        Err(_) => unsupported_feature(res, "external protocol is not served by this bridge"),
     }
 }
 
 #[handler]
-async fn applet_third_party_unsupported(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+async fn applet_location(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let Some(state) = applet_state(depot, res) else {
         return;
     };
@@ -1184,10 +1297,85 @@ async fn applet_third_party_unsupported(req: &mut Request, depot: &mut Depot, re
         unauthorized_code(res, err.code, err.message);
         return;
     }
-    unsupported_feature(
-        res,
-        "third-party location lookup is not implemented by this bridge",
-    );
+    let Some(query) = location_query(req) else {
+        applet_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            "param_invalid",
+            "invalid location selector",
+        );
+        return;
+    };
+    let handler = state.handler.clone();
+    let result = run_blocking(move || {
+        let Some(location) = handler.resolve_location(
+            &query.protocol,
+            query.instance_id.as_deref(),
+            &query.external_id,
+        )?
+        else {
+            return Ok(None);
+        };
+        let row = location.portal;
+        let Some(origin) = row.external_ref else {
+            return Ok(None);
+        };
+        if origin.protocol != query.protocol
+            || origin.external_id != query.external_id
+            || query
+                .instance_id
+                .is_some_and(|id| Some(id) != origin.instance_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            location.alias,
+            arkret_models_applet::AppletRealmView {
+                exists: true,
+                realm_id: Some(arkret::RealmId::new(row.realm_id)?),
+                title: row.title,
+                external_ref: Some(origin),
+            },
+        )))
+    })
+    .await;
+    match result {
+        Ok(Some((alias, view))) => render_portal(req, res, state, Ok(view), &alias, true).await,
+        Ok(None) => applet_error(res, StatusCode::NOT_FOUND, "not_found", "portal not found"),
+        Err(_) => internal_error(res, "portal lookup unavailable"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocationQuery {
+    protocol: String,
+    external_id: String,
+    instance_id: Option<String>,
+}
+
+fn location_query(req: &Request) -> Option<LocationQuery> {
+    let mut fields = serde_json::Map::new();
+    for (name, value) in url::form_urlencoded::parse(req.uri().query()?.as_bytes()) {
+        if value.is_empty()
+            || value.contains(char::REPLACEMENT_CHARACTER)
+            || fields
+                .insert(
+                    name.into_owned(),
+                    serde_json::Value::String(value.into_owned()),
+                )
+                .is_some()
+        {
+            return None;
+        }
+    }
+    let query: LocationQuery = serde_json::from_value(serde_json::Value::Object(fields)).ok()?;
+    let p = query.protocol.as_bytes();
+    (p.len() <= 64
+        && p.first()?.is_ascii_lowercase()
+        && p.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(c)))
+    .then_some(query)
 }
 
 fn applet_state<'a>(depot: &'a Depot, res: &mut Response) -> Option<&'a AppletWebState> {
@@ -1200,248 +1388,8 @@ fn applet_state<'a>(depot: &'a Depot, res: &mut Response) -> Option<&'a AppletWe
     }
 }
 
-fn verify_http_applet_get_request(
-    req: &Request,
-    config: &Config,
-    bindings: &AcceptedDidBindings,
-) -> std::result::Result<(), HttpSignatureReject> {
-    let headers = collect_headers(req);
-    verify_http_applet_request(req, &headers, &[], config, bindings, false, None).map(|_| ())
-}
-
-fn verify_http_applet_request(
-    req: &Request,
-    headers: &[(String, String)],
-    body: &[u8],
-    config: &Config,
-    bindings: &AcceptedDidBindings,
-    require_content_digest: bool,
-    realm_route: Option<&crate::realm_governance::RealmRoute>,
-) -> std::result::Result<(), HttpSignatureReject> {
-    verify_http_applet_request_with_scenario(
-        req,
-        headers,
-        body,
-        config,
-        bindings,
-        realm_route,
-        HttpSignatureScenario::ServiceToServiceV1,
-        if require_content_digest {
-            &["content-digest", "idempotency-key"]
-        } else {
-            &[]
-        },
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "HTTP verification binds the complete request bytes, scenario and accepted authority context."
-)]
-fn verify_http_applet_request_with_scenario(
-    req: &Request,
-    headers: &[(String, String)],
-    body: &[u8],
-    config: &Config,
-    bindings: &AcceptedDidBindings,
-    realm_route: Option<&crate::realm_governance::RealmRoute>,
-    scenario: HttpSignatureScenario,
-    additional_required: &[&str],
-) -> std::result::Result<(), HttpSignatureReject> {
-    let signature_input_header = header_value_from(headers, "signature-input")
-        .ok_or_else(|| http_signature_required("Signature-Input header is required"))?;
-    let signature_input = parse_signature_input(&signature_input_header)
-        .map_err(|err| http_signature_invalid(err.to_string()))?;
-    let now = arkret_canonical::Timestamp::now();
-    let now_unix_seconds = now.as_second();
-    let key_id_url = DidUrl::new(signature_input.key_id.clone()).map_err(|err| {
-        http_signature_invalid(format!(
-            "HTTP signature keyid `{}` is not a valid DID URL: {err}",
-            signature_input.key_id
-        ))
-    })?;
-    let signer_did = verification_method_did(&key_id_url).map_err(http_signature_invalid)?;
-    let signer_id =
-        project_did_to_core_id(&signer_did).map_err(|e| http_signature_invalid(e.to_string()))?;
-    let expected_source = realm_route
-        .map(|route| route.authority.current_service_id().clone())
-        .unwrap_or(
-            project_did_to_core_id(&config.arkret.trusted_server_did)
-                .map_err(|e| http_signature_invalid(e.to_string()))?,
-        );
-    if signer_id != expected_source {
-        return Err(http_signature_invalid(
-            "HTTP signature keyid is not owned by the trusted server DID",
-        ));
-    }
-
-    let origin = header_value_from(headers, SOURCE_SERVICE_ID_HEADER)
-        .ok_or_else(|| http_signature_invalid("Source-Service-ID header is required"))?;
-    let origin = DidCoreId::new(origin).map_err(|error| {
-        http_signature_invalid(format!(
-            "Source-Service-ID is not a valid service id: {error}"
-        ))
-    })?;
-    if origin != expected_source {
-        return Err(http_signature_invalid(
-            "HTTP source differs from verified governance",
-        ));
-    }
-
-    let destination = header_value_from(headers, DESTINATION_SERVICE_ID_HEADER)
-        .ok_or_else(|| http_signature_invalid("Destination-Service-ID header is required"))?;
-    let destination = DidCoreId::new(destination).map_err(|error| {
-        http_signature_invalid(format!(
-            "Destination-Service-ID is not a valid service id: {error}"
-        ))
-    })?;
-    let bridge_service_id =
-        project_did_to_core_id(&config.arkret.service_did).map_err(|error| {
-            http_signature_invalid(format!(
-                "configured bridge service DID cannot be projected: {error}"
-            ))
-        })?;
-    if destination != bridge_service_id {
-        return Err(http_signature_invalid(
-            "HTTP signature destination service id does not match this bridge",
-        ));
-    }
-
-    // The HTTP Message Signature is authenticated against the accepted
-    // **source service** binding — the only purpose a bridge accepts. The
-    // binding came from configuration at startup, so this is a pure in-memory
-    // lookup, and a method with no acceptance fails closed instead of
-    // triggering one.
-    let public_key_bytes = if let Some(route) = realm_route {
-        route
-            .station_key(&key_id_url, now)
-            .map_err(|e| http_signature_invalid(e.to_string()))?
-            .ed25519_bytes()
-            .map_err(|e| http_signature_invalid(e.to_string()))?
-    } else {
-        let accepted = bindings
-            .source_service(&signer_did, &key_id_url, now)
-            .map_err(|err| match err {
-                BindingLookupError::Missing => http_signature_invalid(format!(
-                    "verification method {key_id_url} is not trusted"
-                )),
-                BindingLookupError::NotUsable { .. } => http_signature_invalid(format!(
-                    "source service verification method {key_id_url} is no longer accepted: {err}"
-                )),
-            })?;
-        public_key_material_from_binding(&accepted, &key_id_url)
-            .map_err(|err| http_signature_invalid(err.to_string()))?
-            .ed25519_bytes()
-            .map_err(|err| http_signature_invalid(err.to_string()))?
-    };
-    let public_key = public_key_from_bytes(&public_key_bytes)
-        .map_err(|err| http_signature_invalid(err.to_string()))?;
-    let authority = request_authority(req, headers)?;
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|value| value.as_str().to_owned())
-        .unwrap_or_else(|| "/".to_owned());
-    let target_uri = request_target_uri(req, headers, &authority, &path);
-    let policy = SignatureVerificationPolicy::for_scenario(scenario, additional_required)
-        .map_err(|error| map_http_signature_error(HttpMessageVerificationError::Policy(error)))?;
-    let _ = verify_signed_http_message(
-        req.method().as_str(),
-        &target_uri,
-        &authority,
-        &path,
-        headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str())),
-        body,
-        &public_key,
-        &policy,
-        now_unix_seconds,
-    )
-    .map_err(map_http_signature_error)?;
-    Ok(())
-}
-
-fn seed_source_service_bindings(authority: &DidAuthority, config: &Config) -> Result<()> {
-    let now = arkret_canonical::Timestamp::now();
-    for method in &config.arkret.trusted_verification_methods {
-        // Normalize every accepted key form (raw / multibase / JWK) to the
-        // multibase representation a DID document publishes, so the pinned
-        // document is exactly what the SDK verifier expects to read back.
-        let key_bytes = method.public_key.ed25519_bytes().map_err(|err| {
-            BridgeError::Config(format!(
-                "arkret.trusted_verification_methods[] key for `{}` \
-                 is not a usable Ed25519 key: {err}",
-                method.verification_method,
-            ))
-        })?;
-        authority
-            .accept_configured_source_service_key(
-                &method.verification_method,
-                &arkret::ed25519_pubkey_to_did_key_multibase(&key_bytes),
-                now,
-            )
-            .map_err(BridgeError::Config)?;
-    }
-    Ok(())
-}
-
-fn collect_headers(req: &Request) -> Vec<(String, String)> {
-    req.headers()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_ascii_lowercase(), value.trim().to_owned()))
-        })
-        .collect()
-}
-
-fn header_value_from(headers: &[(String, String)], name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    let values: Vec<&str> = headers
-        .iter()
-        .filter(|(candidate, _)| candidate.eq_ignore_ascii_case(&lower))
-        .map(|(_, value)| value.trim())
-        .filter(|value| !value.trim().is_empty())
-        .collect();
-    if values.is_empty() {
-        None
-    } else {
-        Some(values.join(", "))
-    }
-}
-
-fn request_authority(
-    req: &Request,
-    headers: &[(String, String)],
-) -> std::result::Result<String, HttpSignatureReject> {
-    header_value_from(headers, "host")
-        .or_else(|| {
-            req.uri()
-                .authority()
-                .map(|authority| authority.as_str().to_owned())
-        })
-        .ok_or_else(|| http_signature_invalid("request authority/Host is required"))
-}
-
-fn request_target_uri(
-    req: &Request,
-    headers: &[(String, String)],
-    authority: &str,
-    path: &str,
-) -> String {
-    let uri = req.uri();
-    if uri.scheme().is_some() && uri.authority().is_some() {
-        return uri.to_string();
-    }
-    let scheme = header_value_from(headers, "x-forwarded-proto")
-        .and_then(|value| value.split(',').next().map(str::trim).map(str::to_owned))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "http".to_owned());
-    format!("{scheme}://{authority}{path}")
-}
+mod signatures;
+use signatures::*;
 
 /// Render the RFC 9457 Problem Details response with a registry error code. The protocol
 /// surface (`/_arkret/edge/applets/*`) is part of the universal failure surface
@@ -1476,50 +1424,8 @@ fn bad_request(res: &mut Response, message: impl Into<String>) {
     applet_error(res, StatusCode::BAD_REQUEST, "json_invalid", message);
 }
 
-fn unauthorized(res: &mut Response, message: impl Into<String>) {
-    applet_error(res, StatusCode::UNAUTHORIZED, "signature_invalid", message);
-}
-
 fn unauthorized_code(res: &mut Response, code: &'static str, message: impl Into<String>) {
     applet_error(res, StatusCode::UNAUTHORIZED, code, message);
-}
-
-fn http_signature_required(message: impl Into<String>) -> HttpSignatureReject {
-    HttpSignatureReject {
-        code: "http_signature_required",
-        message: message.into(),
-    }
-}
-
-fn http_signature_invalid(message: impl Into<String>) -> HttpSignatureReject {
-    HttpSignatureReject {
-        code: "http_signature_invalid",
-        message: message.into(),
-    }
-}
-
-fn signature_window_invalid(message: impl Into<String>) -> HttpSignatureReject {
-    HttpSignatureReject {
-        code: "signature_window_invalid",
-        message: message.into(),
-    }
-}
-
-fn map_http_signature_error(err: HttpMessageVerificationError) -> HttpSignatureReject {
-    let message = err.to_string();
-    match err {
-        HttpMessageVerificationError::MissingHeader(_) => http_signature_required(message),
-        HttpMessageVerificationError::Policy(
-            SignaturePolicyError::InvalidValidityWindow
-            | SignaturePolicyError::CreatedInFuture
-            | SignaturePolicyError::CreatedTooOld
-            | SignaturePolicyError::Expired,
-        ) => signature_window_invalid(message),
-        HttpMessageVerificationError::Policy(_)
-        | HttpMessageVerificationError::Signature(_)
-        | HttpMessageVerificationError::ContentEncodingNotAllowed
-        | HttpMessageVerificationError::NonCanonicalJson(_) => http_signature_invalid(message),
-    }
 }
 
 fn internal_error(res: &mut Response, message: impl Into<String>) {
@@ -1541,347 +1447,4 @@ fn unsupported_feature(res: &mut Response, message: impl Into<String>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use arkret::TrustDomainId;
-    use arkret::signatures::Ed25519PayloadSigner;
-    use arkret_canonical::Timestamp;
-
-    use super::*;
-
-    fn signer(seed: u8, actor: &Did, verification_method: &DidUrl) -> Ed25519PayloadSigner {
-        Ed25519PayloadSigner::from_did_key_seed(
-            [seed; 32],
-            actor.clone(),
-            verification_method.clone(),
-        )
-    }
-
-    fn public_key_bytes(seed: u8) -> [u8; 32] {
-        signer(seed, &actor_did(), &actor_verification_method())
-            .verifying_key()
-            .to_bytes()
-    }
-
-    fn trust_domain() -> TrustDomainId {
-        TrustDomainId::new("ak:trust_domain:bridge.example".to_owned()).expect("trust domain")
-    }
-
-    fn actor_did() -> Did {
-        Did::new("did:webvh:z6mkfixture:alice.example".to_owned()).expect("actor did")
-    }
-
-    fn actor_verification_method() -> DidUrl {
-        DidUrl::new(format!("{}#key-1", actor_did())).expect("did url")
-    }
-
-    fn server_did() -> Did {
-        Did::new("did:webvh:z6mkfixture:server.example".to_owned()).expect("server did")
-    }
-
-    fn server_verification_method() -> DidUrl {
-        DidUrl::new(format!("{}#tx-1", server_did())).expect("did url")
-    }
-
-    fn authority() -> DidAuthority {
-        DidAuthority::new(trust_domain()).expect("authority")
-    }
-
-    fn seed_source_service(authority: &DidAuthority, seed: u8, now: Timestamp) {
-        authority
-            .accept_configured_source_service_key(
-                &server_verification_method(),
-                &arkret::ed25519_pubkey_to_did_key_multibase(&public_key_bytes(seed)),
-                now,
-            )
-            .expect("source service binding");
-    }
-
-    // ========================================================================
-    // Event proofs are validated structurally, never resolved.
-    // ========================================================================
-
-    #[test]
-    fn the_configured_anchor_answers_the_http_signature_lookup() {
-        let authority = authority();
-        let now = arkret_canonical::Timestamp::now();
-        seed_source_service(&authority, 7, now);
-
-        let accepted = authority
-            .bindings()
-            .source_service(&server_did(), &server_verification_method(), now)
-            .expect("source service binding");
-        assert_eq!(
-            public_key_material_from_binding(&accepted, &server_verification_method())
-                .expect("material")
-                .ed25519_bytes()
-                .expect("bytes"),
-            public_key_bytes(7)
-        );
-    }
-
-    #[test]
-    fn an_unconfigured_verification_method_has_no_binding_to_fall_back_on() {
-        let authority = authority();
-        let now = arkret_canonical::Timestamp::now();
-        assert_eq!(
-            authority
-                .bindings()
-                .source_service(&actor_did(), &actor_verification_method(), now),
-            Err(BindingLookupError::Missing)
-        );
-        assert!(
-            authority
-                .service_verification_method(&actor_verification_method(), now)
-                .is_err(),
-            "a bridge has no resolver to reach for an unconfigured method"
-        );
-    }
-
-    #[test]
-    fn rotating_the_source_service_key_replaces_the_http_signature_material() {
-        let authority = authority();
-        let now = arkret_canonical::Timestamp::now();
-
-        seed_source_service(&authority, 7, now);
-        // Operator rotates the configured anchor.
-        seed_source_service(&authority, 8, now);
-
-        let after = authority
-            .bindings()
-            .source_service(&server_did(), &server_verification_method(), now)
-            .expect("binding");
-        assert_eq!(
-            public_key_material_from_binding(&after, &server_verification_method())
-                .expect("material")
-                .ed25519_bytes()
-                .expect("bytes"),
-            public_key_bytes(8),
-            "the rotated key must replace, not shadow, the previous one"
-        );
-    }
-
-    // ========================================================================
-    // The operator invalidation endpoint is a real runtime trigger for §5.6.
-    // These go through the mounted route and HTTP body parsing, not the
-    // `invalidate_did` method in isolation.
-    // ========================================================================
-
-    use salvo::test::{ResponseExt, TestClient};
-
-    #[tokio::test]
-    async fn removed_applet_paths_do_not_select_or_dispatch() {
-        let service = salvo::Service::new(applet_routes());
-        for path in [
-            "third-party/users",
-            "third_party/users",
-            "third_party/locations",
-        ] {
-            let response = TestClient::get(format!(
-                "https://applet.example/_arkret/edge/applets/{path}"
-            ))
-            .send(&service)
-            .await;
-            assert_eq!(response.status_code, Some(StatusCode::NOT_FOUND), "{path}");
-        }
-    }
-
-    const INVALIDATE_URL: &str = "http://127.0.0.1/admin/did-bindings/invalidate";
-
-    fn admin_service(authority: Arc<DidAuthority>) -> salvo::Service {
-        salvo::Service::new(Router::new().push(admin_did_bindings_router(AdminWebState {
-            did_authority: authority,
-        })))
-    }
-
-    #[tokio::test]
-    async fn the_admin_endpoint_invalidates_the_accepted_binding() {
-        let authority = Arc::new(authority());
-        let now = arkret_canonical::Timestamp::now();
-        seed_source_service(&authority, 7, now);
-        assert!(
-            authority
-                .bindings()
-                .source_service(&server_did(), &server_verification_method(), now)
-                .is_ok(),
-            "precondition: the seeded binding answers lookups"
-        );
-        let service = admin_service(authority.clone());
-
-        let mut response = TestClient::post(INVALIDATE_URL)
-            .json(&json!({ "did": server_did().to_string() }))
-            .send(&service)
-            .await;
-        assert_eq!(response.status_code, Some(StatusCode::OK));
-        let body: Value = response.take_json().await.expect("json body");
-        assert_eq!(body["ok"], json!(true));
-        assert_eq!(body["invalidated_bindings"], json!(1));
-
-        assert_eq!(
-            authority
-                .bindings()
-                .source_service(&server_did(), &server_verification_method(), now),
-            Err(crate::did_binding::BindingLookupError::Missing),
-            "the trigger must drop the acceptance immediately"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_matching_trust_domain_guard_still_sweeps() {
-        let authority = Arc::new(authority());
-        let now = arkret_canonical::Timestamp::now();
-        seed_source_service(&authority, 7, now);
-        let service = admin_service(authority.clone());
-
-        let mut response = TestClient::post(INVALIDATE_URL)
-            .json(&json!({
-                "did": server_did().to_string(),
-                "trust_domain": trust_domain().as_str(),
-            }))
-            .send(&service)
-            .await;
-        assert_eq!(response.status_code, Some(StatusCode::OK));
-        let body: Value = response.take_json().await.expect("json body");
-        assert_eq!(body["invalidated_bindings"], json!(1));
-    }
-
-    #[tokio::test]
-    async fn a_foreign_trust_domain_is_refused_and_the_binding_survives() {
-        let authority = Arc::new(authority());
-        let now = arkret_canonical::Timestamp::now();
-        seed_source_service(&authority, 7, now);
-        let service = admin_service(authority.clone());
-
-        let response = TestClient::post(INVALIDATE_URL)
-            .json(&json!({
-                "did": server_did().to_string(),
-                "trust_domain": "ak:trust_domain:other.example",
-            }))
-            .send(&service)
-            .await;
-        assert_eq!(response.status_code, Some(StatusCode::CONFLICT));
-        assert!(
-            authority
-                .bindings()
-                .source_service(&server_did(), &server_verification_method(), now)
-                .is_ok(),
-            "a refused sweep must not touch the store"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_invalid_did_is_rejected_without_touching_the_store() {
-        let authority = Arc::new(authority());
-        let now = arkret_canonical::Timestamp::now();
-        seed_source_service(&authority, 7, now);
-        let service = admin_service(authority.clone());
-
-        let response = TestClient::post(INVALIDATE_URL)
-            .json(&json!({ "did": "not-a-did" }))
-            .send(&service)
-            .await;
-        assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
-        assert!(
-            authority
-                .bindings()
-                .source_service(&server_did(), &server_verification_method(), now)
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn sweeping_a_did_with_no_acceptance_is_an_idempotent_success() {
-        let authority = Arc::new(authority());
-        let service = admin_service(authority);
-
-        let mut response = TestClient::post(INVALIDATE_URL)
-            .json(&json!({ "did": actor_did().to_string() }))
-            .send(&service)
-            .await;
-        assert_eq!(
-            response.status_code,
-            Some(StatusCode::OK),
-            "an operator retrying a revocation must not read the retry as a failure"
-        );
-        let body: Value = response.take_json().await.expect("json body");
-        assert_eq!(body["invalidated_bindings"], json!(0));
-    }
-
-    #[tokio::test]
-    async fn service_describe_validates_service_kind_and_advertises_applet_bundle() {
-        let now = arkret_canonical::Timestamp::now();
-        let identity =
-            arkret_test_kit::service_identity::ServiceIdentityFixture::webvh_applet_service(
-                &"https://applet.example/".parse().unwrap(),
-                802,
-                [0x22; 32],
-                "key-1",
-                now - jiff::SignedDuration::from_mins(1),
-                now,
-            )
-            .unwrap();
-        let mut config: Config = serde_json::from_value(json!({
-            "bridge": {"bridge_id": "web-describe-test"},
-            "arkret": {
-                "server_url": "https://station.example",
-                "applet_base_url": "https://applet.example",
-                "development_mode": false,
-                "service_did": identity.resolution.normalized_did_document.id,
-                "trust_domain": "ak:trust_domain:station.example",
-                "applet_id": "ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbb",
-                "signing_key_seed_hex": "22".repeat(32),
-                "verification_method_fragment": "#key-1",
-                "trusted_server_did": "did:webvh:zstationscid:station.example",
-                "applet_namespaces": {"realms": [], "handles": []},
-                "managed_actor_authoring": {
-                    "principal_endpoint": "https://applet.example/actors/test",
-                    "key_encryption_key_hex": "33".repeat(32)
-                }
-            }
-        }))
-        .unwrap();
-        config.arkret.service_resolution = Some(identity.resolution);
-        let db_path =
-            std::env::temp_dir().join(format!("arkret-web-describe-{}.redb", std::process::id()));
-        let _ = std::fs::remove_file(&db_path);
-        let store: Arc<dyn crate::AuthoringStore> =
-            Arc::new(crate::FileAuthoringStore::new(db_path).unwrap());
-        let edge = crate::ArkretEdge::new(Arc::new(config), store).unwrap();
-        let router = service_description_router(&edge, true).unwrap();
-        let service = salvo::Service::new(router);
-
-        let mut ok_res =
-            TestClient::get("http://127.0.0.1/_arkret/describe?service_kind=applet_service")
-                .send(&service)
-                .await;
-        assert_eq!(ok_res.status_code, Some(StatusCode::OK));
-        let ok_body: Value = ok_res.take_json().await.unwrap();
-        assert!(
-            ok_body["supported_operation_bundles"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(
-                    arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_CURRENT_V1
-                ))
-        );
-
-        let mut bad_res = TestClient::get("http://127.0.0.1/_arkret/describe?service_kind=station")
-            .send(&service)
-            .await;
-        assert_eq!(bad_res.status_code, Some(StatusCode::BAD_REQUEST));
-        let content_type = bad_res
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        assert!(
-            content_type.contains("application/problem+json"),
-            "{content_type}"
-        );
-        let bad_body: Value = bad_res.take_json().await.unwrap();
-        assert_eq!(
-            bad_body["type"],
-            json!("https://arkret.org/problems/param_invalid")
-        );
-    }
-}
+mod tests;

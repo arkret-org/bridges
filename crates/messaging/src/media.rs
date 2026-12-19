@@ -148,18 +148,20 @@ impl HttpInboundMediaFetcher {
             .get("content-type")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let mut bytes = Vec::new();
+        let mut bytes = crate::runtime::managed_device::AttachmentSegments::default();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk =
                 chunk.map_err(|_| FetchFailure::retryable("media download stream failed"))?;
-            if bytes.len() + chunk.len() > policy.max_bytes {
+            if chunk.len() > policy.max_bytes.saturating_sub(bytes.len()) {
                 return Err(FetchFailure::fatal(format!(
                     "media download exceeded {} bytes",
                     policy.max_bytes
                 )));
             }
-            bytes.extend_from_slice(&chunk);
+            bytes
+                .extend_from_slice(&chunk)
+                .map_err(|_| FetchFailure::fatal("media exceeds managed attachment budget"))?;
         }
         Ok(DownloadedMedia {
             bytes,
@@ -342,7 +344,7 @@ mod tests {
             .expect("rate-limited fetch retries");
         let requests = provider.await.expect("mock provider task");
         assert_eq!(requests.len(), 2);
-        assert_eq!(media.bytes, b"png");
+        assert!(media.bytes.segments().eq([b"png".as_slice()]));
         assert_eq!(media.content_type.as_deref(), Some("image/png"));
     }
 
@@ -404,7 +406,7 @@ mod tests {
             .await
             .expect("basic-authenticated fetch succeeds");
         let requests = provider.await.expect("mock provider task");
-        assert_eq!(media.bytes, b"ok");
+        assert!(media.bytes.segments().eq([b"ok".as_slice()]));
         assert_eq!(requests.len(), 1);
         let authorization = requests[0]
             .lines()

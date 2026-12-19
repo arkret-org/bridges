@@ -2,7 +2,6 @@
 
 mod discord;
 
-use arkret_bridge_messaging::bridge_main;
 use serde::Deserialize;
 
 use crate::discord::DiscordApp;
@@ -14,10 +13,8 @@ struct AppConfig {
     bot_token: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main("arkret <-> Discord bridge", |app: AppConfig, _ctx| {
-        Ok(DiscordApp::new(app.bot_token))
-    })
-    .await
-}
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> Discord bridge",
+    |app: AppConfig, _ctx| { Ok(DiscordApp::new(app.bot_token)) }
+);

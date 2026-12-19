@@ -1,5 +1,7 @@
 # arkret-bridge-zulip
 
+订阅原始 Markdown，按出现顺序将同源 `user_uploads` 的链接与图片合到原消息。公开频道映射使用 `<stream_id>/<完整话题>`，私聊使用 `pm/<user_id>`。群组私聊没有独立门户时不投递，避免误投到个人频道。
+
 Rust 实现的 **arkret ⇄ Zulip** 桥接。基于共享核心 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),
 应用侧使用 [`reqwest`](https://crates.io/crates/reqwest) 走 Zulip **event queue 长轮询**
 REST 接口。
@@ -16,15 +18,17 @@ REST 接口。
 
 ## 快速开始
 
+先按[部署说明](../../README.zh.md)配置 Service、Station、归档密钥和网关。
+
 ```bash
 cp config/config.sample.yaml config.yaml
-# 填入 arkret.access_token / signing_key_seed_hex 与 app.site / bot_email / api_key
+# 填入 arkret 的身份解析材料、签名种子、受管设备授权及网关映射 与 app.site / bot_email / api_key
 cargo run -p arkret-bridge-zulip -- --config config.yaml
 ```
 
 ## 配置要点
 
-- `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
+- `arkret.*`:arkret 接入(server_url、service_did、applet_id、service_resolution、签名种子及受管设备授权)。
 - `app.site`:Zulip 站点基址,如 `https://your-org.zulipchat.com`(无尾斜杠)。
 - `app.bot_email` / `app.api_key`:Zulip bot 凭据(用于 register/events/messages 的 basic auth)。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。

@@ -13,11 +13,12 @@ sqlite = ["arkret-bridge-runtime/runtime", "arkret-bridge-runtime/managed-author
 postgres = ["arkret-bridge-runtime/runtime", "arkret-bridge-runtime/managed-authoring", "arkret-bridge-runtime/postgres"]
 
 [dependencies]
+httpdate = "1"
 arkret-canonical = { workspace = true }
 horme.workspace = true
 aes = { workspace = true }
 anyhow = { workspace = true }
-arkret = { workspace = true }
+arkret = { workspace = true, features = ["server"] }
 arkret-bridge-runtime = { workspace = true, default-features = false }
 arkret-egress-reqwest = { workspace = true }
 arkret-event-draft = { workspace = true }

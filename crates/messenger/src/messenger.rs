@@ -186,99 +186,68 @@ async fn messenger_delivery(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let Some(state) = webhook::require_state::<MessengerWebhookState>(depot, res) else {
         return;
     };
-    let Some((_raw, mut body)) =
-        webhook::meta_signed_json_body(req, res, &state.app.app_secret).await
+    let Some((_raw, body)) = webhook::meta_signed_json_body(req, res, &state.app.app_secret).await
     else {
         return;
     };
 
-    // Filter once before dispatching text, mutations or attachments.
-    for entry in body
-        .get_mut("entry")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(events) = entry.get_mut("messaging").and_then(Value::as_array_mut) {
-            events.retain(|event| {
-                let fresh = event["timestamp"]
-                    .as_u64()
-                    .map(Duration::from_millis)
-                    .is_some_and(webhook::signed_event_is_fresh);
-                if !fresh {
-                    tracing::warn!("Skipping Messenger event outside the signed time window");
-                }
-                fresh
-            });
-        }
-    }
-    // Respond 5xx if any message hit a transient failure so Meta redelivers the
-    // batch; inbound dedup keeps the replay idempotent.
-    let mut retry = false;
-    for inbound in messenger_inbound_messages(&body) {
-        let outcome =
-            webhook::submit_deduped(state.ctx.clone(), "messenger", &state.replay, inbound).await;
-        retry |= outcome == webhook::SubmitResponseBody::Retry;
-    }
-    if retry {
-        webhook::submission_retry(res);
-        return;
-    }
+    // The app secret signs all pages subscribed to the app. Only the bound
+    // page can supply PSIDs for this tenant. Preserve event order per batch.
     for entry in body["entry"].as_array().into_iter().flatten() {
+        let Some(page) = entry["id"].as_str() else {
+            continue;
+        };
+        if state.ctx.core().config.bridge.tenant_id.as_deref() != Some(page) {
+            continue;
+        }
         for event in entry["messaging"].as_array().into_iter().flatten() {
-            let Some((delivery, change)) = messenger_change(entry, event) else {
+            if !event["timestamp"]
+                .as_u64()
+                .map(Duration::from_millis)
+                .is_some_and(webhook::signed_event_is_fresh)
+            {
+                tracing::warn!("Skipping Messenger event outside the signed time window");
+                continue;
+            }
+            let outcome = if let Some((delivery, change)) = messenger_change(entry, event) {
+                webhook::submit_change_deduped(
+                    &state.ctx,
+                    "messenger",
+                    &state.replay,
+                    &delivery,
+                    change,
+                )
+                .await
+            } else if let Some((inbound, requests)) = messenger_message(page, event) {
+                if requests.is_empty() {
+                    webhook::submit_deduped(state.ctx.clone(), "messenger", &state.replay, inbound)
+                        .await
+                } else {
+                    webhook::submit_media_deduped(
+                        &state.ctx,
+                        "messenger",
+                        &state.replay,
+                        &inbound.app_channel,
+                        &inbound.app_user,
+                        &inbound.app_message_id,
+                        state.ctx.forward_external_media_batch(
+                            "messenger",
+                            inbound.clone(),
+                            requests,
+                        ),
+                    )
+                    .await
+                }
+            } else {
                 continue;
             };
-            if webhook::submit_change_deduped(
-                &state.ctx,
-                "messenger",
-                &state.replay,
-                &delivery,
-                change,
-            )
-            .await
-                == webhook::SubmitResponseBody::Retry
-            {
+            if outcome == webhook::SubmitResponseBody::Retry {
                 webhook::submission_retry(res);
                 return;
             }
         }
     }
-
-    for media in messenger_media(&body) {
-        let inbound = InboundAppMessage {
-            app_channel: media.channel.clone(),
-            app_user: media.user.clone(),
-            app_message_id: media.message_id.clone(),
-            body: String::new(),
-        };
-        retry |= webhook::submit_media_deduped(
-            &state.ctx,
-            "messenger",
-            &state.replay,
-            &media.channel,
-            &media.user,
-            &media.message_id,
-            state.ctx.forward_external_media(
-                "messenger",
-                inbound,
-                ExternalMediaRequest {
-                    url: &media.url,
-                    authorization: None,
-                    allowed_hosts: &["fbcdn.net", "fbsbx.com"],
-                    mime_hint: media.mime,
-                    filename: media.filename,
-                },
-            ),
-        )
-        .await
-            == webhook::SubmitResponseBody::Retry;
-    }
-    if retry {
-        webhook::submission_retry(res);
-    } else {
-        webhook::ok_json(res, json!({ "ok": true }));
-    }
+    webhook::ok_json(res, json!({"ok":true}));
 }
 
 fn messenger_change(entry: &Value, event: &Value) -> Option<(String, InboundAppChange)> {
@@ -332,191 +301,67 @@ fn messenger_change(entry: &Value, event: &Value) -> Option<(String, InboundAppC
     ))
 }
 
-fn messenger_inbound_messages(body: &Value) -> Vec<InboundAppMessage> {
-    let mut out = Vec::new();
-    for entry in body
-        .get("entry")
-        .and_then(Value::as_array)
+fn messenger_message<'a>(
+    page: &str,
+    event: &'a Value,
+) -> Option<(InboundAppMessage, Vec<ExternalMediaRequest<'a>>)> {
+    let user = webhook::non_empty_string_at(event, "/sender/id")?;
+    let message = &event["message"];
+    if user == page
+        || event["recipient"]["id"] != page
+        || message["is_echo"] == true
+        || message["is_deleted"] == true
+    {
+        return None;
+    }
+    let id = webhook::non_empty_string_at(message, "/mid")?;
+    let text = message["text"].as_str().unwrap_or_default();
+    let requests: Vec<_> = message["attachments"]
+        .as_array()
         .into_iter()
         .flatten()
-    {
-        for event in entry
-            .get("messaging")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if event.pointer("/message/is_deleted") == Some(&Value::Bool(true))
-                || event
-                    .pointer("/message/is_echo")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            {
-                continue;
+        .filter_map(|item| {
+            let url = webhook::str_at(item, "/payload/url")?;
+            if url.is_empty() {
+                return None;
             }
-            let Some(text) = webhook::str_at(event, "/message/text") else {
-                continue;
-            };
-            let user = webhook::string_at(event, "/sender/id").unwrap_or_default();
-            let Some(message_id) = webhook::non_empty_string_at(event, "/message/mid") else {
-                tracing::warn!("Messenger event missing message.mid; skipping");
-                continue;
-            };
-            out.push(InboundAppMessage {
-                app_channel: user.clone(),
-                app_user: user,
-                app_message_id: message_id,
-                body: text.to_owned(),
-            });
-        }
-    }
-    out
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct MessengerMedia {
-    channel: String,
-    user: String,
-    message_id: String,
-    url: String,
-    mime: Option<String>,
-    filename: Option<String>,
-}
-
-fn messenger_media(body: &Value) -> Vec<MessengerMedia> {
-    let mut out = Vec::new();
-    for entry in body
-        .get("entry")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        for event in entry
-            .get("messaging")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if event.pointer("/message/is_deleted") == Some(&Value::Bool(true))
-                || event
-                    .pointer("/message/is_echo")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            {
-                continue;
-            }
-            let Some(attachments) = event
-                .pointer("/message/attachments")
-                .and_then(Value::as_array)
-            else {
-                continue;
-            };
-            let Some(message_id) = webhook::non_empty_string_at(event, "/message/mid") else {
-                tracing::warn!("Messenger media event missing message.mid; skipping audit");
-                continue;
-            };
-            let user = webhook::string_at(event, "/sender/id").unwrap_or_default();
-            for (index, attachment) in attachments.iter().enumerate() {
-                let Some(url) = webhook::non_empty_string_at(attachment, "/payload/url") else {
-                    continue;
-                };
-                let kind = webhook::string_at(attachment, "/type").unwrap_or_default();
-                out.push(MessengerMedia {
-                    channel: user.clone(),
-                    user: user.clone(),
-                    message_id: format!("{message_id}:{index}"),
-                    url,
-                    mime: messenger_attachment_mime(&kind),
-                    filename: None,
-                });
-            }
-        }
-    }
-    out
-}
-
-fn messenger_attachment_mime(kind: &str) -> Option<String> {
-    match kind {
-        "image" => Some("image/jpeg".to_owned()),
-        "audio" => Some("audio/mpeg".to_owned()),
-        "video" => Some("video/mp4".to_owned()),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn messenger_inbound_messages_extracts_text_events() {
-        let body = json!({
-            "entry": [{
-                "messaging": [{
-                    "sender": {"id": "PSID1"},
-                    "message": {"mid": "m_1", "text": "hi"}
-                }]
-            }]
-        });
-        let messages = messenger_inbound_messages(&body);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].app_channel, "PSID1");
-        assert_eq!(messages[0].app_user, "PSID1");
-        assert_eq!(messages[0].app_message_id, "m_1");
-        assert_eq!(messages[0].body, "hi");
-    }
-
-    #[test]
-    fn messenger_inbound_messages_skips_non_text_and_missing_ids() {
-        let body = json!({
-            "entry": [{
-                "messaging": [
-                    {"sender": {"id": "PSID1"}, "message": {"attachments": []}},
-                    {"sender": {"id": "PSID2"}, "message": {"text": "no id"}}
-                ]
-            }]
-        });
-        assert!(messenger_inbound_messages(&body).is_empty());
-    }
-
-    #[test]
-    fn messenger_inbound_messages_skips_echo_events() {
-        let body = json!({
-            "entry": [{
-                "messaging": [{
-                    "sender": {"id": "PAGE_ID"},
-                    "message": {"mid": "m_echo", "text": "sent by the page", "is_echo": true}
-                }]
-            }]
-        });
-
-        assert!(messenger_inbound_messages(&body).is_empty());
-    }
-
-    #[test]
-    fn messenger_media_extracts_downloadable_attachment_events() {
-        let body = json!({
-            "entry": [{
-                "messaging": [{
-                    "sender": {"id": "PSID1"},
-                    "message": {"mid": "m_1", "attachments": [{
-                        "type": "image",
-                        "payload": {"url": "https://lookaside.fbsbx.com/image.jpg"}
-                    }]}
-                }]
-            }]
-        });
-        let media = messenger_media(&body);
-        assert_eq!(
-            media,
-            vec![MessengerMedia {
-                channel: "PSID1".into(),
-                user: "PSID1".into(),
-                message_id: "m_1:0".into(),
-                url: "https://lookaside.fbsbx.com/image.jpg".into(),
-                mime: Some("image/jpeg".into()),
+            Some(ExternalMediaRequest {
+                url,
+                authorization: None,
+                allowed_hosts: &["fbcdn.net", "fbsbx.com"],
+                mime_hint: None,
                 filename: None,
-            }]
-        );
+            })
+        })
+        .collect();
+    if requests.is_empty() && text.is_empty() {
+        return None;
     }
+    Some((
+        InboundAppMessage {
+            mentioned_users: Vec::new(),
+            reply_to_id: webhook::non_empty_string_at(message, "/reply_to/mid"),
+            app_channel: user.clone(),
+            app_user: user,
+            app_message_id: id,
+            body: text.to_owned(),
+        },
+        requests,
+    ))
+}
+
+#[test]
+fn one_messenger_message_preserves_caption_parent_and_attachment_order() {
+    let event = json!({"sender":{"id":"user"},"recipient":{"id":"page"},"message":{
+        "mid":"original","text":"notes","reply_to":{"mid":"parent"},
+        "attachments":[{"payload":{"url":"https://s.fbcdn.net/1"}},{"payload":{"url":"https://s.fbcdn.net/2"}}]
+    }});
+    let (inbound, requests) = messenger_message("page", &event).unwrap();
+    assert_eq!(inbound.app_message_id, "original");
+    assert_eq!(inbound.body, "notes");
+    assert_eq!(inbound.reply_to_id.as_deref(), Some("parent"));
+    assert_eq!(
+        requests.iter().map(|r| r.url).collect::<Vec<_>>(),
+        ["https://s.fbcdn.net/1", "https://s.fbcdn.net/2"]
+    );
 }

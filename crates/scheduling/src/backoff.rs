@@ -35,6 +35,25 @@ pub fn bridge_retry_delay(attempt: u32) -> Duration {
     BRIDGE_RETRY.delay(attempt, &mut jitter())
 }
 
+/// A receive loop resets the ladder only when its own unit of work completes.
+/// Reconnecting or reading the same uncommitted update does not make progress.
+#[derive(Default)]
+pub struct ReceiveBackoff {
+    consecutive: u32,
+}
+
+impl ReceiveBackoff {
+    pub fn reset(&mut self) {
+        self.consecutive = 0;
+    }
+    pub async fn wait(&mut self) -> u32 {
+        let delay = bridge_retry_delay(self.consecutive);
+        self.consecutive = self.consecutive.saturating_add(1);
+        tokio::time::sleep(delay).await;
+        self.consecutive
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,7 +2,6 @@
 
 mod line;
 
-use arkret_bridge_messaging::bridge_main;
 use serde::Deserialize;
 
 use crate::line::LineApp;
@@ -17,10 +16,8 @@ struct AppConfig {
     channel_secret: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main("arkret <-> LINE bridge", |app: AppConfig, _ctx| {
-        Ok(LineApp::new(app.channel_access_token, app.channel_secret))
-    })
-    .await
-}
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> LINE bridge",
+    |app: AppConfig, _ctx| { Ok(LineApp::new(app.channel_access_token, app.channel_secret)) }
+);

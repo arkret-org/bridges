@@ -25,8 +25,6 @@ fn feishu_code_ok(body: &Value) -> bool {
 }
 
 const FEISHU_BASE: &str = "https://open.feishu.cn/open-apis";
-/// Fallback validity (seconds) when the API omits `expire`.
-const FEISHU_TOKEN_FALLBACK: Duration = Duration::from_secs(7000);
 /// Freshness window for the `X-Lark-Request-Timestamp` carried by each delivery.
 /// Deliveries whose timestamp is outside this skew (past or future) are rejected,
 /// bounding the replay window the source signature alone cannot close.
@@ -69,24 +67,22 @@ impl FeishuApp {
     /// Returns a `tenant_access_token`, served from the cache until it nears the
     /// vendor-reported expiry, then re-fetched via app_id/app_secret.
     async fn access_token(&self, ctx: &Arc<MessageContext>) -> Result<String> {
-        self.token_cache
-            .get_or_try_refresh(|| async {
+        fetch_vendor_token(
+            &self.token_cache,
+            "Feishu token",
+            VendorTokenCheck::JsonBody(feishu_code_ok),
+            "/tenant_access_token",
+            "/expire",
+            || {
                 let url = format!("{FEISHU_BASE}/auth/v3/tenant_access_token/internal");
                 let request = ctx.http.post(&url)?.json(&json!({
                     "app_id": self.app_id,
                     "app_secret": self.app_secret,
                 }));
-                fetch_vendor_token(
-                    request,
-                    "Feishu token",
-                    VendorTokenCheck::JsonBody(feishu_code_ok),
-                    "/tenant_access_token",
-                    "/expire",
-                    FEISHU_TOKEN_FALLBACK,
-                )
-                .await
-            })
-            .await
+                Ok(request)
+            },
+        )
+        .await
     }
 }
 
@@ -274,6 +270,7 @@ impl MessageBridge for FeishuApp {
         Ok(Some(
             salvo::Router::with_path("webhooks/feishu")
                 .hoop(affix_state::inject(FeishuWebhookState {
+                    app_id: self.app_id.clone(),
                     ctx,
                     verification_token,
                     encrypt_key,
@@ -355,6 +352,7 @@ fn receive_id_parts(channel: &str) -> (&str, &str) {
 
 #[derive(Clone)]
 struct FeishuWebhookState {
+    app_id: String,
     ctx: Arc<MessageContext>,
     /// Event-subscription Verification Token (constant-time compared).
     verification_token: String,
@@ -366,15 +364,6 @@ struct FeishuWebhookState {
     /// Bounded replay guard keyed on the authenticated message identity; a captured
     /// (and validly signed) delivery cannot be accepted twice inside the window.
     replay: Arc<webhook::ReplayWindow>,
-}
-
-/// Read the verification token carried by a Feishu callback. v2 events nest it
-/// under `header.token`; the v1 challenge and v1 events carry a top-level
-/// `token`.
-fn feishu_callback_token(body: &Value) -> &str {
-    webhook::str_at(body, "/header/token")
-        .or_else(|| body.get("token").and_then(Value::as_str))
-        .unwrap_or_default()
 }
 
 /// Decrypt a Feishu Encrypt Key payload. The `encrypt` field is base64; the
@@ -394,11 +383,19 @@ fn feishu_decrypt(aes_key: &[u8; 32], encrypt_b64: &str) -> Option<Value> {
 fn authenticated_callback(state: &FeishuWebhookState, raw: &[u8]) -> Option<Value> {
     let envelope: Value = serde_json::from_slice(raw).ok()?;
     let body = feishu_decrypt(&state.encrypt_aes_key, envelope.get("encrypt")?.as_str()?)?;
-    webhook::constant_time_eq(
-        feishu_callback_token(&body).as_bytes(),
-        state.verification_token.as_bytes(),
-    )
-    .then_some(body)
+    let token = if url_challenge(&body).is_some() {
+        body["token"].as_str()?
+    } else {
+        if body["schema"] != "2.0"
+            || body["header"]["app_id"] != state.app_id
+            || body["header"]["tenant_key"].as_str()?
+                != state.ctx.core().config.bridge.tenant_id.as_deref()?
+        {
+            return None;
+        }
+        body["header"]["token"].as_str()?
+    };
+    webhook::constant_time_eq(token.as_bytes(), state.verification_token.as_bytes()).then_some(body)
 }
 
 fn url_challenge(body: &Value) -> Option<&str> {
@@ -484,7 +481,10 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         webhook::ok_json(res, json!({"challenge":challenge}));
         return;
     }
-    let event = body.get("event").unwrap_or(&body);
+    let Some(event) = body.get("event") else {
+        webhook::bad_request(res, "Missing Feishu event");
+        return;
+    };
     if let Some(kind @ ("im.message.reaction.created_v1" | "im.message.reaction.deleted_v1")) =
         webhook::str_at(&body, "/header/event_type")
     {
@@ -496,10 +496,7 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         let (Some(delivery), Some(target), Some(actor)) = (
             webhook::non_empty_string_at(&body, "/header/event_id"),
             webhook::non_empty_string_at(event, "/message_id"),
-            webhook::first_non_empty_string_at(
-                event,
-                &["/user_id/open_id", "/user_id/user_id", "/user_id/union_id"],
-            ),
+            webhook::non_empty_string_at(event, "/user_id/open_id"),
         ) else {
             webhook::bad_request(res, "missing Feishu reaction identity");
             return;
@@ -535,16 +532,13 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         webhook::ok_json(res, json!({ "ok": true }));
         return;
     }
-    let channel = webhook::string_at(event, "/message/chat_id").unwrap_or_default();
-    let user = webhook::first_string_at(
-        event,
-        &[
-            "/sender/sender_id/open_id",
-            "/sender/sender_id/user_id",
-            "/sender/sender_id/union_id",
-        ],
-    )
-    .unwrap_or_default();
+    let (Some(channel), Some(user)) = (
+        webhook::non_empty_string_at(event, "/message/chat_id"),
+        webhook::non_empty_string_at(event, "/sender/sender_id/open_id"),
+    ) else {
+        webhook::bad_request(res, "Feishu chat ID and actor open_id required");
+        return;
+    };
     let Some(message_id) = webhook::non_empty_string_at(event, "/message/message_id") else {
         webhook::bad_request(res, "Feishu message_id missing");
         return;
@@ -576,6 +570,8 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         "feishu",
         &state.replay,
         InboundAppMessage {
+            mentioned_users: Vec::new(),
+            reply_to_id: None,
             app_channel: channel,
             app_user: user,
             app_message_id: message_id,

@@ -17,19 +17,65 @@ pub struct NativeContent {
     message: Option<MessageCreatePayload>,
     revised_body: Option<String>,
     reaction: Option<reactions::Projection>,
-    attachments: Vec<NativeAttachment>,
-    pub(super) attachments_opened: bool,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct NativeAttachment {
-    pub(super) descriptor: arkret::EncryptedAttachment,
-    #[serde(with = "super::attachment::private_bytes")]
-    plaintext: Vec<u8>,
+    // Retain only the authenticated message and its descriptors in the
+    // receive checkpoint. Each attempt opens authorized Blob bytes anew.
+    #[serde(skip)]
+    attachments: std::collections::BTreeMap<String, Arc<Vec<u8>>>,
 }
 
 impl NativeContent {
+    pub fn ghost_mentions(&self) -> Result<Vec<arkret_wire::GhostActorId>> {
+        use arkret_models_collaboration::events_payloads::{
+            MentionNode, RealmMentionSubject, parse_mention_node,
+        };
+        let Some(content) = self.message().and_then(|m| m.content.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        let mut result = Vec::new();
+        // Do not recursively interpret arbitrary extension objects as pings.
+        // Only a Content Block's canonical direct mention array is actionable.
+        let mut blocks = vec![content];
+        while let Some(block) = blocks.pop() {
+            blocks.extend(block.parts.iter().rev());
+            let Some(entries) = block.extra.get("mentions") else {
+                continue;
+            };
+            for entry in entries
+                .as_array()
+                .ok_or_else(|| invalid("invalid mention list"))?
+            {
+                if let MentionNode::RealmMention(node) =
+                    parse_mention_node(entry).map_err(|e| invalid(e.to_string()))?
+                    && let RealmMentionSubject::Ghost { realm_ghost_id } = node.subject_actor_id
+                {
+                    let actor = arkret_wire::GhostActorId::new(realm_ghost_id);
+                    if !result.contains(&actor) {
+                        result.push(actor);
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn with_ghost_mentions(
+        block: arkret::ContentBlock,
+        actors: Vec<arkret_wire::GhostActorId>,
+    ) -> Result<arkret::ContentBlock> {
+        use arkret_models_collaboration::events_payloads::{MentionNode, RealmMention};
+        if actors.is_empty() {
+            return Ok(block);
+        }
+        Ok(block.with_direct_mention_nodes(
+            actors
+                .into_iter()
+                .map(|actor| {
+                    MentionNode::RealmMention(RealmMention::ghost(actor.realm_ghost_id().clone()))
+                })
+                .collect(),
+        )?)
+    }
+
     pub fn original(&self) -> &arkret::CommittedEventFullView {
         &self.original
     }
@@ -44,14 +90,14 @@ impl NativeContent {
 
     pub fn attachment_bytes(&self, reference: &str) -> Option<&[u8]> {
         self.attachments
-            .iter()
-            .find(|item| item.descriptor.blob_ref().as_str() == reference)
-            .map(|item| item.plaintext.as_slice())
+            .get(reference)
+            .map(|bytes| bytes.as_slice())
     }
 
-    pub(super) fn attachments(&self) -> &[NativeAttachment] {
-        &self.attachments
+    pub fn attachment_data(&self, reference: &str) -> Option<Arc<Vec<u8>>> {
+        self.attachments.get(reference).cloned()
     }
+
     pub(super) fn without_attachment_bytes(&self) -> Self {
         let mut view = self.clone();
         view.attachments.clear();
@@ -66,15 +112,11 @@ impl NativeContent {
         accepted: &arkret::CommittedEventFullView,
         group: &ArkretMlsGroup,
     ) -> Result<()> {
-        if self.attachments_opened {
-            return Ok(());
-        }
         let Some(content) = self
             .message
             .as_ref()
             .and_then(|message| message.content.as_ref())
         else {
-            self.attachments_opened = true;
             return Ok(());
         };
         let mut blocks = vec![content];
@@ -106,12 +148,9 @@ impl NativeContent {
             let plaintext = runtime
                 .decrypt_attachment(device, reader, &descriptor, accepted, group)
                 .await?;
-            self.attachments.push(NativeAttachment {
-                descriptor,
-                plaintext,
-            });
+            self.attachments
+                .insert(descriptor.blob_ref().to_string(), Arc::new(plaintext));
         }
-        self.attachments_opened = true;
         Ok(())
     }
 
@@ -275,8 +314,7 @@ impl NativeContent {
             message,
             revised_body,
             reaction,
-            attachments: Vec::new(),
-            attachments_opened: false,
+            attachments: Default::default(),
         }))
     }
 }

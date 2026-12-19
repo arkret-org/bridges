@@ -6,6 +6,8 @@ Rust 实现的 **arkret ⇄ Google Chat** 桥接。基于共享核心
 
 ## 消息变更
 
+独立话题的 `app_channel` 使用完整 `spaces/{space}/threads/{thread}`，优先于空间映射。根据回查的真实 `thread.name` 选择 Portal，未绑定的话题回复不会降级到空间。出站回复核对父消息的所属线程，以 `REPLY_MESSAGE_OR_FAIL` 发送，不自动另开话题。
+
 出站支持编辑和删除本应用的消息。使用 [Chat 表态查询](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages.reactions/list)按 `users/app` 和 Unicode 表情精确定位本应用的表态。应用需要 `chat.bot` 授权并有权访问目标消息。当前挂载的[互动事件](https://developers.google.com/workspace/chat/api/reference/rest/v1/Event)入口没有订阅 Workspace Events 的消息变更通知。
 
 ## 架构
@@ -30,15 +32,17 @@ Google Chat API 需 OAuth2 Bearer 令牌(scope `https://www.googleapis.com/auth/
 
 ## 快速开始
 
+先按[部署说明](../../README.zh.md)配置 Service、Station、归档密钥和网关。
+
 ```bash
 cp config/config.sample.yaml config.yaml
-# 填入 arkret.access_token / signing_key_seed_hex 与 app.service_account_json
+# 填入 arkret 的身份解析材料、签名种子、受管设备授权及网关映射 与 app.service_account_json
 cargo run -p arkret-bridge-googlechat -- --config config.yaml
 ```
 
 ## 配置要点
 
-- `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
+- `arkret.*`:arkret 接入(server_url、service_did、applet_id、service_resolution、签名种子及受管设备授权)。
 - `app.service_account_json`:Google Chat 鉴权；bridge 自动刷新 access token。
 - `app.inbound_jwt`:Google Chat webhook Bearer JWT 验签配置(`issuer`/`audience`/`jwks_url`)。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。

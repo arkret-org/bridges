@@ -4,10 +4,7 @@
 //! extracts displayable text / media back out of arkret-shaped content blocks
 //! (`zh/models/content-types.md`).
 
-use arkret::{
-    BlobRef, ContentBlock, ContentBlockKind, ContentBlockMediaAttachment, MessageCreatePayload,
-    StrandId,
-};
+use arkret::{BlobRef, ContentBlock, ContentBlockKind, MessageCreatePayload, StrandId};
 use arkret_bridge_runtime::{BridgeError, Result};
 use serde_json::{Value, json};
 
@@ -16,8 +13,12 @@ use crate::types::Attachment;
 
 /// Build the spec `content_block` for plain text
 /// (`zh/models/content-types.md` §4.1: `{ "kind": "ak.content.text", "body" }`).
-pub fn text_content_block(body: &str) -> Result<ContentBlock> {
-    Ok(ContentBlock::text(body))
+pub fn text_content_block(body: &str, markdown: bool) -> ContentBlock {
+    if markdown {
+        ContentBlock::markdown_text(body)
+    } else {
+        ContentBlock::text(body)
+    }
 }
 
 /// Map a MIME type to the spec media content kind
@@ -90,20 +91,31 @@ pub fn extract_strand_id(payload: &MessageCreatePayload) -> Option<&str> {
     Some(payload.strand_id.as_str())
 }
 
-/// Extract a media attachment from a typed `ak.message.create` payload.
-pub fn extract_attachment(payload: &MessageCreatePayload) -> Result<Option<Attachment>> {
-    Ok(payload
-        .first_media_attachment()?
-        .map(attachment_from_sdk_media))
-}
-
-fn attachment_from_sdk_media(media: ContentBlockMediaAttachment) -> Attachment {
-    Attachment {
-        blob_ref: media.blob_ref,
-        media_type: media.mime_type,
-        filename: media.filename,
-        size: media.size_bytes,
-        caption: media.caption,
-        plaintext: None,
+/// Preserve the original order of all media parts, including nested composites.
+pub fn extract_attachments(payload: &MessageCreatePayload) -> Result<Vec<Attachment>> {
+    let mut attachments = Vec::new();
+    let mut pending = payload.content.iter().collect::<Vec<_>>();
+    while let Some(block) = pending.pop() {
+        pending.extend(block.parts.iter().rev());
+        if matches!(
+            block.kind,
+            ContentBlockKind::Image
+                | ContentBlockKind::File
+                | ContentBlockKind::Video
+                | ContentBlockKind::Audio
+        ) {
+            let blob_ref = block
+                .blob_ref()
+                .ok_or_else(|| BridgeError::Rejected("media part lacks a blob reference".into()))?;
+            attachments.push(Attachment {
+                blob_ref: blob_ref.to_owned(),
+                media_type: block.mime_type().map(str::to_owned),
+                filename: block.filename().map(str::to_owned),
+                size: block.size_bytes(),
+                caption: block.body.clone(),
+                plaintext: None,
+            });
+        }
     }
+    Ok(attachments)
 }

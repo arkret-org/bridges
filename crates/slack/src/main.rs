@@ -2,7 +2,6 @@
 
 mod slack;
 
-use arkret_bridge_messaging::bridge_main;
 use serde::Deserialize;
 
 use crate::slack::SlackApp;
@@ -16,10 +15,8 @@ struct AppConfig {
     app_token: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main("arkret <-> Slack bridge", |app: AppConfig, _ctx| {
-        Ok(SlackApp::new(app.bot_token, app.app_token))
-    })
-    .await
-}
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> Slack bridge",
+    |app: AppConfig, _ctx| { Ok(SlackApp::new(app.bot_token, app.app_token)) }
+);

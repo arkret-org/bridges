@@ -28,7 +28,6 @@ const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const CHAT_BOT_SCOPE: &str = "https://www.googleapis.com/auth/chat.bot";
 /// Lifetime (seconds) of the self-signed JWT assertion (Google caps this at 1h).
 const ASSERTION_TTL_SECS: u64 = 3600;
-const ASSERTION_TTL: Duration = Duration::from_secs(ASSERTION_TTL_SECS);
 
 /// A Google service-account JSON key (the relevant subset) used to mint
 /// JWT-bearer assertions for the OAuth2 token endpoint.
@@ -103,47 +102,43 @@ impl GoogleChatApp {
 
     /// Mint and cache an OAuth2 access token for the Chat API.
     async fn bearer_token(&self, ctx: &Arc<MessageContext>) -> Result<String> {
-        self.token_cache
-            .get_or_try_refresh(|| fetch_service_account_token(ctx, self.service_account.as_ref()))
-            .await
+        fetch_vendor_token(
+            &self.token_cache,
+            "Google token exchange",
+            VendorTokenCheck::HttpStatus,
+            "/access_token",
+            "/expires_in",
+            || {
+                let key = self.service_account.as_ref();
+                let now = arkret_canonical::Timestamp::now().as_second().max(0) as u64;
+                let claims = JwtBearerClaims {
+                    iss: &key.client_email,
+                    scope: CHAT_BOT_SCOPE,
+                    aud: &key.token_uri,
+                    iat: now,
+                    exp: now + ASSERTION_TTL_SECS,
+                };
+                let encoding_key =
+                    EncodingKey::from_rsa_pem(key.private_key.as_bytes()).map_err(|e| {
+                        BridgeError::App(format!("Google service account private_key invalid: {e}"))
+                    })?;
+                let assertion =
+                    jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &encoding_key)
+                        .map_err(|e| {
+                            BridgeError::App(format!("Google JWT assertion signing failed: {e}"))
+                        })?;
+
+                Ok(ctx.http.post(&key.token_uri)?.form(&[
+                    (
+                        "grant_type",
+                        "urn:ietf:parameters:oauth:grant-type:jwt-bearer",
+                    ),
+                    ("assertion", &assertion),
+                ]))
+            },
+        )
+        .await
     }
-}
-
-/// Mint a JWT-bearer assertion from the service account key and exchange it at
-/// the Google token endpoint for an access token + its TTL.
-async fn fetch_service_account_token(
-    ctx: &Arc<MessageContext>,
-    key: &ServiceAccountKey,
-) -> Result<(String, Duration)> {
-    let now = arkret_canonical::Timestamp::now().as_second().max(0) as u64;
-    let claims = JwtBearerClaims {
-        iss: &key.client_email,
-        scope: CHAT_BOT_SCOPE,
-        aud: &key.token_uri,
-        iat: now,
-        exp: now + ASSERTION_TTL_SECS,
-    };
-    let encoding_key = EncodingKey::from_rsa_pem(key.private_key.as_bytes()).map_err(|e| {
-        BridgeError::App(format!("Google service account private_key invalid: {e}"))
-    })?;
-    let assertion = jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &encoding_key)
-        .map_err(|e| BridgeError::App(format!("Google JWT assertion signing failed: {e}")))?;
-
-    fetch_vendor_token(
-        ctx.http.post(&key.token_uri)?.form(&[
-            (
-                "grant_type",
-                "urn:ietf:parameters:oauth:grant-type:jwt-bearer",
-            ),
-            ("assertion", &assertion),
-        ]),
-        "Google token exchange",
-        VendorTokenCheck::HttpStatus,
-        "/access_token",
-        "/expires_in",
-        ASSERTION_TTL,
-    )
-    .await
 }
 
 #[async_trait]
@@ -152,27 +147,64 @@ impl MessageBridge for GoogleChatApp {
         "googlechat"
     }
 
+    fn supports_replies(&self) -> bool {
+        true
+    }
+
     async fn send_to_app(
         &self,
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let space =
-            google_space(&msg.app_channel).map_err(|e| BridgeError::Rejected(e.to_string()))?;
+        let (space, mut thread) =
+            google_location(&msg.app_channel).map_err(|e| BridgeError::Rejected(e.to_string()))?;
         let url = format!("{CHAT_API_BASE}/{space}/messages");
-        let body = msg.rendered_body(SenderRenderStyle::Plain);
-        let payload = json!({ "text": body });
-
         let token = self
             .bearer_token(&ctx)
             .await
             .map_err(BridgeError::before_send)?;
-        let value = send_json_expect_status(
-            ctx.http.post(&url)?.bearer_auth(token).json(&payload),
-            "Google Chat send",
-        )
-        .await?;
-
+        let mut payload = json!({"text":msg.rendered_body(SenderRenderStyle::Plain)});
+        let mut request = ctx.http.post(&url)?.bearer_auth(&token);
+        let parent;
+        if let Some(id) = msg.reply_to_id.as_deref() {
+            let target =
+                google_message_url(space, id).map_err(|e| BridgeError::Rejected(e.to_string()))?;
+            parent = send_json_expect_status(
+                ctx.http.get(target)?.bearer_auth(&token),
+                "Google Chat reply parent",
+            )
+            .await
+            .map_err(BridgeError::before_send)?;
+            let actual = webhook::str_at(&parent, "/thread/name")
+                .filter(|name| thread_in_space(space, name))
+                .ok_or_else(|| {
+                    BridgeError::Rejected("Google Chat parent has no verified thread".into())
+                })?;
+            if parent["name"] != id
+                || !parent["deleteTime"].is_null()
+                || thread.is_some_and(|name| name != actual)
+                || (thread.is_none()
+                    && ctx
+                        .has_portal(actual)
+                        .await
+                        .map_err(BridgeError::before_send)?)
+            {
+                return Err(BridgeError::Rejected(
+                    "Google Chat parent is outside this portal".into(),
+                ));
+            }
+            thread = Some(actual);
+        }
+        if let Some(name) = thread {
+            payload["thread"] = json!({"name":name});
+            request = request.query(&[("messageReplyOption", "REPLY_MESSAGE_OR_FAIL")]);
+        }
+        let value = send_json_expect_status(request.json(&payload), "Google Chat send").await?;
+        if thread.is_some_and(|name| value["thread"]["name"] != name) {
+            return Err(BridgeError::App(
+                "Google Chat thread receipt mismatch".into(),
+            ));
+        }
         // The message resource name returned on success looks like spaces/AAA/messages/BBB.CCC.
         let name = webhook::str_at(&value, "/name").unwrap_or_default();
         google_message_url(space, name)?;
@@ -287,8 +319,24 @@ fn google_space(channel: &str) -> Result<&str> {
         .ok_or_else(|| BridgeError::App("invalid Google Chat space resource name".into()))
 }
 
+fn thread_in_space(space: &str, name: &str) -> bool {
+    name.strip_prefix(&format!("{space}/threads/"))
+        .is_some_and(resource_segment)
+}
+
+fn google_location(channel: &str) -> Result<(&str, Option<&str>)> {
+    if let Some((space, id)) = channel.split_once("/threads/") {
+        if !resource_segment(id) {
+            return Err(BridgeError::App("invalid Google Chat thread".into()));
+        }
+        Ok((google_space(space)?, Some(channel)))
+    } else {
+        Ok((google_space(channel)?, None))
+    }
+}
+
 fn google_message_url(channel: &str, name: &str) -> Result<String> {
-    let space = google_space(channel)?;
+    let (space, _) = google_location(channel)?;
     if !name
         .strip_prefix(&format!("{space}/messages/"))
         .is_some_and(resource_segment)
@@ -348,8 +396,8 @@ async fn google_delete(ctx: &MessageContext, url: &str, token: &str) -> Result<(
     if response.status().is_success() || response.status().as_u16() == 404 {
         return Ok(());
     }
-    Err(arkret_bridge_messaging::vendor_http_error(
-        response.status().as_u16(),
+    Err(arkret_bridge_messaging::vendor_response_error(
+        &response,
         format!("Google Chat delete failed: {}", response.status()),
     ))
 }
@@ -408,6 +456,10 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
         webhook::bad_request(res, "Google Chat identity missing");
         return;
     };
+    if google_space(&channel).is_err() {
+        webhook::bad_request(res, "Invalid Google Chat space");
+        return;
+    }
     let Ok(url) = google_message_url(&channel, &message_id) else {
         webhook::bad_request(res, "Invalid Google Chat message location");
         return;
@@ -449,10 +501,35 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
         webhook::unauthorized(res, "Google Chat message mismatch");
         return;
     }
+    // Use the server-read thread resource. A thread is not a Message ID.
+    let channel = if let Some(name) = webhook::str_at(&message, "/thread/name") {
+        if !thread_in_space(&channel, name) {
+            webhook::unauthorized(res, "Google Chat thread outside verified space");
+            return;
+        }
+        match state.ctx.has_portal(name).await {
+            Ok(true) => name.to_owned(),
+            Ok(false) if message["threadReply"] == true => {
+                webhook::ok_json(res, json!({"ok":true}));
+                return;
+            }
+            Ok(false) => channel,
+            Err(_) => {
+                webhook::submission_retry(res);
+                return;
+            }
+        }
+    } else if message["threadReply"] == true {
+        webhook::bad_request(res, "Google Chat reply lacks thread identity");
+        return;
+    } else {
+        channel
+    };
     let message = &message;
     let Some(text) = webhook::str_at(message, "/text") else {
-        if let Some((channel, user, message_id, media_kind)) =
-            googlechat_unsupported_media(&body, message)
+        if message["attachment"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
         {
             if webhook::unsupported_media_deduped(
                 &state.ctx,
@@ -461,7 +538,7 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
                 channel,
                 user,
                 message_id,
-                media_kind,
+                "attachment",
             )
             .await
                 == webhook::SubmitResponseBody::Retry
@@ -481,6 +558,8 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
         "googlechat",
         &state.replay,
         InboundAppMessage {
+            mentioned_users: Vec::new(),
+            reply_to_id: None,
             app_channel: channel,
             app_user: user,
             app_message_id: message_id,
@@ -489,49 +568,4 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
     )
     .await;
     webhook::respond_submit(res, outcome);
-}
-
-fn googlechat_unsupported_media(
-    body: &Value,
-    message: &Value,
-) -> Option<(String, String, String, &'static str)> {
-    let has_attachments = message
-        .get("attachment")
-        .and_then(Value::as_array)
-        .is_some_and(|attachments| !attachments.is_empty());
-    if !has_attachments {
-        return None;
-    }
-    Some((
-        webhook::first_string_at(message, &["/space/name", "/thread/name"])
-            .or_else(|| webhook::string_at(body, "/space/name"))
-            .unwrap_or_default(),
-        webhook::first_string_at(body, &["/user/name", "/sender/name"]).unwrap_or_default(),
-        webhook::non_empty_string_at(message, "/name")?,
-        "attachment",
-    ))
-}
-
-#[cfg(test)]
-mod media_tests {
-    use super::*;
-
-    #[test]
-    fn googlechat_unsupported_media_extracts_attachment_message() {
-        let body = json!({
-            "type": "MESSAGE",
-            "user": {"name": "users/123"},
-            "message": {
-                "name": "spaces/AAA/messages/BBB",
-                "space": {"name": "spaces/AAA"},
-                "attachment": [{"name": "attachments/1"}]
-            }
-        });
-        let message = body.get("message").unwrap();
-        let media = googlechat_unsupported_media(&body, message).expect("unsupported media");
-        assert_eq!(media.0, "spaces/AAA");
-        assert_eq!(media.1, "users/123");
-        assert_eq!(media.2, "spaces/AAA/messages/BBB");
-        assert_eq!(media.3, "attachment");
-    }
 }

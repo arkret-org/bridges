@@ -38,6 +38,95 @@ pub(super) fn gateway_binding(
 }
 
 impl ManagedDeviceRuntime {
+    /// Read-only authority check for an optional native ping. Do not create a
+    /// Device or a terminal child as a side effect of rendering a reference.
+    pub async fn can_forward_ghost_mention(
+        &self,
+        recipient: &NativeContentRecipient,
+        protocol: &str,
+        instance: &str,
+        location: &str,
+        strand: &arkret::StrandId,
+    ) -> Result<bool> {
+        let scope = recipient.scope();
+        let realm = scope.require_realm_id()?;
+        let gateway = recipient.actor_id();
+        if self.gateway_for_realm(realm).await? != *gateway {
+            return Ok(false);
+        }
+        let binding = GhostChannelBinding {
+            protocol: protocol.to_owned(),
+            instance_id: instance.to_owned(),
+            location_id: location.to_owned(),
+            strand_id: strand.clone(),
+        };
+        binding.validate()?;
+        let route = self.edge.realm_route(realm).await?;
+        let service = ActorId::service(self.edge.service_actor_id().clone());
+        let children = route.client.effective_grants(realm, gateway).await?;
+        let parents = route.client.effective_grants(realm, &service).await?;
+        let action = "ak.message.create";
+        let authority = |grant: &CapabilityGrant, who: &ActorId| {
+            let mut found = grant
+                .constraints
+                .iter()
+                .filter(|c| c.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority));
+            let current = found.next()?;
+            (found.next().is_none()
+                && grant.realm_id.as_ref() == Some(realm)
+                && matches!(&grant.subject,CapabilitySubject::Actor(actor) if actor==who)
+                && parent_scope_candidate(grant, scope)
+                && grant.actions.iter().any(|a| a == action)
+                && current.constraint_kind == GrantConstraintKind::AuthorityControl
+                && current.effect == GrantConstraintEffect::Allow
+                && current.applet_id.as_ref() == Some(self.edge.applet_identifier())
+                && current.registration_epoch.is_some()
+                && current.executed_by.as_ref() == Some(who)
+                && (current.applies_to_actions.is_empty()
+                    || current.applies_to_actions.iter().any(|a| a == action))
+                && current
+                    .allowed_channel_bindings
+                    .as_ref()
+                    .is_some_and(|b| b.contains(&binding)))
+            .then(|| current.clone())
+        };
+        for row in &children.grants {
+            let child = &row.grant;
+            let [IssuerAuthorityRef::Grant { grant_id }] = child.issuer_authority_refs.as_slice()
+            else {
+                continue;
+            };
+            if child.issuer_id != service
+                || !child.constraints.iter().any(|c| {
+                    c.constraint_kind == GrantConstraintKind::AuthorityControl
+                        && c.constraint_subkind.is_none()
+                        && c.effect == GrantConstraintEffect::Allow
+                        && c.max_authority_depth == Some(0)
+                        && c.authority_regrant_allowed == Some(false)
+                })
+            {
+                continue;
+            }
+            let Some(c) = authority(child, gateway) else {
+                continue;
+            };
+            let Some(row) = parents.grants.iter().find(|r| &r.grant.id == grant_id) else {
+                continue;
+            };
+            let Some(p) = authority(&row.grant, &service) else {
+                continue;
+            };
+            if p.permits_gateway_child(&c)
+                && canonical_sha256(&self.exact_source_grant(scope, grant_id, None).await?)?
+                    == canonical_sha256(&row.grant)?
+            {
+                recipient.validate_current().await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn matches_producer(
         &self,
         event: &arkret::Event,

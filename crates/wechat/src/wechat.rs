@@ -30,8 +30,6 @@ fn wechat_errcode_ok(body: &Value) -> bool {
 
 const WECHAT_OFFICIAL_BASE: &str = "https://api.weixin.qq.com/cgi-bin";
 const WECHAT_WORK_BASE: &str = "https://qyapi.weixin.qq.com/cgi-bin";
-/// Fallback validity (seconds) when the API omits `expires_in`.
-const WECHAT_TOKEN_FALLBACK: Duration = Duration::from_secs(7000);
 const WECHAT_TIMESTAMP_WINDOW_SECS: i64 = 5 * 60;
 
 /// WeChat bridge adapter.
@@ -112,8 +110,15 @@ impl WechatApp {
     /// Returns an `access_token`, served from the cache until it nears the
     /// vendor-reported expiry, then re-fetched.
     async fn access_token(&self, ctx: &Arc<MessageContext>) -> Result<String> {
-        self.token_cache
-            .get_or_try_refresh(|| async {
+        fetch_vendor_token(
+            &self.token_cache,
+            "WeChat token",
+            VendorTokenCheck::JsonBody(|body| {
+                body.get("errcode").is_none() || wechat_errcode_ok(body)
+            }),
+            "/access_token",
+            "/expires_in",
+            || {
                 let request = match self.mode() {
                     WechatMode::Work => ctx
                         .http
@@ -128,19 +133,10 @@ impl WechatApp {
                             ("secret", self.cred_secret.as_str()),
                         ]),
                 };
-                fetch_vendor_token(
-                    request,
-                    "WeChat token",
-                    VendorTokenCheck::JsonBody(|body| {
-                        body.get("errcode").is_none() || wechat_errcode_ok(body)
-                    }),
-                    "/access_token",
-                    "/expires_in",
-                    WECHAT_TOKEN_FALLBACK,
-                )
-                .await
-            })
-            .await
+                Ok(request)
+            },
+        )
+        .await
     }
 }
 
@@ -500,6 +496,8 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         "wechat",
         &state.replay_window,
         InboundAppMessage {
+            mentioned_users: Vec::new(),
+            reply_to_id: None,
             app_channel: channel,
             app_user: user,
             app_message_id: message_id,

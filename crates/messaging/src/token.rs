@@ -3,7 +3,7 @@ use std::time::Duration;
 use arkret_bridge_runtime::{BridgeError, Result};
 use serde_json::Value;
 
-use crate::{send_json_expect, send_json_expect_status};
+use crate::send_json_expect_status;
 
 /// How a vendor token response reports request success.
 #[derive(Clone, Copy)]
@@ -14,26 +14,27 @@ pub enum VendorTokenCheck {
     JsonBody(fn(&Value) -> bool),
 }
 
-/// Fetch a vendor access token with the shared HTTP/JSON/token/TTL skeleton.
-///
-/// `token_pointer` and `ttl_pointer` are JSON Pointers into the response body.
-/// Missing or non-numeric TTL values fall back to `fallback_ttl`; a missing or
-/// empty token is an error.
+/// Build credentials lazily after the shared cache checks its persisted TTL.
+/// Never quote vendor token responses in errors (even on HTTP 200 rejection).
 pub async fn fetch_vendor_token(
-    request: reqwest::RequestBuilder,
+    cache: &arkret_bridge_runtime::cache::TokenCache,
     label: &str,
     check: VendorTokenCheck,
     token_pointer: &str,
     ttl_pointer: &str,
-    fallback_ttl: Duration,
-) -> Result<(String, Duration)> {
-    let body = match check {
-        VendorTokenCheck::HttpStatus => send_json_expect_status(request, label).await?,
-        VendorTokenCheck::JsonBody(is_success) => {
-            send_json_expect(request, label, is_success).await?
-        }
-    };
-    vendor_token_from_body(&body, label, token_pointer, ttl_pointer, fallback_ttl)
+    build: impl FnOnce() -> Result<reqwest::RequestBuilder>,
+) -> Result<String> {
+    cache
+        .get_or_try_refresh(|| async {
+            let body = send_json_expect_status(build()?, label).await?;
+            if let VendorTokenCheck::JsonBody(ok) = check
+                && !ok(&body)
+            {
+                return Err(BridgeError::Authentication);
+            }
+            vendor_token_from_body(&body, label, token_pointer, ttl_pointer)
+        })
+        .await
 }
 
 fn vendor_token_from_body(
@@ -41,75 +42,33 @@ fn vendor_token_from_body(
     label: &str,
     token_pointer: &str,
     ttl_pointer: &str,
-    fallback_ttl: Duration,
 ) -> Result<(String, Duration)> {
     let token = body
         .pointer(token_pointer)
         .and_then(Value::as_str)
-        .filter(|token| !token.trim().is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            BridgeError::App(format!("{label} response missing token at {token_pointer}"))
-        })?;
-    let ttl = body
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(BridgeError::Authentication)?;
+    // QQ returns decimal seconds as a string. Do not guess a lifetime when
+    // a vendor omits the expiration or reports an invalid duration.
+    let seconds = body
         .pointer(ttl_pointer)
-        .and_then(Value::as_u64)
-        .map(Duration::from_secs)
-        .unwrap_or(fallback_ttl);
-    Ok((token, ttl))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .filter(|v| *v > 0 && *v <= u32::MAX as u64)
+        .ok_or_else(|| BridgeError::Schema(format!("{label} missing valid token lifetime")))?;
+    Ok((token.to_owned(), Duration::from_secs(seconds)))
 }
 
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn vendor_token_from_body_reads_token_and_ttl() {
-        let (token, ttl) = vendor_token_from_body(
-            &json!({
-                "data": {
-                    "access_token": "tok",
-                    "expires_in": 123
-                }
-            }),
-            "Example token",
+#[test]
+fn vendor_token_expiry_in_seconds() {
+    for ttl in [serde_json::json!(123), serde_json::json!("123")] {
+        let (token, lifetime) = vendor_token_from_body(
+            &serde_json::json!({"data":{"access_token":"tok","expires_in":ttl}}),
+            "token",
             "/data/access_token",
             "/data/expires_in",
-            Duration::from_secs(60),
         )
         .unwrap();
-
         assert_eq!(token, "tok");
-        assert_eq!(ttl, Duration::from_secs(123));
-    }
-
-    #[test]
-    fn vendor_token_from_body_uses_fallback_ttl() {
-        let (_, ttl) = vendor_token_from_body(
-            &json!({ "access_token": "tok" }),
-            "Example token",
-            "/access_token",
-            "/expires_in",
-            Duration::from_secs(60),
-        )
-        .unwrap();
-
-        assert_eq!(ttl, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn vendor_token_from_body_rejects_missing_token() {
-        let err = vendor_token_from_body(
-            &json!({ "access_token": "" }),
-            "Example token",
-            "/access_token",
-            "/expires_in",
-            Duration::from_secs(60),
-        )
-        .unwrap_err();
-
-        assert!(err.to_string().contains("missing token"));
+        assert_eq!(lifetime, Duration::from_secs(123));
     }
 }

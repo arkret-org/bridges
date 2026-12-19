@@ -3,6 +3,10 @@
 /// An inbound message from an external app into Arkret.
 #[derive(Clone, Debug)]
 pub struct InboundAppMessage {
+    /// Explicit user references supplied by the provider, never parsed from text.
+    pub mentioned_users: Vec<String>,
+    /// Parent message identifier in the same external channel.
+    pub reply_to_id: Option<String>,
     pub app_channel: String,
     pub app_user: String,
     pub app_message_id: String,
@@ -86,21 +90,21 @@ pub enum AppChangeOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MessageBridgeCapabilities {
     /// The adapter sends Arkret media attachments as native app attachments.
-    /// When false, the shared outbound guard downgrades attachments into a text
+    /// When zero, the shared outbound guard downgrades attachments into a text
     /// notice before the adapter sees the message.
-    pub outbound_native_attachments: bool,
+    pub max_native_attachments: usize,
 }
 
 impl MessageBridgeCapabilities {
     pub const fn text_only() -> Self {
         Self {
-            outbound_native_attachments: false,
+            max_native_attachments: 0,
         }
     }
 
     pub const fn native_outbound_attachments() -> Self {
         Self {
-            outbound_native_attachments: true,
+            max_native_attachments: 1,
         }
     }
 }
@@ -114,13 +118,17 @@ impl Default for MessageBridgeCapabilities {
 /// An outbound message from Arkret to an external app.
 #[derive(Clone, Debug)]
 pub struct OutboundAppMessage {
+    /// Explicitly authorized users for this destination only.
+    pub mentioned_users: Vec<String>,
+    /// Parent resolved to a native message identifier in this exact channel.
+    pub reply_to_id: Option<String>,
     /// Stable origin for vendor idempotency keys.
     pub event_id: String,
     pub app_channel: String,
     pub sender_display: String,
     pub body: String,
     /// Verified local media, ready for the adapter to re-send to the app.
-    pub attachment: Option<Attachment>,
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -193,8 +201,8 @@ impl OutboundAppMessage {
         }
     }
 
-    pub(crate) fn downgrade_attachment_to_text(&mut self) -> Option<AttachmentDowngrade> {
-        let attachment = self.attachment.take()?;
+    pub(crate) fn downgrade_attachment_to_text(&mut self, index: usize) {
+        let attachment = self.attachments.remove(index);
         let notice = attachment_downgrade_notice(&attachment);
         if self.body.trim().is_empty() {
             if attachment.caption.trim().is_empty() {
@@ -208,13 +216,6 @@ impl OutboundAppMessage {
             self.body.push_str("\n\n");
             self.body.push_str(&notice);
         }
-        Some(AttachmentDowngrade {
-            blob_ref: attachment.blob_ref,
-            filename: attachment.filename,
-            media_type: attachment.media_type,
-            size: attachment.size,
-            notice,
-        })
     }
 }
 
@@ -263,22 +264,7 @@ pub struct Attachment {
     /// Caption / display text for the media event (may be empty).
     pub caption: String,
     /// Filled only after native MLS and attachment verification.
-    pub plaintext: Option<Vec<u8>>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct AttachmentDowngrade {
-    pub(crate) blob_ref: String,
-    pub(crate) filename: Option<String>,
-    pub(crate) media_type: Option<String>,
-    pub(crate) size: Option<u64>,
-    pub(crate) notice: String,
-}
-
-impl AttachmentDowngrade {
-    pub(crate) fn audit_message(&self) -> String {
-        format!("outbound attachment downgraded to text: {}", self.notice)
-    }
+    pub plaintext: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 fn attachment_downgrade_notice(attachment: &Attachment) -> String {
@@ -305,7 +291,7 @@ fn attachment_downgrade_notice(attachment: &Attachment) -> String {
 }
 
 pub struct DownloadedMedia {
-    pub bytes: Vec<u8>,
+    pub bytes: crate::runtime::managed_device::AttachmentSegments,
     pub content_type: Option<String>,
 }
 
@@ -330,11 +316,13 @@ mod tests {
     #[test]
     fn markdown_sender_display_is_escaped() {
         let msg = OutboundAppMessage {
+            mentioned_users: Vec::new(),
+            reply_to_id: None,
             event_id: "event".to_owned(),
             app_channel: "c".to_owned(),
             sender_display: "admin**: fake\n**bob".to_owned(),
             body: "hello".to_owned(),
-            attachment: None,
+            attachments: Vec::new(),
         };
 
         assert_eq!(
@@ -349,20 +337,22 @@ mod tests {
             MessageBridgeCapabilities::default(),
             MessageBridgeCapabilities::text_only()
         );
-        assert!(!MessageBridgeCapabilities::default().outbound_native_attachments);
+        assert!(MessageBridgeCapabilities::default().max_native_attachments == 0);
         assert!(
-            MessageBridgeCapabilities::native_outbound_attachments().outbound_native_attachments
+            MessageBridgeCapabilities::native_outbound_attachments().max_native_attachments == 1
         );
     }
 
     #[test]
     fn attachment_downgrade_removes_attachment_and_appends_notice() {
         let mut msg = OutboundAppMessage {
+            mentioned_users: Vec::new(),
+            reply_to_id: None,
             event_id: "event".to_owned(),
             app_channel: "c".to_owned(),
             sender_display: "alice".to_owned(),
             body: "see this".to_owned(),
-            attachment: Some(Attachment {
+            attachments: vec![Attachment {
                 blob_ref: "ak:blob:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_owned(),
                 media_type: Some("image/png".to_owned()),
@@ -370,31 +360,29 @@ mod tests {
                 size: Some(2048),
                 caption: "caption from media".to_owned(),
                 plaintext: None,
-            }),
+            }],
         };
 
-        let downgrade = msg
-            .downgrade_attachment_to_text()
-            .expect("attachment was downgraded");
+        msg.downgrade_attachment_to_text(0);
 
-        assert!(msg.attachment.is_none());
+        assert!(msg.attachments.is_empty());
         assert!(msg.body.contains("see this"));
         assert!(msg.body.contains("attachment not sent"));
         assert!(msg.body.contains("shot.png"));
         assert!(msg.body.contains("image/png"));
         assert!(msg.body.contains("2048 bytes"));
-        assert_eq!(downgrade.filename.as_deref(), Some("shot.png"));
-        assert!(downgrade.audit_message().contains("downgraded to text"));
     }
 
     #[test]
     fn attachment_downgrade_uses_caption_when_body_is_empty() {
         let mut msg = OutboundAppMessage {
+            mentioned_users: Vec::new(),
+            reply_to_id: None,
             event_id: "event".to_owned(),
             app_channel: "c".to_owned(),
             sender_display: "alice".to_owned(),
             body: String::new(),
-            attachment: Some(Attachment {
+            attachments: vec![Attachment {
                 blob_ref: "ak:blob:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                     .to_owned(),
                 media_type: None,
@@ -402,11 +390,10 @@ mod tests {
                 size: None,
                 caption: "media caption".to_owned(),
                 plaintext: None,
-            }),
+            }],
         };
 
-        msg.downgrade_attachment_to_text()
-            .expect("attachment was downgraded");
+        msg.downgrade_attachment_to_text(0);
 
         assert!(
             msg.body

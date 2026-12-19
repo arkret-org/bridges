@@ -13,7 +13,7 @@ pub enum BridgeError {
     AuditUnauthorized,
 
     #[error("vendor rate limit reached")]
-    RateLimited,
+    RateLimited(Option<std::time::Duration>),
 
     #[error("vendor authentication failed")]
     Authentication,
@@ -56,7 +56,7 @@ impl BridgeError {
             Self::Rejected(_)
             | Self::Config(_)
             | Self::NotSent(_)
-            | Self::RateLimited
+            | Self::RateLimited(_)
             | Self::Authentication => self,
             _ => Self::NotSent(self.to_string()),
         }
@@ -75,7 +75,7 @@ impl BridgeError {
         matches!(
             self,
             BridgeError::NotSent(_)
-                | BridgeError::RateLimited
+                | BridgeError::RateLimited(_)
                 | BridgeError::Arkret(_)
                 | BridgeError::Database(_)
                 | BridgeError::Runtime(_)

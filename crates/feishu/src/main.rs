@@ -2,7 +2,6 @@
 
 mod feishu;
 
-use arkret_bridge_messaging::bridge_main;
 use serde::Deserialize;
 
 use crate::feishu::FeishuApp;
@@ -22,16 +21,17 @@ struct AppConfig {
     encrypt_key: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main("arkret <-> Feishu bridge", |app: AppConfig, ctx| {
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> Feishu bridge",
+    |app: AppConfig, ctx| {
+        let cache = ctx.token_cache(&format!("feishu:{}", app.app_id));
         Ok(FeishuApp::new(
             app.app_id,
             app.app_secret,
             app.verification_token,
             app.encrypt_key,
-            ctx.token_cache("feishu_tenant_access_token"),
+            cache,
         ))
-    })
-    .await
-}
+    }
+);

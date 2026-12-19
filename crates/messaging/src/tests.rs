@@ -2,7 +2,7 @@ use arkret::{ContentBlockKind, MessageCreatePayload};
 use serde_json::json;
 
 use crate::content::{
-    build_message_create_payload, extract_attachment, extract_plain_body, extract_strand_id,
+    build_message_create_payload, extract_attachments, extract_plain_body, extract_strand_id,
     media_content_block, media_content_kind, text_content_block,
 };
 use crate::types::{AppChangeOutcome, AppDeleteReason, Attachment};
@@ -68,7 +68,7 @@ fn media_attachment() -> Attachment {
 
 #[test]
 fn text_payload_matches_message_create_schema_shape() {
-    let content = text_content_block("hello").unwrap();
+    let content = text_content_block("hello", false);
     let payload =
         serde_json::to_value(build_message_create_payload(STRAND_ID, content, Vec::new()).unwrap())
             .unwrap();
@@ -140,7 +140,7 @@ fn extraction_reads_spec_shaped_payloads() {
 
     assert_eq!(extract_plain_body(&payload).unwrap(), "look at this");
     assert_eq!(extract_strand_id(&payload), Some(STRAND_ID));
-    let extracted = extract_attachment(&payload).unwrap().expect("attachment");
+    let extracted = extract_attachments(&payload).unwrap().remove(0);
     assert_eq!(extracted.blob_ref, att.blob_ref);
     assert_eq!(extracted.media_type.as_deref(), Some("image/png"));
     assert_eq!(extracted.filename.as_deref(), Some("shot.png"));
@@ -165,12 +165,16 @@ fn extraction_handles_composite_payloads() {
                     "mime_type": "application/pdf",
                     "filename": "spec.pdf",
                     "size_bytes": 7
-                }
+                },
+                {"kind":"ak.content.image","body":"chart","blob_ref":format!("ak:blob:sha256:{}", "c".repeat(64)), "mime_type":"image/png","filename":"chart.png"}
             ]
         }
     }))
     .unwrap();
-    let extracted = extract_attachment(&composite).unwrap().expect("attachment");
+    let parts = extract_attachments(&composite).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].filename.as_deref(), Some("chart.png"));
+    let extracted = &parts[0];
     assert_eq!(extracted.filename.as_deref(), Some("spec.pdf"));
     assert_eq!(extracted.size, Some(7));
 }

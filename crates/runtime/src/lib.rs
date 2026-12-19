@@ -42,12 +42,12 @@ pub mod app;
 pub mod applet_configuration;
 mod arkret_edge;
 mod authoring;
-pub mod backoff;
+pub use arkret_bridge_scheduling::{backoff, queue};
 pub mod blocking;
 pub mod cache;
 mod completion_delivery;
 mod config;
-#[cfg(any(feature = "web", test))]
+#[cfg(feature = "web")]
 pub mod did_binding;
 mod error;
 mod file_authoring_store;
@@ -62,7 +62,6 @@ mod managed_authoring;
 pub mod managed_device;
 #[cfg(feature = "managed-authoring")]
 pub mod manager_archive;
-pub mod queue;
 mod realm_governance;
 mod replay_guard;
 mod service_identity;
@@ -76,7 +75,7 @@ pub mod web;
 #[cfg(feature = "runtime")]
 use std::sync::Arc;
 
-pub use app::{AppletResolver, ResolvedActor, ResolvedRealm};
+pub use app::{AppletResolver, ResolvedActor, ResolvedLocation, ResolvedRealm};
 #[cfg(feature = "runtime")]
 pub use app::{BridgeApp, BridgeContext};
 pub use arkret_edge::{ArkretEdge, PRODUCER_DIGEST_SUITE, VerifiedManagedCompletion};

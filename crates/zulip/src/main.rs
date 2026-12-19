@@ -2,7 +2,6 @@
 
 mod zulip;
 
-use arkret_bridge_messaging::bridge_main;
 use serde::Deserialize;
 
 use crate::zulip::ZulipApp;
@@ -16,14 +15,14 @@ struct AppConfig {
     api_key: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main("arkret <-> Zulip bridge", |app: AppConfig, _ctx| {
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> Zulip bridge",
+    |app: AppConfig, _ctx| {
         Ok(ZulipApp::new(
             app.site.trim_end_matches('/').to_owned(),
             app.bot_email,
             app.api_key,
         ))
-    })
-    .await
-}
+    }
+);

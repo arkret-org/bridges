@@ -1,5 +1,6 @@
 //! Independent workers retain one genuine Device reader per host incarnation.
 
+use arkret_bridge_scheduling::VendorCooldown;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tokio::sync::{Notify, Semaphore};
@@ -226,6 +227,9 @@ async fn cleanup(runtime: &ManagedDeviceRuntime, device: &ManagedDevice) -> Resu
 }
 
 struct WorkerLimits {
+    // Shared by the Devices using this adapter credential. Never sleep
+    // while holding this mutex, a Realm queue guard or a worker permit.
+    cooldown: VendorCooldown,
     receive: Semaphore,
     output: Semaphore,
     realms: crate::queue::ChannelQueue,
@@ -234,6 +238,7 @@ struct WorkerLimits {
 impl WorkerLimits {
     fn new() -> Self {
         Self {
+            cooldown: Default::default(),
             receive: Semaphore::new(8),
             output: Semaphore::new(8),
             realms: crate::queue::ChannelQueue::new(),
@@ -265,7 +270,15 @@ impl WorkerLimits {
             .run(realm, || async {
                 let _permit = self.output.acquire().await.expect("output pool stays open");
                 check_device()?;
-                send.await
+                let remaining = self.cooldown.remaining();
+                if !remaining.is_zero() {
+                    return Err(BridgeError::RateLimited(Some(remaining)));
+                }
+                let result = send.await;
+                if let Err(BridgeError::RateLimited(Some(delay))) = &result {
+                    self.cooldown.defer(*delay);
+                }
+                result
             })
             .await
     }
@@ -346,8 +359,10 @@ fn spawn_worker(
             return receive.await;
         };
         let output = async {
+            let mut backoff = arkret_retry::RetrySchedule::arkret_default();
             loop {
                 ready.notified().await;
+                limits.cooldown.wait().await;
                 let result = limits
                     .output(realm.as_str(), || reader.check_device(&device), async {
                         // Recovery must not spend the first send on an epoch
@@ -365,6 +380,13 @@ fn spawn_worker(
                         .await
                     })
                     .await;
+                if let Err(BridgeError::RateLimited(hint)) = &result {
+                    let delay = backoff.next_delay_with_hint(*hint);
+                    limits.cooldown.defer(delay);
+                    ready.notify_one();
+                } else {
+                    backoff.reset();
+                }
                 if let Err(error) = result {
                     tracing::warn!(actor = %device.actor_id, %error, "native adapter output remains pending");
                 }

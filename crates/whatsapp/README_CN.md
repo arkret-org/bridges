@@ -1,5 +1,7 @@
 # arkret-bridge-whatsapp
 
+按 `phone_number_id` 核对整批来源。图片、视频和文档保留原说明文字与消息编号，使用 `context.id` 接收入站回复并以 `context.message_id` 发送原生回复。
+
 Rust 实现的 **arkret ⇄ WhatsApp** 桥接。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧仅使用
 [`reqwest`](https://crates.io/crates/reqwest) 直连
@@ -21,16 +23,18 @@ Rust 实现的 **arkret ⇄ WhatsApp** 桥接。基于共享核心
 
 ## 快速开始
 
+先按[部署说明](../../README.zh.md)配置 Service、Station、归档密钥和网关。
+
 ```bash
 cp config/config.sample.yaml config.yaml
-# 填入 arkret.access_token / signing_key_seed_hex 与
+# 填入 arkret 的身份解析材料、签名种子、受管设备授权及网关映射 与
 # app.phone_number_id / access_token / verify_token / app_secret
 cargo run -p arkret-bridge-whatsapp -- --config config.yaml
 ```
 
 ## 配置要点
 
-- `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
+- `arkret.*`:arkret 接入(server_url、service_did、applet_id、service_resolution、签名种子及受管设备授权)。
 - `app.phone_number_id`:发送方电话号码 ID(出站 URL 路径段)。
 - `app.access_token`:Cloud API 令牌(Bearer)。
 - `app.verify_token`:webhook 校验回显令牌(入站接入时使用)。

@@ -1,6 +1,6 @@
-//! QQ adapter (OneBot v11 HTTP API, pure reqwest).
+//! Select one isolated QQ API per installation.
 //!
-//! - Inbound (QQ -> arkret): OneBot HTTP reports are accepted at `/webhooks/qq`.
+//! OneBot HTTP reports and QQ Bot events have independent signing and identity rules.
 //! - Outbound (arkret → QQ): [`MessageBridge::send_to_app`] uses the origin-bound gateway to POST to OneBot
 //!   `send_msg`.
 
@@ -18,7 +18,7 @@ use salvo::prelude::*;
 use serde_json::{Value, json};
 
 /// QQ bridge adapter.
-pub struct QqApp {
+pub struct OneBot {
     /// OneBot HTTP API base, e.g. `http://127.0.0.1:5700`.
     onebot_url: String,
     http: arkret_bridge_messaging::runtime::VendorHttp,
@@ -29,7 +29,7 @@ pub struct QqApp {
     signing_secret: String,
 }
 
-impl QqApp {
+impl OneBot {
     pub fn new(
         onebot_url: impl Into<String>,
         access_token: Option<String>,
@@ -45,12 +45,7 @@ impl QqApp {
     }
 }
 
-#[async_trait]
-impl MessageBridge for QqApp {
-    fn name(&self) -> &str {
-        "qq"
-    }
-
+impl OneBot {
     async fn send_to_app(
         &self,
         _ctx: Arc<MessageContext>,
@@ -115,8 +110,9 @@ impl MessageBridge for QqApp {
         send_json_expect(request, "QQ recall", qq_send_ok).await?;
         Ok(())
     }
-
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
+}
+impl OneBot {
+    fn router(&self, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         let signing_secret = self.signing_secret.clone();
         if signing_secret.trim().is_empty() {
             return Err(BridgeError::Config("QQ signing_secret is required".into()));
@@ -286,6 +282,8 @@ async fn qq_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         "qq",
         &state.replay,
         InboundAppMessage {
+            mentioned_users: Vec::new(),
+            reply_to_id: None,
             app_channel: channel,
             app_user: user,
             app_message_id: message_id,
@@ -414,5 +412,42 @@ mod tests {
         assert!(qq_send_ok(&json!({"status": "ok", "retcode": 0})));
         assert!(!qq_send_ok(&json!({"status": "failed", "retcode": 100})));
         assert!(!qq_send_ok(&json!({"status": "ok"})));
+    }
+}
+
+pub enum QqApp {
+    OneBot(OneBot),
+    Official(crate::official::Official),
+}
+
+#[async_trait]
+impl MessageBridge for QqApp {
+    fn name(&self) -> &str {
+        match self {
+            Self::OneBot(_) => "qq",
+            Self::Official(_) => "qq-official",
+        }
+    }
+    async fn send_to_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        msg: OutboundAppMessage,
+    ) -> Result<AppMessageRef> {
+        match self {
+            Self::OneBot(app) => app.send_to_app(ctx, msg).await,
+            Self::Official(app) => app.send(&ctx, msg).await,
+        }
+    }
+    async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
+        match self {
+            Self::OneBot(app) => app.redact_in_app(ctx, channel, id).await,
+            Self::Official(app) => app.redact(&ctx, channel, id).await,
+        }
+    }
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
+        match self.as_ref() {
+            Self::OneBot(app) => app.router(ctx),
+            Self::Official(app) => Ok(Some(app.router(ctx))),
+        }
     }
 }

@@ -38,10 +38,9 @@ pub trait TokenStore: Send + Sync + 'static {
 /// expiry, so every replica observes the token most recently fetched by any
 /// replica.
 ///
-/// Concurrent misses may each trigger a refresh (last write wins); this is
-/// acceptable for a low-frequency token fetch and matches the vendor semantics
-/// where the newest issued token is the live one.
+/// Serialize refreshes for this cache. Replicas share the backing store.
 pub struct TokenCache {
+    refresh_lock: tokio::sync::Mutex<()>,
     store: Arc<dyn TokenStore>,
     /// The store key this cache reads/writes (unique per bridge + purpose,
     /// e.g. `wechat_access_token`).
@@ -64,6 +63,7 @@ impl TokenCache {
     ) -> Self {
         Self {
             store,
+            refresh_lock: tokio::sync::Mutex::new(()),
             cache_key: cache_key.into(),
             refresh_skew,
         }
@@ -79,6 +79,7 @@ impl TokenCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(String, Duration)>>,
     {
+        let _guard = self.refresh_lock.lock().await;
         let now = unix_now();
         let skew = self.refresh_skew.as_secs().min(i64::MAX as u64) as i64;
         let store = self.store.clone();

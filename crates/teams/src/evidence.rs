@@ -7,7 +7,6 @@ use arkret_bridge_messaging::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::Duration;
 use url::Url;
 
 #[derive(Deserialize)]
@@ -93,29 +92,46 @@ impl Location {
 }
 
 impl TeamsApp {
+    pub(crate) fn root_message<'a>(&'a self, conversation: &str) -> Result<Option<&'a str>> {
+        match self.graph.conversations.get(conversation) {
+            Some(Location::Channel {
+                root_message_id: Some(root),
+                ..
+            }) if !matches!(root.as_str(), "" | "." | "..") => Ok(Some(root)),
+            Some(
+                Location::Channel {
+                    root_message_id: None,
+                    ..
+                }
+                | Location::Chat { .. },
+            ) => Ok(None),
+            _ => Err(BridgeError::Config(
+                "unknown Teams conversation or invalid root".into(),
+            )),
+        }
+    }
+
     async fn graph_token(&self, ctx: &MessageContext) -> Result<String> {
-        self.graph_cache
-            .get_or_try_refresh(|| async {
+        fetch_vendor_token(
+            &self.graph_cache,
+            "Teams Graph token",
+            VendorTokenCheck::HttpStatus,
+            "/access_token",
+            "/expires_in",
+            || {
                 let token_url = format!(
                     "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
                     self.graph.tenant_id
                 );
-                fetch_vendor_token(
-                    ctx.http.post(token_url)?.form(&[
-                        ("client_id", self.app_id.as_str()),
-                        ("client_secret", self.app_password.as_str()),
-                        ("grant_type", "client_credentials"),
-                        ("scope", "https://graph.microsoft.com/.default"),
-                    ]),
-                    "Teams Graph token",
-                    VendorTokenCheck::HttpStatus,
-                    "/access_token",
-                    "/expires_in",
-                    Duration::from_secs(3600),
-                )
-                .await
-            })
-            .await
+                Ok(ctx.http.post(token_url)?.form(&[
+                    ("client_id", self.app_id.as_str()),
+                    ("client_secret", self.app_password.as_str()),
+                    ("grant_type", "client_credentials"),
+                    ("scope", "https://graph.microsoft.com/.default"),
+                ]))
+            },
+        )
+        .await
     }
 
     pub(crate) async fn verified_activity(
@@ -183,6 +199,16 @@ impl TeamsApp {
             if field(&msg, "/from/user/id")? != aad {
                 return Err(mismatch());
             }
+            // The bearer token does not authenticate the caller's replyToId.
+            // Only the Graph copy may determine the parent of a new message.
+            let parent = msg["replyToId"].as_str();
+            if let Some(root) = self.root_message(conversation)? {
+                if (target == root && parent.is_some()) || (target != root && parent != Some(root))
+                {
+                    return Err(mismatch());
+                }
+            }
+            activity["replyToId"] = msg["replyToId"].clone();
             if activity["type"] == "messageUpdate" {
                 activity["timestamp"] = field(&msg, "/lastEditedDateTime")?.into();
             }

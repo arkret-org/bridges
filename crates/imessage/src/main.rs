@@ -2,25 +2,29 @@
 
 mod imessage;
 
-use arkret_bridge_messaging::bridge_main;
 use serde::Deserialize;
 
 use crate::imessage::IMessageApp;
 
-/// iMessage is sent/received via HTTP gateways such as BlueBubbles / AirMessage.
+/// Local BlueBubbles server and dedicated loopback callback.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AppConfig {
     gateway_url: String,
-    password: Option<String>,
-    /// Required shared secret guarding the inbound `/webhooks/imessage` endpoint.
-    webhook_secret: String,
+    password: String,
+    callback_port: u16,
+    callback_key: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main("arkret <-> iMessage bridge", |app: AppConfig, _ctx| {
-        IMessageApp::new(app.gateway_url, app.password, app.webhook_secret)
-    })
-    .await
-}
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> iMessage bridge",
+    |app: AppConfig, _ctx| {
+        IMessageApp::new(
+            app.gateway_url,
+            app.password,
+            app.callback_port,
+            app.callback_key,
+        )
+    }
+);

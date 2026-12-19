@@ -1,46 +1,7 @@
 # arkret-bridge-dingtalk
 
-Rust 实现的 **arkret ⇄ 钉钉(DingTalk)** 桥接。基于共享核心
-[`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧仅使用
-[`reqwest`](https://crates.io/crates/reqwest) 直连钉钉开放平台 HTTP API。
+使用钉钉企业内部应用的 Stream 模式接收本企业群机器人消息。按照[配置示例](config/config.sample.yaml)填写应用凭据、机器人编码和 `bridge.tenant_id`，后者须等于机器人所在企业的 CorpId。用 `conversationId` 配置频道，`senderStaffId` 作为企业内发言人身份。
 
-## 架构
+在开发者后台启用 Stream 模式和机器人消息权限。桥主动从官方接口获取短期连接票据，只连接钉钉域名下的加密 WebSocket，不开放公网消息回调。订阅 `/v1.0/im/bot/messages/get`，检查机器人、企业和群会话后按 `msgId` 去重，处理完再应答。单聊与跨企业身份不在当前群机器人授权内。
 
-- **消息变更** 群机器人可使用发送时返回的 `processQueryKey` 与原会话 ID 撤回消息。
-- **入站(钉钉 → arkret)**:钉钉回调 webhook 先校验原生 `timestamp`/`sign`;由于该签名不覆盖
-  请求体,实际消息入库前还必须由可信 ingress 代理补充
-  `x-arkret-timestamp`/`x-arkret-signature-256` body HMAC,再经 `webhook::submit` →
-  `MessageContext::submit_app_message` 构造并签名 `ak.message.create` 事件提交到 arkret;`run`
-  为保活循环。
-- **出站(arkret → 钉钉)**:受管网关设备读取并验证原生事件，新消息调用 `send_to_app`，
-  用 `ctx.http`(reqwest)先以 `app_key`/`app_secret` 换取 `access_token`,再
-  POST 钉钉企业机器人发消息接口。
-- **映射**:频道↔realm、消息↔event、用户↔actor 存于 diesel 数据库(默认 sqlite)。
-
-## 快速开始
-
-```bash
-cp config/config.sample.yaml config.yaml
-# 填入 arkret.access_token / signing_key_seed_hex 与 app.app_key / app_secret / robot_code
-cargo run -p arkret-bridge-dingtalk -- --config config.yaml
-```
-
-## 配置要点
-
-- `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
-- `app.app_key` / `app.app_secret`:钉钉企业内部应用凭据,用于换取 access_token。
-- `app.robot_code`:钉钉机器人编码(robotCode)。
-- `app.webhook_body_hmac_secret`:入站消息体 HMAC 密钥,必填。签名格式为
-  `hex(HMAC-SHA256(secret, x-arkret-timestamp + "\n" + raw_body))`,放入
-  `x-arkret-signature-256`;时间戳为 Unix 秒。
-- `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。
-
-## 待完善(TODO)
-
-- `send_to_app` 中的发送接口 URL(群消息 `groupMessages/send` vs 单聊
-  `oToMessages/batchSend`)需按实际会话类型确认。
-- `access_token` 经 `TokenCache` 缓存,按 `expireIn` 提前 60s 刷新(不再每次现取)。
-- 入站 webhook 已接入(`webhook_router`);明文 outgoing-robot body 未被钉钉签名覆盖,因此未配置
-  body HMAC 时非 challenge 投递会 fail closed。Stream 长连(wss)模式可作为后续可选增强。
-
-契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。
+出站通过企业群消息接口发送文本。撤回须持有原会话与返回的 `processQueryKey`。禁止将连接票据、请求头或应用密钥记录到日志。

@@ -15,9 +15,11 @@ Rust 实现的 **arkret ⇄ 微信(企业微信 / 公众号)** 桥接。基于�
 
 ## 快速开始
 
+先按[部署说明](../../README.zh.md)配置 Service、Station、归档密钥和网关。
+
 ```bash
 cp config/config.sample.yaml config.yaml
-# 填入 arkret.access_token / signing_key_seed_hex 与 app.credential_id / credential_secret / agent_id
+# 填入 arkret 的身份解析材料、签名种子、受管设备授权及网关映射 与 app.credential_id / credential_secret / agent_id
 cargo run -p arkret-bridge-wechat -- --config config.yaml
 ```
 

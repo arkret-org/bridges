@@ -1,8 +1,4 @@
-//! iMessage adapter (via HTTP gateways such as BlueBubbles / AirMessage, pure reqwest).
-//!
-//! - Inbound (iMessage -> arkret): gateway JSON callbacks are accepted at `/webhooks/imessage`.
-//! - Outbound (arkret → iMessage): [`MessageBridge::send_to_app`] uses the origin-bound gateway to POST the
-//!   gateway's send endpoint (using BlueBubbles `/api/v1/message/text` as an example).
+//! Local BlueBubbles notifications identify a message to read back over authenticated REST.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,12 +9,12 @@ use arkret_bridge_messaging::{
 };
 use arkret_bridge_messaging::{
     AppMessageRef, InboundAppMessage, MessageBridge, MessageContext, OutboundAppMessage,
-    SenderRenderStyle, external_id, non_empty_owned, send_json_expect_status, webhook,
+    SenderRenderStyle, send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
 use salvo::prelude::*;
-use serde::Deserialize;
+
 use serde_json::{Value, json};
 
 /// iMessage bridge adapter.
@@ -26,25 +22,33 @@ pub struct IMessageApp {
     /// Gateway base, e.g. BlueBubbles' `http://127.0.0.1:1234`.
     gateway_url: String,
     http: arkret_bridge_messaging::runtime::VendorHttp,
-    /// Gateway access password (BlueBubbles uses it as the `?password=` query parameter).
-    password: Option<String>,
-    /// HMAC secret required on inbound webhook calls. When `None`, inbound
-    /// webhooks are rejected fail-closed.
-    webhook_secret: String,
+    password: String,
+    callback_port: u16,
+    callback_key: String,
 }
 
 impl IMessageApp {
     pub fn new(
-        gateway_url: impl Into<String>,
-        password: Option<String>,
-        webhook_secret: impl Into<String>,
+        gateway_url: String,
+        password: String,
+        callback_port: u16,
+        callback_key: String,
     ) -> Result<Self> {
-        let gateway_url = gateway_url.into();
+        if password.trim().is_empty()
+            || callback_port == 0
+            || callback_key.len() < 32
+            || !callback_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(BridgeError::Config("BlueBubbles requires a password, callback port and a URL-safe random key (32+ characters)".into()));
+        }
         Ok(Self {
-            http: arkret_bridge_messaging::runtime::VendorHttp::gateway(&gateway_url)?,
+            http: arkret_bridge_messaging::runtime::VendorHttp::loopback(&gateway_url)?,
             gateway_url,
             password,
-            webhook_secret: webhook_secret.into(),
+            callback_port,
+            callback_key,
         })
     }
 }
@@ -68,10 +72,10 @@ fn message_guid(id: &str) -> Result<&str> {
 impl IMessageApp {
     async fn post(&self, path: &str, payload: Value) -> Result<Value> {
         let base = self.gateway_url.trim_end_matches('/');
-        let mut req = self.http.post(format!("{base}/api/v1/message/{path}"))?;
-        if let Some(pw) = &self.password {
-            req = req.query(&[("password", pw)]);
-        }
+        let req = self
+            .http
+            .post(format!("{base}/api/v1/message/{path}"))?
+            .query(&[("password", &self.password)]);
         send_json_expect_status(req.json(&payload), "iMessage gateway").await
     }
 }
@@ -151,36 +155,31 @@ impl MessageBridge for IMessageApp {
         Ok(())
     }
 
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
-        let secret = self.webhook_secret.clone();
-        if secret.trim().is_empty() {
-            return Err(BridgeError::Config(
-                "iMessage webhook_secret is required".into(),
-            ));
-        }
-        // BRG-SEC-002: `unix_timestamp_is_fresh` accepts |now-ts| <= skew, so the
-        // acceptance window spans 2*skew (past+future). The replay TTL must cover
-        // that full window or a captured delivery could be replayed in the
-        // off-window gap.
-        let replay = ctx.replay_window(2 * IMESSAGE_DELIVERY_MAX_SKEW + Duration::from_secs(2));
-        Ok(Some(
-            salvo::Router::with_path("webhooks/imessage")
-                .hoop(affix_state::inject(IMessageWebhookState {
-                    ctx,
-                    secret,
-                    replay,
-                }))
-                .post(imessage_delivery),
-        ))
+    async fn run(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<()> {
+        // Never attach this callback to the shared public listener.
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.callback_port));
+        let listener = TcpListener::new(addr)
+            .try_bind()
+            .await
+            .map_err(|e| BridgeError::Config(format!("BlueBubbles callback bind failed: {e}")))?;
+        let router = Router::with_path("webhooks/imessage")
+            .hoop(affix_state::inject(IMessageWebhookState {
+                replay: ctx.replay_window(Duration::from_secs(86400)),
+                ctx,
+                app: self,
+            }))
+            .post(imessage_delivery);
+        Server::new(listener)
+            .try_serve(router)
+            .await
+            .map_err(|e| BridgeError::Runtime(format!("BlueBubbles listener: {e}")))
     }
 }
-
-const IMESSAGE_DELIVERY_MAX_SKEW: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone)]
 struct IMessageWebhookState {
     ctx: Arc<MessageContext>,
-    secret: String,
+    app: Arc<IMessageApp>,
     replay: Arc<webhook::ReplayWindow>,
 }
 
@@ -189,298 +188,103 @@ async fn imessage_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let Some(state) = webhook::require_state::<IMessageWebhookState>(depot, res) else {
         return;
     };
-    // Fail closed: a webhook HMAC secret MUST be configured, and each inbound
-    // delivery MUST authenticate the exact raw body bytes plus timestamp.
-    if state.secret.trim().is_empty() {
-        webhook::unauthorized(res, "iMessage webhook secret not configured");
+    let supplied = req.query::<String>("secret").unwrap_or_default();
+    if !webhook::constant_time_eq(supplied.as_bytes(), state.app.callback_key.as_bytes()) {
+        webhook::unauthorized(res, "Invalid BlueBubbles callback key");
         return;
     }
-    let Some(raw) = webhook::raw_body(req, res).await else {
+    let Some(body) = webhook::json_body(req, res).await else {
         return;
     };
-    let timestamp = req
-        .header::<String>("x-arkret-timestamp")
-        .unwrap_or_default();
-    if !webhook::unix_timestamp_is_fresh(&timestamp, IMESSAGE_DELIVERY_MAX_SKEW) {
-        webhook::unauthorized(res, "iMessage webhook timestamp is stale or invalid");
+    let Some(kind @ ("new-message" | "updated-message")) = body["type"].as_str() else {
+        webhook::ok_json(res, json!({"ok":true}));
         return;
-    }
-    let signature = req
-        .header::<String>("x-arkret-signature-256")
-        .unwrap_or_default();
-    if !webhook::verify_timestamped_hmac_sha256(
-        state.secret.as_bytes(),
-        &timestamp,
-        &raw,
-        &signature,
-        webhook::SigEncoding::Hex,
-    ) {
-        webhook::unauthorized(res, "iMessage webhook signature mismatch");
+    };
+    let Some(guid) = webhook::str_at(&body, "/data/guid").and_then(|s| message_guid(s).ok()) else {
+        webhook::bad_request(res, "Invalid message GUID");
         return;
+    };
+    let base = state.app.gateway_url.trim_end_matches('/');
+    let lookup: Result<Value> = async {
+        let request = state
+            .app
+            .http
+            .get(format!("{base}/api/v1/message/{guid}"))?
+            .query(&[
+                ("password", state.app.password.as_str()),
+                ("with", "chats,attachments"),
+            ]);
+        send_json_expect_status(request, "BlueBubbles message lookup").await
     }
-    let body = match serde_json::from_slice::<Value>(&raw) {
-        Ok(body) => body,
-        Err(err) => {
-            webhook::bad_request(res, format!("invalid iMessage webhook JSON body: {err}"));
+    .await;
+    let response = match lookup {
+        Ok(value) => value,
+        Err(e) if e.is_retriable() => {
+            webhook::submission_retry(res);
+            return;
+        }
+        Err(_) => {
+            webhook::bad_request(res, "Message lookup unavailable");
             return;
         }
     };
-    let data = body.get("data").unwrap_or(&body);
-    let kind = body["type"].as_str();
-    if data["isFromMe"] == true || body["isFromMe"] == true {
+    let data = &response["data"];
+    if data["guid"] != guid || data["isFromMe"] != false {
         webhook::ok_json(res, json!({"ok":true}));
         return;
     }
-    if is_associated(data) || kind == Some("updated-message") {
-        if let Some((delivery, change)) = imessage_change(&body, data, kind) {
-            let result = webhook::submit_change_deduped(
-                &state.ctx,
-                "imessage",
-                &state.replay,
-                &delivery,
-                change,
-            )
-            .await;
-            webhook::respond_submit(res, result);
-        } else {
+    let (Some([chat]), Some(user)) = (
+        data["chats"].as_array().map(Vec::as_slice),
+        webhook::non_empty_string_at(data, "/handle/address"),
+    ) else {
+        webhook::bad_request(res, "Ambiguous BlueBubbles identity");
+        return;
+    };
+    let Some(channel) = webhook::non_empty_string_at(chat, "/guid") else {
+        webhook::bad_request(res, "Missing chat GUID");
+        return;
+    };
+    let result = if kind == "updated-message" || is_associated(data) {
+        let Some((delivery, change)) = imessage_change(channel, user, guid.to_owned(), data, kind)
+        else {
             webhook::ok_json(res, json!({"ok":true}));
-        }
-        return;
-    }
-    if kind.is_some_and(|k| k != "new-message") {
-        webhook::ok_json(res, json!({"ok":true}));
-        return;
-    }
-    let inbound = match imessage_inbound_message(&body) {
-        Ok(Some(inbound)) => inbound,
-        Ok(None) => {
-            if let Ok(Some((channel, user, message_id, media_kind))) =
-                imessage_unsupported_media(&body)
-            {
-                if webhook::unsupported_media_deduped(
-                    &state.ctx,
-                    &state.replay,
-                    "imessage",
-                    channel,
-                    user,
-                    message_id,
-                    media_kind,
-                )
-                .await
-                    == webhook::SubmitResponseBody::Retry
-                {
-                    webhook::submission_retry(res);
-                    return;
-                }
-            }
-            webhook::ok_json(res, json!({ "ok": true }));
             return;
-        }
-        Err(message) => {
-            webhook::bad_request(res, message);
-            return;
-        }
+        };
+        webhook::submit_change_deduped(&state.ctx, "imessage", &state.replay, &delivery, change)
+            .await
+    } else if let Some(text) = webhook::non_empty_string_at(data, "/text") {
+        webhook::submit_deduped(
+            state.ctx.clone(),
+            "imessage",
+            &state.replay,
+            InboundAppMessage {
+                mentioned_users: Vec::new(),
+                reply_to_id: None,
+                app_channel: channel,
+                app_user: user,
+                app_message_id: guid.to_owned(),
+                body: text,
+            },
+        )
+        .await
+    } else if data["attachments"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
+    {
+        webhook::unsupported_media_deduped(
+            &state.ctx,
+            &state.replay,
+            "imessage",
+            channel,
+            user,
+            guid.to_owned(),
+            "attachment",
+        )
+        .await
+    } else {
+        webhook::SubmitResponseBody::Accepted
     };
-    let outcome =
-        webhook::submit_deduped(state.ctx.clone(), "imessage", &state.replay, inbound).await;
-    webhook::respond_submit(res, outcome);
-}
-
-#[derive(Debug, Deserialize)]
-struct IMessageWebhookPayload {
-    #[serde(default)]
-    data: Option<IMessageWebhookData>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    guid: Option<String>,
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default, rename = "chatGuid")]
-    chat_guid_camel: Option<String>,
-    #[serde(default)]
-    chat_guid: Option<String>,
-    #[serde(default)]
-    chat: Option<IMessageChatRef>,
-    chats: Option<Vec<IMessageChatRef>>,
-    #[serde(default)]
-    handle: Option<IMessageHandleRef>,
-    #[serde(default)]
-    from: Option<String>,
-    #[serde(default)]
-    sender: Option<String>,
-    #[serde(default)]
-    attachment: Option<Value>,
-    #[serde(default)]
-    attachments: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct IMessageWebhookData {
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    guid: Option<String>,
-    #[serde(default, rename = "chatGuid")]
-    chat_guid_camel: Option<String>,
-    #[serde(default)]
-    chat_guid: Option<String>,
-    #[serde(default)]
-    chat: Option<IMessageChatRef>,
-    chats: Option<Vec<IMessageChatRef>>,
-    #[serde(default)]
-    handle: Option<IMessageHandleRef>,
-    #[serde(default)]
-    from: Option<String>,
-    #[serde(default)]
-    sender: Option<String>,
-    #[serde(default)]
-    attachment: Option<Value>,
-    #[serde(default)]
-    attachments: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct IMessageChatRef {
-    #[serde(default)]
-    guid: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct IMessageHandleRef {
-    #[serde(default)]
-    address: Option<String>,
-}
-
-impl IMessageWebhookPayload {
-    fn text_body(&self) -> Option<String> {
-        self.data
-            .as_ref()
-            .and_then(|data| non_empty_owned(data.text.clone()))
-            .or_else(|| {
-                self.data
-                    .as_ref()
-                    .and_then(|data| non_empty_owned(data.message.clone()))
-            })
-            .or_else(|| non_empty_owned(self.text.clone()))
-            .or_else(|| non_empty_owned(self.message.clone()))
-    }
-
-    fn message_id(&self) -> Option<String> {
-        self.data
-            .as_ref()
-            .and_then(|data| external_id(data.guid.clone()))
-            .or_else(|| external_id(self.guid.clone()))
-            .or_else(|| external_id(self.id.clone()))
-    }
-
-    fn app_channel(&self) -> String {
-        self.data
-            .as_ref()
-            .and_then(|data| external_id(data.chat_guid_camel.clone()))
-            .or_else(|| {
-                self.data
-                    .as_ref()
-                    .and_then(|data| external_id(data.chat_guid.clone()))
-            })
-            .or_else(|| {
-                match self
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.chats.as_deref())
-                    .or(self.chats.as_deref())?
-                {
-                    [chat] => external_id(chat.guid.clone()),
-                    _ => None,
-                }
-            })
-            .or_else(|| external_id(self.chat_guid_camel.clone()))
-            .or_else(|| external_id(self.chat_guid.clone()))
-            .or_else(|| {
-                self.data
-                    .as_ref()
-                    .and_then(|data| data.chat.as_ref())
-                    .and_then(|chat| external_id(chat.guid.clone()))
-            })
-            .or_else(|| {
-                self.chat
-                    .as_ref()
-                    .and_then(|chat| external_id(chat.guid.clone()))
-            })
-            .unwrap_or_default()
-    }
-
-    fn app_user(&self) -> String {
-        self.data
-            .as_ref()
-            .and_then(|data| data.handle.as_ref())
-            .and_then(|handle| external_id(handle.address.clone()))
-            .or_else(|| {
-                self.handle
-                    .as_ref()
-                    .and_then(|handle| external_id(handle.address.clone()))
-            })
-            .or_else(|| {
-                self.data
-                    .as_ref()
-                    .and_then(|data| external_id(data.from.clone()))
-            })
-            .or_else(|| {
-                self.data
-                    .as_ref()
-                    .and_then(|data| external_id(data.sender.clone()))
-            })
-            .or_else(|| external_id(self.from.clone()))
-            .or_else(|| external_id(self.sender.clone()))
-            .unwrap_or_default()
-    }
-
-    fn has_attachment(&self) -> bool {
-        fn populated(value: Option<&Value>) -> bool {
-            match value {
-                Some(Value::Array(items)) => !items.is_empty(),
-                Some(Value::Null) | None => false,
-                Some(_) => true,
-            }
-        }
-
-        populated(self.attachment.as_ref())
-            || populated(self.attachments.as_ref())
-            || self.data.as_ref().is_some_and(|data| {
-                populated(data.attachment.as_ref()) || populated(data.attachments.as_ref())
-            })
-    }
-
-    fn unsupported_media_ref(&self) -> Option<(String, String, String, &'static str)> {
-        if self.text_body().is_some() || !self.has_attachment() {
-            return None;
-        }
-        Some((
-            self.app_channel(),
-            self.app_user(),
-            self.message_id()?,
-            "attachments",
-        ))
-    }
-
-    fn to_inbound_message(&self) -> std::result::Result<Option<InboundAppMessage>, &'static str> {
-        let Some(text) = self.text_body() else {
-            return Ok(None);
-        };
-        let Some(message_id) = self.message_id() else {
-            return Err("iMessage message id missing");
-        };
-        Ok(Some(InboundAppMessage {
-            app_channel: self.app_channel(),
-            app_user: self.app_user(),
-            app_message_id: message_id,
-            body: text,
-        }))
-    }
+    webhook::respond_submit(res, result);
 }
 
 fn is_associated(data: &Value) -> bool {
@@ -497,21 +301,16 @@ fn is_associated(data: &Value) -> bool {
 }
 
 fn imessage_change(
-    body: &Value,
+    app_channel: String,
+    app_user: String,
+    guid: String,
     data: &Value,
-    kind: Option<&str>,
+    kind: &str,
 ) -> Option<(String, InboundAppChange)> {
-    let payload = serde_json::from_value::<IMessageWebhookPayload>(body.clone()).ok()?;
-    let app_channel = payload.app_channel();
-    let app_user = payload.app_user();
-    if app_channel.is_empty()
-        || app_user.is_empty()
-        || data["partCount"].as_u64().is_some_and(|n| n > 1)
-    {
+    if data["partCount"].as_u64().is_some_and(|n| n > 1) {
         return None;
     }
-    let guid = payload.message_id()?;
-    let (delivery, source_event_id, app_message_id, change) = match kind? {
+    let (delivery, source_event_id, app_message_id, change) = match kind {
         "new-message" => {
             let raw = data["associatedMessageGuid"].as_str()?;
             let target = message_guid(raw.strip_prefix("p:0/").unwrap_or(raw)).ok()?;
@@ -542,7 +341,7 @@ fn imessage_change(
                     format!("edit/{guid}/{at}"),
                     None,
                     guid,
-                    AppMessageChange::Revise(payload.text_body()?),
+                    AppMessageChange::Revise(webhook::non_empty_string_at(data, "/text")?),
                 )
             }
         }
@@ -558,106 +357,4 @@ fn imessage_change(
             change,
         },
     ))
-}
-
-fn imessage_inbound_message(
-    body: &Value,
-) -> std::result::Result<Option<InboundAppMessage>, &'static str> {
-    serde_json::from_value::<IMessageWebhookPayload>(body.clone())
-        .map_err(|_| "invalid iMessage callback shape")?
-        .to_inbound_message()
-}
-
-fn imessage_unsupported_media(
-    body: &Value,
-) -> std::result::Result<Option<(String, String, String, &'static str)>, &'static str> {
-    Ok(
-        serde_json::from_value::<IMessageWebhookPayload>(body.clone())
-            .map_err(|_| "invalid iMessage callback shape")?
-            .unsupported_media_ref(),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn imessage_inbound_message_extracts_bluebubbles_shape() {
-        let body = json!({
-            "data": {
-                "text": "hello",
-                "guid": "msg-guid",
-                "chatGuid": "iMessage;-;+15551234567",
-                "handle": {"address": "+15559876543"}
-            }
-        });
-        let inbound = imessage_inbound_message(&body).unwrap().expect("message");
-        assert_eq!(inbound.app_channel, "iMessage;-;+15551234567");
-        assert_eq!(inbound.app_user, "+15559876543");
-        assert_eq!(inbound.app_message_id, "msg-guid");
-        assert_eq!(inbound.body, "hello");
-    }
-
-    #[test]
-    fn imessage_inbound_message_accepts_flat_gateway_shape() {
-        let body = json!({
-            "message": "hi",
-            "id": "flat-id",
-            "chat": {"guid": "chat-guid"},
-            "sender": "alice"
-        });
-        let inbound = imessage_inbound_message(&body).unwrap().expect("message");
-        assert_eq!(inbound.app_channel, "chat-guid");
-        assert_eq!(inbound.app_user, "alice");
-        assert_eq!(inbound.app_message_id, "flat-id");
-        assert_eq!(inbound.body, "hi");
-    }
-
-    #[test]
-    fn imessage_unsupported_media_extracts_attachment_shape() {
-        let body = json!({
-            "data": {
-                "guid": "msg-guid",
-                "chatGuid": "chat-guid",
-                "handle": {"address": "+15559876543"},
-                "attachments": [{"guid": "attachment-guid"}]
-            }
-        });
-        let media = imessage_unsupported_media(&body)
-            .unwrap()
-            .expect("unsupported media");
-        assert_eq!(media.0, "chat-guid");
-        assert_eq!(media.1, "+15559876543");
-        assert_eq!(media.2, "msg-guid");
-        assert_eq!(media.3, "attachments");
-    }
-
-    #[test]
-    fn imessage_inbound_message_skips_empty_text_or_missing_id() {
-        assert!(
-            imessage_inbound_message(&json!({"data": {"text": "", "guid": "id"}}))
-                .unwrap()
-                .is_none()
-        );
-        assert!(imessage_inbound_message(&json!({"data": {"text": "hello"}})).is_err());
-    }
-
-    #[test]
-    fn imessage_timestamped_signature_binds_body() {
-        assert!(webhook::verify_timestamped_hmac_sha256(
-            b"secret",
-            "1700000000",
-            br#"{"hello":"world"}"#,
-            "d3d89618b58441bc1f9fbbcaae8435ebd7a6eebbf9fb96c3b87302a69f0d6ed9",
-            webhook::SigEncoding::Hex
-        ));
-        assert!(!webhook::verify_timestamped_hmac_sha256(
-            b"secret",
-            "1700000000",
-            br#"{"hello":"tampered"}"#,
-            "d3d89618b58441bc1f9fbbcaae8435ebd7a6eebbf9fb96c3b87302a69f0d6ed9",
-            webhook::SigEncoding::Hex
-        ));
-    }
 }

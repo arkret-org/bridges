@@ -1,7 +1,7 @@
 //! Ghost actor provisioning, external_ref provenance, and portal strand
 //! acquisition helpers (applet-integration §9.1 / §10.1 / §16).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arkret::{AppletId, DidCoreId, RealmId};
 use arkret_bridge_runtime::{BridgeError, PreparedGhost, Result};
@@ -14,8 +14,6 @@ use crate::store::MessageStore;
 use crate::types::{InboundAppChange, InboundAppMessage};
 use crate::{EXTERNAL_REF_SCHEMA, runtime};
 
-static GHOST_PROVISION_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-
 pub(crate) fn external_id_object_ref_digest(value: &str) -> String {
     use sha2::{Digest, Sha256};
 
@@ -27,14 +25,11 @@ pub(crate) fn bridge_protocol(config: &runtime::Config) -> String {
 }
 
 pub(crate) fn bridge_tenant(config: &runtime::Config) -> String {
-    config
-        .bridge
-        .tenant_id
-        .clone()
-        .unwrap_or_else(|| config.arkret.service_did.to_string())
+    config.bridge.tenant_id.clone().unwrap_or_default()
 }
 
-/// The Realm and Applet are both part of the durable external identity key.
+/// A signed provisioning request is specific to its authoring Applet.
+/// This local retry key is separate from the transferable Ghost identity.
 fn ghost_provision_idempotency_key(
     applet_id: &str,
     realm_id: &str,
@@ -139,14 +134,6 @@ pub(crate) async fn provision_ghost_actor(
     realm_id: RealmId,
     external_ref: GhostExternalTuple,
 ) -> Result<ProvisionedGhostActor> {
-    // Provisioning a first-seen external user is a multi-step unit: prepare the
-    // request in the durable ledger, author it, then submit. Serialize it so two
-    // concurrent deliveries for the same user cannot each start their own unit
-    // before either has reached the ledger.
-    let _provision_guard = GHOST_PROVISION_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
     if external_ref.protocol.is_empty()
         || external_ref.instance_id.is_empty()
         || external_ref.external_id.is_empty()
@@ -262,7 +249,7 @@ pub(crate) fn bridge_error_code(error: &BridgeError) -> &'static str {
     match error {
         BridgeError::Schema(_) => "external_invalid_response",
         BridgeError::AuditUnauthorized => "audit_unauthorized",
-        BridgeError::RateLimited => "external_rate_limited",
+        BridgeError::RateLimited(_) => "external_rate_limited",
         BridgeError::Authentication => "external_authentication_failed",
         BridgeError::Arkret(_) => "arkret_unavailable",
         BridgeError::Database(_) => "bridge_storage_error",
@@ -282,7 +269,7 @@ pub(crate) fn bridge_error_class(error: &BridgeError) -> AppletBridgeErrorClass 
             AppletBridgeErrorClass::Policy
         }
         BridgeError::Authentication => AppletBridgeErrorClass::Authentication,
-        BridgeError::RateLimited => AppletBridgeErrorClass::RateLimit,
+        BridgeError::RateLimited(_) => AppletBridgeErrorClass::RateLimit,
         BridgeError::App(_) => AppletBridgeErrorClass::Policy,
         BridgeError::Schema(_) => AppletBridgeErrorClass::Schema,
         BridgeError::DeliveryUnknown

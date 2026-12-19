@@ -1,5 +1,7 @@
 # arkret-bridge-slack
 
+入站 `thread_ts` 关联同频道线程根。出站嵌套回复沿用根消息，映射与待核销回执均记录根编号。入站只读取 rich text 的用户节点；出站转义正文、关闭自动链接并仅附加已授权的用户引用。 仅在显式启用 `bridge.forward_ghost_mentions`、具备查询授权且目标仍为有效 Ghost 时转换新消息提及。出站还要求当前网关和现有父子授权都覆盖同一频道及 Strand，编辑不重新提醒。
+
 Rust 实现的 **arkret ⇄ Slack** 桥接。基于共享核心 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),
 应用侧使用 Slack **Socket Mode**(WebSocket,[`tokio-tungstenite`](https://crates.io/crates/tokio-tungstenite))
 接收事件,使用 **Web API**(`ctx.http` / reqwest)发送消息。
@@ -14,15 +16,17 @@ Rust 实现的 **arkret ⇄ Slack** 桥接。基于共享核心 [`arkret-bridge-
 
 ## 快速开始
 
+先按[部署说明](../../README.zh.md)配置 Service、Station、归档密钥和网关。
+
 ```bash
 cp config/config.sample.yaml config.yaml
-# 填入 arkret.access_token / signing_key_seed_hex 与 app.bot_token / app.app_token
+# 填入 arkret 的身份解析材料、签名种子、受管设备授权及网关映射 与 app.bot_token / app.app_token
 cargo run -p arkret-bridge-slack -- --config config.yaml
 ```
 
 ## 配置要点
 
-- `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
+- `arkret.*`:arkret 接入(server_url、service_did、applet_id、service_resolution、签名种子及受管设备授权)。
 - `app.bot_token`:Slack Bot User OAuth Token(`xoxb-...`),供 Web API 鉴权。
 - `app.app_token`:Slack App-Level Token(`xapp-...`),供 Socket Mode 建连。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。

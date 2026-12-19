@@ -1,10 +1,14 @@
 CREATE TABLE IF NOT EXISTS channel_realm_mappings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    app_channel_id TEXT NOT NULL UNIQUE,
-    arkret_realm_id TEXT NOT NULL UNIQUE,
+    protocol TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    app_channel_id TEXT NOT NULL,
+    arkret_realm_id TEXT NOT NULL,
     portal_alias TEXT,
     portal_strand_id TEXT,
-    created_at BIGINT NOT NULL);
+    created_at BIGINT NOT NULL,
+    UNIQUE(protocol, instance_id, app_channel_id),
+    UNIQUE(arkret_realm_id, portal_strand_id));
 
 CREATE TABLE IF NOT EXISTS message_mappings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -12,6 +16,7 @@ CREATE TABLE IF NOT EXISTS message_mappings (
     instance_id TEXT NOT NULL,
     app_channel_id TEXT NOT NULL,
     app_message_id TEXT NOT NULL,
+    reply_to_id TEXT,
     normalized_sender TEXT NOT NULL,
     arkret_event_id TEXT NOT NULL,
     arkret_realm_id TEXT NOT NULL,
@@ -19,18 +24,22 @@ CREATE TABLE IF NOT EXISTS message_mappings (
     UNIQUE(protocol, instance_id, app_channel_id, arkret_event_id),
     UNIQUE(protocol, instance_id, app_channel_id, app_message_id, normalized_sender));
 
+CREATE INDEX IF NOT EXISTS message_mappings_by_vendor_target
+    ON message_mappings(protocol, instance_id, app_message_id, app_channel_id);
+CREATE INDEX IF NOT EXISTS message_mappings_by_realm_target
+    ON message_mappings(protocol, instance_id, arkret_realm_id, arkret_event_id);
+
 CREATE TABLE IF NOT EXISTS user_mappings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    applet_id TEXT NOT NULL,
     realm_id TEXT NOT NULL,
     protocol TEXT NOT NULL,
-    tenant TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
     external_user_id TEXT NOT NULL,
     arkret_actor_id TEXT NOT NULL UNIQUE,
-    creation_ref TEXT NOT NULL,
+    creation_ref TEXT,
     display_name TEXT,
     created_at BIGINT NOT NULL,
-    UNIQUE(applet_id, realm_id, protocol, tenant, external_user_id));
+    UNIQUE(realm_id, protocol, instance_id, external_user_id));
 
 CREATE TABLE IF NOT EXISTS prepared_ghost_provisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,6 +59,7 @@ CREATE TABLE IF NOT EXISTS outbound_intents (
     origin_realm TEXT NOT NULL,
     origin_sender TEXT NOT NULL,
     receipt TEXT,
+    reply_to_id TEXT,
     CHECK ((disposition = 'accepted') = (receipt IS NOT NULL)),
     CHECK (attempt > 0),
     PRIMARY KEY (protocol, instance_id, app_channel_id, event_id)

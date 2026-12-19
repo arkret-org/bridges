@@ -29,7 +29,6 @@ aes = "0.9"
 anyhow = "1.0"
 arkret = { version = "0.3.0", path = "../arkret-rust-sdk/crates/sdk", default-features = false, features = [
     "client",
-    "server",
     "signer",
 ] }
 arkret-canonical = { version = "0.3.0", path = "../arkret-rust-sdk/crates/canonical", default-features = false }

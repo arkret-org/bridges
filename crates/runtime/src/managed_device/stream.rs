@@ -562,7 +562,7 @@ impl ManagedDeviceRuntime {
         sink: &dyn NativeContentSink,
     ) -> Result<bool> {
         reader.check_device(device)?;
-        let (key, previous, mut record) = self.accepted_device_record(device).await?;
+        let (_, _, record) = self.accepted_device_record(device).await?;
         let Some(mut content) = state(&record, device)?.and_then(|saved| saved.delivery.clone())
         else {
             return Ok(false);
@@ -590,45 +590,22 @@ impl ManagedDeviceRuntime {
                 "pending delivery differs from its currently authorized original",
             ));
         }
-        if sink.requires_attachments() {
-            if !content.attachments_opened {
-                let group = super::inbox::restore_group(&record, device)?
-                    .ok_or_else(|| invalid("pending attachment has no private epoch"))?;
-                let accepted = super::inbox::accepted_group_original(&record, device)?
-                    .ok_or_else(|| invalid("pending attachment has no accepted base"))?;
-                content
-                    .open_attachments(self, device, reader, &accepted, &group)
-                    .await?;
-                record
-                    .mls
-                    .streams
-                    .get_mut(&stream_key(device)?)
-                    .ok_or_else(|| invalid("pending content disappeared"))?
-                    .delivery = Some(content.clone());
-                original.full().map_err(|e| invalid(e.to_string()))?;
-                reader.check_device(device)?;
-                let encrypted = self.authoring.encrypt_key_material(&key, &record)?;
-                if !self.cas(&key, Some(previous), encrypted).await? {
-                    return Err(invalid("attachment delivery checkpoint contended"));
-                }
-            } else {
-                for attachment in content.attachments() {
-                    self.read_attachment_ciphertext(device, reader, &attachment.descriptor)
-                        .await?;
-                }
-            }
+        if sink.requires_attachments() && content.message().is_some() {
+            let group = super::inbox::restore_group(&record, device)?
+                .ok_or_else(|| invalid("pending attachment has no private epoch"))?;
+            let accepted = super::inbox::accepted_group_original(&record, device)?
+                .ok_or_else(|| invalid("pending attachment has no accepted base"))?;
+            content
+                .open_attachments(self, device, reader, &accepted, &group)
+                .await?;
         }
+        drop(record);
         original.full().map_err(|e| invalid(e.to_string()))?;
         current.value()?;
         reader.check_device(device)?;
-        let view = if sink.requires_attachments() {
-            content.clone()
-        } else {
-            content.without_attachment_bytes()
-        };
-        let recipient = super::content::NativeContentRecipient::new(device, reader, &view)?;
+        let recipient = super::content::NativeContentRecipient::new(device, reader, &content)?;
         deliver_and_acknowledge(
-            sink.deliver(&recipient, &view),
+            sink.deliver(&recipient, &content),
             || reader.check_device(device),
             || async {
                 let (key, previous, mut record) = self.accepted_device_record(device).await?;

@@ -1,28 +1,26 @@
-# arkret <-> Telegram 桥接示例配置(snake_case)。
-
+# telegram bridge. Example identities and credentials must be replaced.
 bridge:
   bridge_id: "telegram"
+  tenant_id: "CHANGE_ME_EXTERNAL_INSTANCE_ID"
   port: 9102
-  # 公网 webhook 面(/webhooks/*、Teams 的 /api/messages):必须可达外部平台回调。
   webhook_bind: "0.0.0.0"
-  # 内网 admin/edge 面(/_arkret/edge/applets/*、/health、/metrics):默认仅回环,
-  # 不配反代也与公网 webhook 面隔离。admin_port 省略时回落到 port+1000。
   admin_bind: "127.0.0.1"
   admin_port: 10102
   disable_deletion_forwarding: false
 
 arkret:
-  server_url: "http://localhost:8008"
+  server_url: "https://arkret-server.example"
   applet_base_url: "https://bridge.example"
-  service_did: "did:webvh:telegram-bridge.example"
+  # Replace both example DIDs, the verification method and the public key together.
+  service_did: "did:webvh:QmXKNnRUmrE3QmLjPAVsxSjMWX4jBfGwPty92KJrN3q3Q2:telegram-bridge.example"
   # Replace null with the complete public AuthenticatedServiceResolution object.
   # The HTTP host verifies its native history and current signing key at startup.
   service_resolution: null
   trust_domain: "ak:trust_domain:example.net"
-  applet_id: "ak:applet:00000000-0000-7000-8000-0000000000d2"
+  applet_id: "ak:applet:01943dd0-0000-7000-8000-00000000000b"
   signing_key_seed_hex: "0000000000000000000000000000000000000000000000000000000000000000"
   verification_method_fragment: "#key-1"
-  trusted_server_did: "did:webvh:arkret-server.example"
+  trusted_server_did: "did:webvh:QmUHdHGrwgaDsFUdnU7kJfRke5hroGNcomTLpdfSG4jhHH:arkret-server.example"
   # Copy these claims exactly from the installed canonical Applet package.
   # Empty arrays are fail-closed: no Realm transaction is accepted.
   applet_namespaces:
@@ -37,11 +35,28 @@ arkret:
   managed_actor_authoring:
     principal_endpoint: "https://managed-actors.example/identities/"
     key_encryption_key_hex: "CHANGE_ME_64_HEX_CHARACTERS"
+    # Configure one accepted gateway RealmActorId per bridged Realm.
+    gateway_actors: []
+    device:
+      mls: true
+      lifetime_seconds: 86400
+      key_package_inventory_target: 8
+      actions:
+        - ak.strand.create
+        - ak.message.create
+        - ak.message.revise.own
+        - ak.message.redact.own
+        - ak.reaction.add
+        - ak.reaction.remove
+        - ak.self.keys.backups.resource.replace.v1
+        - ak.self.keys.backups.read.list.v1
+        - ak.self.keys.backup.unlock_challenge.command.issue.v1
+        - ak.self.keys.backups.command.unlock.v1
   trusted_verification_methods:
-    - verification_method: "did:webvh:arkret-server.example#key-1"
+    - verification_method: "did:webvh:QmUHdHGrwgaDsFUdnU7kJfRke5hroGNcomTLpdfSG4jhHH:arkret-server.example#key-1"
       public_key:
         encoding: "ed25519_multibase"
-        value: "zCHANGE_ME_SERVER_ED25519_PUBLIC_KEY"
+        value: "z6MkkQLV92bJ9Frad3fq3yWJzQqc6dpbE4rJWVaRjKCC2wRf"
 
 database:
   url: "sqlite://telegram-bridge.db"
@@ -57,7 +72,6 @@ logging:
 #   - app_channel: "CHANGE_ME_APP_CHANNEL"
 #     realm_id: "ak:realm:AfF-hFqRoMbajXkPapH-xaq0xwK-UKt2ph2zTs9JZRAO"
 #     alias: "main"
-# Telegram 适配器专属
+
 app:
-  # 从 @BotFather 取得的 bot token。
   bot_token: "CHANGE_ME_TELEGRAM_BOT_TOKEN"

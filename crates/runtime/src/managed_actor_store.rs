@@ -23,7 +23,7 @@ pub(crate) struct ManagedActorIdentityRecord {
 #[serde(deny_unknown_fields)]
 struct AuthoringRecord {
     request_json: String,
-    owner_token: Option<String>,
+    owner_token: String,
     lease_expires_at: i64,
     bundle_json: Option<String>,
 }
@@ -211,45 +211,6 @@ impl ManagedActorStore {
         run_blocking(move || self.install_managed_actor_identity(&subject_key, &candidate)).await
     }
 
-    /// Fence a stale preview against a concurrent author before refreshing it.
-    /// A completed candidate remains retrievable through the original request.
-    pub(crate) async fn retire_unsigned_preview(
-        self: Arc<Self>,
-        subject: String,
-        digest: String,
-        request_json: String,
-    ) -> Result<bool> {
-        run_blocking(move || {
-            let key = authoring_key(&subject, &digest);
-            loop {
-                let old = self.store.load(&key)?;
-                if let Some(bytes) = &old {
-                    let record: AuthoringRecord = decode(bytes)?;
-                    require_request(&record, &request_json)?;
-                    if record.bundle_json.is_some() {
-                        return Ok(false);
-                    }
-                    if record.owner_token.is_none() {
-                        return Ok(true);
-                    }
-                }
-                let retired = AuthoringRecord {
-                    request_json: request_json.clone(),
-                    owner_token: None,
-                    lease_expires_at: 0,
-                    bundle_json: None,
-                };
-                if self.store.compare_exchange_batch(
-                    &[(key.clone(), old)],
-                    &[(key.clone(), Some(encode(&retired)?))],
-                )? {
-                    return Ok(true);
-                }
-            }
-        })
-        .await
-    }
-
     fn claim_managed_actor_authoring(
         &self,
         subject_key: &str,
@@ -267,11 +228,6 @@ impl ManagedActorStore {
             if let Some(bundle) = record.bundle_json {
                 return Ok(ManagedActorAuthoringClaim::Completed(bundle));
             }
-            if record.owner_token.is_none() {
-                return Err(BridgeError::App(
-                    "authoring preview was superseded before signing".into(),
-                ));
-            }
             if record.lease_expires_at > now {
                 return Ok(ManagedActorAuthoringClaim::Busy);
             }
@@ -282,7 +238,7 @@ impl ManagedActorStore {
         })?;
         let record = AuthoringRecord {
             request_json: request_json.into(),
-            owner_token: Some(owner_token.into()),
+            owner_token: owner_token.into(),
             lease_expires_at: now
                 .checked_add(lease_secs)
                 .ok_or_else(|| BridgeError::Database("managed authoring lease overflow".into()))?,
@@ -331,7 +287,7 @@ impl ManagedActorStore {
         let key = authoring_key(subject_key, request_digest);
         let before = self.store.load(&key)?.ok_or_else(lost)?;
         let mut record: AuthoringRecord = decode(&before)?;
-        if record.owner_token.as_deref() != Some(owner_token) || record.bundle_json.is_some() {
+        if record.owner_token != owner_token || record.bundle_json.is_some() {
             return Err(lost());
         }
         record.bundle_json = Some(bundle_json.into());
@@ -376,7 +332,7 @@ impl ManagedActorStore {
             return Ok(());
         };
         let record: AuthoringRecord = decode(&before)?;
-        if record.owner_token.as_deref() == Some(owner_token) && record.bundle_json.is_none() {
+        if record.owner_token == owner_token && record.bundle_json.is_none() {
             self.store
                 .compare_exchange_batch(&[(key.clone(), Some(before))], &[(key, None)])?;
         }
@@ -398,8 +354,8 @@ impl ManagedActorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn authoring_takeover_preserves_completed_generations_and_rejects_stale_owners() {
+    #[test]
+    fn authoring_takeover_preserves_completed_generations_and_rejects_stale_owners() {
         let path = std::env::temp_dir().join(format!(
             "managed-cas-{}-{}.redb",
             std::process::id(),
@@ -469,25 +425,6 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("bundle")
-        );
-        assert!(
-            !store
-                .clone()
-                .retire_unsigned_preview("subject".into(), "digest".into(), "request".into())
-                .await
-                .unwrap()
-        );
-        assert!(
-            store
-                .clone()
-                .retire_unsigned_preview("subject".into(), "next".into(), "new request".into())
-                .await
-                .unwrap()
-        );
-        assert!(
-            store
-                .claim_managed_actor_authoring("subject", "next", "new request", "late-worker", 30)
-                .is_err()
         );
         drop(store);
         let reopened =

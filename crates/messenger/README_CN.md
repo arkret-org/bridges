@@ -1,5 +1,7 @@
 # arkret-bridge-messenger
 
+`bridge.tenant_id` 必须是主页 ID。验签后按主页与接收方核对来源，原消息号下保留正文、父消息引用和多个可下载附件。
+
 Rust 实现的 **arkret ⇄ Messenger** 桥接(通用 / Facebook Messenger)。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧仅用
 [`reqwest`](https://crates.io/crates/reqwest),不引入专有 SDK。对接 **Facebook Graph API**。
@@ -21,15 +23,17 @@ Rust 实现的 **arkret ⇄ Messenger** 桥接(通用 / Facebook Messenger)。�
 
 ## 快速开始
 
+先按[部署说明](../../README.zh.md)配置 Service、Station、归档密钥和网关。
+
 ```bash
 cp config/config.sample.yaml config.yaml
-# 填入 arkret.access_token / signing_key_seed_hex 与 app.page_access_token / verify_token / app_secret
+# 填入 arkret 的身份解析材料、签名种子、受管设备授权及网关映射 与 app.page_access_token / verify_token / app_secret
 cargo run -p arkret-bridge-messenger -- --config config.yaml
 ```
 
 ## 配置要点
 
-- `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
+- `arkret.*`:arkret 接入(server_url、service_did、applet_id、service_resolution、签名种子及受管设备授权)。
 - `app.page_access_token`:Facebook Page 访问令牌(发送鉴权)。
 - `app.verify_token`:webhook 验证令牌(GET 握手比对)。
 - `app.app_secret`:Meta App Secret,必填;POST 投递用 `X-Hub-Signature-256` 校验。

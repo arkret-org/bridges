@@ -2,7 +2,6 @@
 
 mod telegram;
 
-use arkret_bridge_messaging::bridge_main;
 use serde::Deserialize;
 
 use crate::telegram::TelegramApp;
@@ -14,10 +13,8 @@ struct AppConfig {
     bot_token: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main("arkret <-> Telegram bridge", |app: AppConfig, _ctx| {
-        Ok(TelegramApp::new(app.bot_token))
-    })
-    .await
-}
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> Telegram bridge",
+    |app: AppConfig, _ctx| { Ok(TelegramApp::new(app.bot_token)) }
+);

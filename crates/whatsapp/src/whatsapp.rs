@@ -27,7 +27,14 @@ struct WhatsAppTextRequest<'a> {
     to: &'a str,
     #[serde(rename = "type")]
     message_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<ReplyContext<'a>>,
     text: WhatsAppText<'a>,
+}
+
+#[derive(Serialize)]
+struct ReplyContext<'a> {
+    message_id: &'a str,
 }
 
 #[derive(Serialize)]
@@ -76,6 +83,10 @@ impl MessageBridge for WhatsAppApp {
         "whatsapp"
     }
 
+    fn supports_replies(&self) -> bool {
+        true
+    }
+
     async fn send_to_app(
         &self,
         ctx: Arc<MessageContext>,
@@ -94,6 +105,10 @@ impl MessageBridge for WhatsAppApp {
             recipient_type: "individual",
             to: &msg.app_channel,
             message_type: "text",
+            context: msg
+                .reply_to_id
+                .as_deref()
+                .map(|message_id| ReplyContext { message_id }),
             text: WhatsAppText {
                 preview_url: false,
                 body: &text,
@@ -240,15 +255,12 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
                     continue;
                 };
 
+                if from.is_empty()
+                    || value["metadata"]["phone_number_id"] != state.app.phone_number_id
+                {
+                    continue;
+                }
                 if message["type"] == "reaction" {
-                    if from.is_empty()
-                        || value
-                            .pointer("/metadata/phone_number_id")
-                            .and_then(Value::as_str)
-                            != Some(state.app.phone_number_id.as_str())
-                    {
-                        continue;
-                    }
                     let Some(target) =
                         webhook::non_empty_string_at(message, "/reaction/message_id")
                     else {
@@ -291,6 +303,8 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
                         "whatsapp",
                         &state.replay,
                         InboundAppMessage {
+                            mentioned_users: Vec::new(),
+                            reply_to_id: webhook::non_empty_string_at(message, "/context/id"),
                             app_channel: from.clone(),
                             app_user: from,
                             app_message_id: message_id.clone(),
@@ -302,7 +316,7 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
                     continue;
                 }
 
-                if let Some((media_id, mime, filename)) = whatsapp_media_ref(message) {
+                if let Some(media) = whatsapp_media_ref(message) {
                     retry |= webhook::submit_media_deduped(
                         &state.ctx,
                         "whatsapp",
@@ -310,14 +324,7 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
                         &from,
                         &from,
                         &message_id,
-                        forward_whatsapp_media(
-                            state,
-                            &from,
-                            &message_id,
-                            &media_id,
-                            mime,
-                            filename,
-                        ),
+                        forward_whatsapp_media(state, &from, &message_id, media),
                     )
                     .await
                         == webhook::SubmitResponseBody::Retry;
@@ -332,42 +339,53 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
     }
 }
 
-/// Identify an inbound media object on a WhatsApp message: `(media_id, mime, filename)`.
-fn whatsapp_media_ref(message: &Value) -> Option<(String, Option<String>, Option<String>)> {
-    for kind in ["image", "document", "video", "audio", "sticker"] {
-        if let Some(obj) = message.get(kind) {
-            let id = obj.get("id").and_then(Value::as_str)?.to_owned();
-            let mime = obj
-                .get("mime_type")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let filename = obj
-                .get("filename")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            return Some((id, mime, filename));
-        }
+struct WhatsAppMedia {
+    id: String,
+    mime: Option<String>,
+    filename: Option<String>,
+    caption: String,
+    parent: Option<String>,
+}
+fn whatsapp_media_ref(message: &Value) -> Option<WhatsAppMedia> {
+    let kind = message["type"].as_str()?;
+    if !matches!(kind, "image" | "document" | "video" | "audio" | "sticker") {
+        return None;
     }
-    None
+    let media = &message[kind];
+    let id = webhook::non_empty_string_at(media, "/id")?;
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(WhatsAppMedia {
+        id,
+        mime: webhook::non_empty_string_at(media, "/mime_type"),
+        filename: webhook::non_empty_string_at(media, "/filename"),
+        caption: webhook::string_at(media, "/caption").unwrap_or_default(),
+        parent: webhook::non_empty_string_at(message, "/context/id"),
+    })
 }
 
-/// Resolve a WhatsApp media id to its download URL (platform-specific step),
-/// then hand off to the shared [`MessageContext::forward_external_media`]
-/// skeleton (download → blob upload → media message + failure audit).
 async fn forward_whatsapp_media(
     state: &WhatsAppWebhookState,
     from: &str,
     message_id: &str,
-    media_id: &str,
-    mime: Option<String>,
-    filename: Option<String>,
+    media: WhatsAppMedia,
 ) -> Result<String> {
+    let WhatsAppMedia {
+        id: media_id,
+        mime,
+        filename,
+        caption,
+        parent,
+    } = media;
     let token = &state.app.access_token;
     let inbound = InboundAppMessage {
+        mentioned_users: Vec::new(),
+        reply_to_id: parent,
         app_channel: from.to_owned(),
         app_user: from.to_owned(),
         app_message_id: message_id.to_owned(),
-        body: String::new(),
+        body: caption,
     };
     // Platform-specific: resolve the (short-lived) media URL. A lookup failure
     // gets the same inbound-failure audit the shared forwarder applies.
@@ -427,32 +445,11 @@ async fn forward_whatsapp_media(
         .await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn whatsapp_media_ref_extracts_id_mime_and_filename() {
-        let message = json!({
-            "document": {
-                "id": "media-1",
-                "mime_type": "application/pdf",
-                "filename": "brief.pdf"
-            }
-        });
-        assert_eq!(
-            whatsapp_media_ref(&message),
-            Some((
-                "media-1".to_owned(),
-                Some("application/pdf".to_owned()),
-                Some("brief.pdf".to_owned())
-            ))
-        );
-    }
-
-    #[test]
-    fn whatsapp_media_ref_requires_media_id() {
-        assert!(whatsapp_media_ref(&json!({"image": {"mime_type": "image/jpeg"}})).is_none());
-        assert!(whatsapp_media_ref(&json!({"text": {"body": "hello"}})).is_none());
-    }
+#[test]
+fn document_preserves_caption_and_parent() {
+    let message = json!({"type":"document","context":{"id":"parent"},"document":{"id":"123","caption":"summary","filename":"brief.pdf","mime_type":"application/pdf"}});
+    let media = whatsapp_media_ref(&message).unwrap();
+    assert_eq!(media.caption, "summary");
+    assert_eq!(media.filename.as_deref(), Some("brief.pdf"));
+    assert_eq!(media.parent.as_deref(), Some("parent"));
 }

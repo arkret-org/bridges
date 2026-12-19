@@ -36,12 +36,21 @@ impl DiscordApp {
 
 #[async_trait]
 impl MessageBridge for DiscordApp {
+    fn supports_ghost_mentions(&self) -> bool {
+        true
+    }
+    fn supports_replies(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "discord"
     }
 
     fn capabilities(&self) -> MessageBridgeCapabilities {
-        MessageBridgeCapabilities::native_outbound_attachments()
+        MessageBridgeCapabilities {
+            max_native_attachments: 10,
+        }
     }
 
     async fn run(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<()> {
@@ -67,20 +76,39 @@ impl MessageBridge for DiscordApp {
     ) -> Result<AppMessageRef> {
         let channel = parse_discord_channel_id(&msg.app_channel)
             .map_err(|e| BridgeError::Rejected(e.to_string()))?;
-        let body = msg.rendered_body(SenderRenderStyle::MarkdownBold);
+        let mut body = msg.rendered_body(SenderRenderStyle::MarkdownBold);
+        let mut users = Vec::new();
+        for raw in &msg.mentioned_users {
+            if let Ok(id) = raw.parse::<u64>()
+                && id > 0
+                && id.to_string() == *raw
+            {
+                users.push(serenity::all::UserId::new(id));
+                body.push_str(&format!(" <@{id}>"));
+            }
+        }
+        let allowed = serenity::all::CreateAllowedMentions::new()
+            .users(users)
+            .replied_user(false);
 
         let mut message = CreateMessage::new()
             .content(body)
+            .allowed_mentions(allowed)
             .nonce(serenity::all::Nonce::String(msg.retry_nonce(&ctx)))
             .enforce_nonce(true);
+        if let Some(parent) = msg.reply_to_id.as_deref() {
+            let id = parse_discord_message_id(parent)
+                .map_err(|err| BridgeError::Rejected(err.to_string()))?;
+            message = message.reference_message((channel, id));
+        }
 
         // The native runtime supplies already verified and decrypted bytes.
-        if let Some(att) = &msg.attachment {
-            let bytes = att.plaintext.clone().ok_or_else(|| {
+        for att in msg.attachments {
+            let bytes = att.plaintext.ok_or_else(|| {
                 BridgeError::App("native attachment plaintext is unavailable".into())
             })?;
             let filename = att.filename.clone().unwrap_or_else(|| "file".to_owned());
-            let file = CreateAttachment::bytes(bytes, filename);
+            let file = CreateAttachment::bytes(std::sync::Arc::unwrap_or_clone(bytes), filename);
             message = message.add_file(file);
         }
 
@@ -101,7 +129,9 @@ impl MessageBridge for DiscordApp {
     ) -> Result<()> {
         let channel = parse_discord_channel_id(&msg.app_channel)?;
         let message = parse_discord_message_id(app_message_id)?;
-        let edit = EditMessage::new().content(msg.rendered_body(SenderRenderStyle::MarkdownBold));
+        let edit = EditMessage::new()
+            .content(msg.rendered_body(SenderRenderStyle::MarkdownBold))
+            .allowed_mentions(serenity::all::CreateAllowedMentions::new().replied_user(false));
         channel
             .edit_message(self.http.as_ref(), message, edit)
             .await
@@ -268,6 +298,8 @@ impl EventHandler for Handler {
                 .report_inbound_failure(
                     "discord",
                     &InboundAppMessage {
+                        mentioned_users: Vec::new(),
+                        reply_to_id: None,
                         app_channel: change.app_channel,
                         app_user: change.app_user,
                         app_message_id: change.app_message_id,
@@ -286,60 +318,52 @@ impl EventHandler for Handler {
         let channel = m.channel_id.to_string();
         let user = m.author.id.to_string();
 
-        // Forward the text body (if any) as a text message.
-        if !m.content.is_empty() {
-            let inbound = InboundAppMessage {
-                app_channel: channel.clone(),
-                app_user: user.clone(),
-                app_message_id: m.id.to_string(),
-                body: m.content.clone(),
-            };
-            if let Err(e) = self.ctx.submit_app_message(inbound.clone()).await {
+        let inbound = InboundAppMessage {
+            mentioned_users: m
+                .mentions
+                .iter()
+                .filter(|u| !u.bot)
+                .map(|u| u.id.to_string())
+                .collect(),
+            reply_to_id: m
+                .message_reference
+                .as_ref()
+                .filter(|r| {
+                    m.kind == serenity::all::MessageType::InlineReply
+                        && r.channel_id == m.channel_id
+                })
+                .and_then(|r| r.message_id)
+                .map(|id| id.to_string()),
+            app_channel: channel,
+            app_user: user,
+            app_message_id: m.id.to_string(),
+            body: m.content,
+        };
+        if m.attachments.is_empty() {
+            if !inbound.body.is_empty()
+                && let Err(e) = self.ctx.submit_app_message(inbound.clone()).await
+            {
                 self.ctx
                     .report_inbound_failure("discord", &inbound, &e)
                     .await;
             }
+            return;
         }
-
-        // Forward each attachment through the shared media skeleton (download
-        // from the Discord CDN → blob upload → media message). The forwarder
-        // already runs the inbound failure audit on error.
-        for att in &m.attachments {
-            if let Err(e) = self.forward_attachment(&channel, &user, att).await {
-                tracing::warn!(error = %e, url = %att.url, "Discord attachment bridging failed");
-            }
-        }
-    }
-}
-
-impl Handler {
-    async fn forward_attachment(
-        &self,
-        channel: &str,
-        user: &str,
-        att: &serenity::all::Attachment,
-    ) -> Result<String> {
-        // Use the attachment id as the app message id so it maps distinctly from
-        // the text message.
-        let inbound = InboundAppMessage {
-            app_channel: channel.to_owned(),
-            app_user: user.to_owned(),
-            app_message_id: att.id.to_string(),
-            body: String::new(),
-        };
-        self.ctx
-            .forward_external_media(
-                "discord",
-                inbound,
-                ExternalMediaRequest {
-                    url: &att.url,
-                    authorization: None,
-                    allowed_hosts: &["cdn.discordapp.com", "media.discordapp.net"],
-                    mime_hint: att.content_type.clone(),
-                    filename: Some(att.filename.clone()),
-                },
-            )
-            .await
+        let requests = m
+            .attachments
+            .iter()
+            .map(|att| ExternalMediaRequest {
+                url: &att.url,
+                authorization: None,
+                allowed_hosts: &["cdn.discordapp.com", "media.discordapp.net"],
+                mime_hint: att.content_type.clone(),
+                filename: Some(att.filename.clone()),
+            })
+            .collect();
+        let _ = self
+            .ctx
+            .forward_external_media_batch("discord", inbound, requests)
+            .await;
     }
 }
 

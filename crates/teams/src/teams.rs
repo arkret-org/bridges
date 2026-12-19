@@ -20,9 +20,6 @@ use salvo::affix_state;
 use salvo::prelude::*;
 use serde_json::{Value, json};
 
-/// Fallback validity (seconds) when AAD omits `expires_in`.
-const TEAMS_TOKEN_FALLBACK: Duration = Duration::from_secs(3600);
-
 /// Microsoft Teams bridge adapter.
 pub struct TeamsApp {
     /// Bot Framework / AAD application (client) ID.
@@ -61,8 +58,13 @@ impl TeamsApp {
     /// Returns a Bot Framework access token, served from the cache until it
     /// nears the AAD-reported expiry, then re-fetched via client_credentials.
     pub(crate) async fn access_token(&self, ctx: &MessageContext) -> Result<String> {
-        self.token_cache
-            .get_or_try_refresh(|| async {
+        fetch_vendor_token(
+            &self.token_cache,
+            "Teams token",
+            VendorTokenCheck::HttpStatus,
+            "/access_token",
+            "/expires_in",
+            || {
                 // The Bot Framework botframework.com multi-tenant login endpoint.
                 const TOKEN_URL: &str =
                     "https://login.microsoftonline.com/botframework.com/oauth2/v2.0/token";
@@ -72,17 +74,10 @@ impl TeamsApp {
                     ("client_secret", self.app_password.as_str()),
                     ("scope", "https://api.botframework.com/.default"),
                 ];
-                fetch_vendor_token(
-                    ctx.http.post(TOKEN_URL)?.form(&parameters),
-                    "Teams token",
-                    VendorTokenCheck::HttpStatus,
-                    "/access_token",
-                    "/expires_in",
-                    TEAMS_TOKEN_FALLBACK,
-                )
-                .await
-            })
-            .await
+                Ok(ctx.http.post(TOKEN_URL)?.form(&parameters))
+            },
+        )
+        .await
     }
 }
 
@@ -90,6 +85,13 @@ impl TeamsApp {
 impl MessageBridge for TeamsApp {
     fn name(&self) -> &str {
         "teams"
+    }
+
+    fn supports_replies(&self) -> bool {
+        true
+    }
+    fn replies_use_thread_root(&self) -> bool {
+        true
     }
 
     async fn send_to_app(
@@ -104,14 +106,26 @@ impl MessageBridge for TeamsApp {
 
         // app_channel is treated as the Bot Framework conversationId.
         // activities endpoint: {serviceUrl}/v3/conversations/{conversationId}/activities
-        let url = teams_activity_url(&self.service_url, &msg.app_channel, None)?;
+        let root = self.root_message(&msg.app_channel)?;
+        if let (Some(configured), Some(mapped)) = (root, msg.reply_to_id.as_deref())
+            && configured != mapped
+        {
+            return Err(BridgeError::Rejected(
+                "Teams reply is outside the configured thread".into(),
+            ));
+        }
+        let parent = root.or(msg.reply_to_id.as_deref());
+        let url = teams_activity_url(&self.service_url, &msg.app_channel, parent)?;
 
         let body = msg.rendered_body(SenderRenderStyle::MarkdownBold);
-        let activity = json!({
+        let mut activity = json!({
             "type": "message",
             "text": body,
         });
 
+        if let Some(parent) = parent {
+            activity["replyToId"] = json!(parent);
+        }
         let out = send_json_expect_status(
             ctx.http.post(url)?.bearer_auth(&token).json(&activity),
             "Teams send",
@@ -175,8 +189,8 @@ impl MessageBridge for TeamsApp {
         if response.status().is_success() || (!add && response.status().as_u16() == 404) {
             return Ok(());
         }
-        Err(arkret_bridge_messaging::vendor_http_error(
-            response.status().as_u16(),
+        Err(arkret_bridge_messaging::vendor_response_error(
+            &response,
             format!("Teams reaction failed: {}", response.status()),
         ))
     }
@@ -213,8 +227,8 @@ impl MessageBridge for TeamsApp {
             return Ok(());
         }
         if !status.is_success() {
-            return Err(arkret_bridge_messaging::vendor_http_error(
-                status.as_u16(),
+            return Err(arkret_bridge_messaging::vendor_response_error(
+                &response,
                 format!("Teams delete failed: {status}"),
             ));
         }
@@ -504,6 +518,8 @@ fn teams_inbound_activity(
         return Err("Teams activity id missing");
     };
     Ok(Some(InboundAppMessage {
+        mentioned_users: Vec::new(),
+        reply_to_id: webhook::non_empty_string_at(body, "/replyToId"),
         app_channel: webhook::string_at(body, "/conversation/id").unwrap_or_default(),
         app_user: webhook::string_at(body, "/from/id").unwrap_or_default(),
         app_message_id: message_id,
@@ -552,6 +568,7 @@ mod tests {
         let inbound = teams_inbound_activity(&body).unwrap().expect("message");
         assert_eq!(inbound.app_channel, "conversation-id");
         assert_eq!(inbound.app_user, "user-id");
+        assert_eq!(inbound.reply_to_id.as_deref(), Some("parent-id"));
         assert_eq!(inbound.app_message_id, "activity-id");
         assert_eq!(inbound.body, "hello");
     }

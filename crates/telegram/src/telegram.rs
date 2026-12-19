@@ -37,6 +37,10 @@ impl TelegramApp {
 
 #[async_trait]
 impl MessageBridge for TelegramApp {
+    fn supports_replies(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "telegram"
     }
@@ -49,7 +53,7 @@ impl MessageBridge for TelegramApp {
         let bot = self.bot.clone();
         let token = self.token.clone();
         let mut offset = None;
-        let mut poll_failures = 0_u8;
+        let mut poll = arkret_bridge_messaging::runtime::backoff::ReceiveBackoff::default();
 
         loop {
             let mut request = bot.get_updates().timeout(30).allowed_updates([
@@ -63,7 +67,7 @@ impl MessageBridge for TelegramApp {
             match request.await {
                 Ok(updates) => {
                     if updates.is_empty() {
-                        poll_failures = 0;
+                        poll.reset();
                     }
                     for update in updates {
                         let next = next_update_offset(&update)?;
@@ -74,23 +78,20 @@ impl MessageBridge for TelegramApp {
                             kind => process_change(&ctx, update.id.0, &kind).await,
                         };
                         if outcome == webhook::SubmitResponseBody::Retry {
-                            poll_failures = poll_failures.saturating_add(1);
-                            tokio::time::sleep(poll_retry_delay(poll_failures)).await;
+                            poll.wait().await;
                             break;
                         }
                         offset = Some(next);
-                        poll_failures = 0;
+                        poll.reset();
                     }
                 }
                 Err(error) => {
-                    poll_failures = poll_failures.saturating_add(1);
-                    let delay = poll_retry_delay(poll_failures);
                     tracing::warn!(
                         error = %redact_sensitive_url_values(error.to_string()),
-                        retry_delay_seconds = delay.as_secs(),
+
                         "Telegram getUpdates failed"
                     );
-                    tokio::time::sleep(delay).await;
+                    poll.wait().await;
                 }
             }
         }
@@ -162,23 +163,34 @@ impl MessageBridge for TelegramApp {
         let body = msg.rendered_body(SenderRenderStyle::Plain);
 
         // The native runtime supplies already verified and decrypted bytes.
-        if let Some(att) = &msg.attachment {
-            let bytes = att.plaintext.clone().ok_or_else(|| {
+        let reply = msg
+            .reply_to_id
+            .as_deref()
+            .map(telegram_message_id)
+            .transpose()
+            .map_err(|e| BridgeError::Rejected(e.to_string()))?
+            .map(teloxide_core::types::ReplyParameters::new);
+        if let Some(att) = msg.attachments.into_iter().next() {
+            let bytes = att.plaintext.ok_or_else(|| {
                 BridgeError::App("native attachment plaintext is unavailable".into())
             })?;
             let filename = att.filename.clone().unwrap_or_else(|| "file".to_owned());
-            let file = InputFile::memory(bytes).file_name(filename);
-            let sent = bot
-                .send_document(chat, file)
-                .caption(body)
-                .await
-                .map_err(telegram_error)?;
+            let file = InputFile::memory(Arc::unwrap_or_clone(bytes)).file_name(filename);
+            let mut request = bot.send_document(chat, file).caption(body);
+            if let Some(parent) = reply {
+                request = request.reply_parameters(parent);
+            }
+            let sent = request.await.map_err(telegram_error)?;
             return Ok(AppMessageRef {
                 app_message_id: sent.id.0.to_string(),
             });
         }
 
-        let sent = bot.send_message(chat, body).await.map_err(telegram_error)?;
+        let mut request = bot.send_message(chat, body);
+        if let Some(parent) = reply {
+            request = request.reply_parameters(parent);
+        }
+        let sent = request.await.map_err(telegram_error)?;
         Ok(AppMessageRef {
             app_message_id: sent.id.0.to_string(),
         })
@@ -188,7 +200,7 @@ impl MessageBridge for TelegramApp {
 fn telegram_error(error: teloxide_core::RequestError) -> BridgeError {
     use teloxide_core::RequestError;
     match error {
-        RequestError::RetryAfter(_) => BridgeError::RateLimited,
+        RequestError::RetryAfter(delay) => BridgeError::RateLimited(Some(delay.duration())),
         RequestError::Network(e) if e.is_connect() => {
             BridgeError::NotSent("Telegram connection unavailable".into())
         }
@@ -232,6 +244,11 @@ async fn process_message(
 
     if let Some(text) = msg.text() {
         let inbound = InboundAppMessage {
+            mentioned_users: Vec::new(),
+            reply_to_id: msg
+                .reply_to_message()
+                .filter(|p| p.chat.id == msg.chat.id)
+                .map(|p| p.id.0.to_string()),
             app_channel: channel.clone(),
             app_user: user.clone(),
             app_message_id: msg.id.0.to_string(),
@@ -330,11 +347,6 @@ fn next_update_offset(update: &Update) -> Result<i32> {
     })
 }
 
-fn poll_retry_delay(attempt: u8) -> std::time::Duration {
-    let exponent = u32::from(attempt.saturating_sub(1).min(5));
-    std::time::Duration::from_secs((1_u64 << exponent).min(30))
-}
-
 fn parse_telegram_chat_id(channel: &str) -> Result<ChatId> {
     let chat_raw: i64 = channel
         .parse()
@@ -377,6 +389,11 @@ async fn forward_media(
 ) -> Result<String> {
     let caption = msg.caption().unwrap_or_default().to_owned();
     let inbound = InboundAppMessage {
+        mentioned_users: Vec::new(),
+        reply_to_id: msg
+            .reply_to_message()
+            .filter(|p| p.chat.id == msg.chat.id)
+            .map(|p| p.id.0.to_string()),
         app_channel: channel.to_owned(),
         app_user: user.to_owned(),
         app_message_id: msg.id.0.to_string(),
@@ -453,13 +470,5 @@ mod tests {
             telegram_file_download_url("TOKEN", "documents/file.dat"),
             "https://api.telegram.org/file/botTOKEN/documents/file.dat"
         );
-    }
-
-    #[test]
-    fn telegram_poll_retry_is_bounded() {
-        assert_eq!(poll_retry_delay(1).as_secs(), 1);
-        assert_eq!(poll_retry_delay(5).as_secs(), 16);
-        assert_eq!(poll_retry_delay(6).as_secs(), 30);
-        assert_eq!(poll_retry_delay(u8::MAX).as_secs(), 30);
     }
 }

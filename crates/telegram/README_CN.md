@@ -1,5 +1,7 @@
 # arkret-bridge-telegram
 
+同一聊天内的文本和文件回复通过 `reply_to_message` 与 `reply_parameters` 关联原始父消息。跨聊天引用不推测外部目标。
+
 Rust 实现的 **arkret ⇄ Telegram** 桥接。基于共享核心 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),
 应用侧使用 [`teloxide`](https://crates.io/crates/teloxide) 长轮询。
 
@@ -16,15 +18,17 @@ Rust 实现的 **arkret ⇄ Telegram** 桥接。基于共享核心 [`arkret-brid
 
 ## 快速开始
 
+先按[部署说明](../../README.zh.md)配置 Service、Station、归档密钥和网关。
+
 ```bash
 cp config/config.sample.yaml config.yaml
-# 填入 arkret.access_token / signing_key_seed_hex 与 app.bot_token
+# 填入 arkret 的身份解析材料、签名种子、受管设备授权及网关映射 与 app.bot_token
 cargo run -p arkret-bridge-telegram -- --config config.yaml
 ```
 
 ## 配置要点
 
-- `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
+- `arkret.*`:arkret 接入(server_url、service_did、applet_id、service_resolution、签名种子及受管设备授权)。
 - `app.bot_token`:Telegram bot token(从 @BotFather 获取)。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。
 

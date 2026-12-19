@@ -2,7 +2,7 @@
 
 mod messenger;
 
-use arkret_bridge_messaging::{DEFAULT_GRAPH_API_VERSION, bridge_main};
+use arkret_bridge_messaging::DEFAULT_GRAPH_API_VERSION;
 use serde::Deserialize;
 
 use crate::messenger::MessengerApp;
@@ -24,9 +24,10 @@ struct AppConfig {
     graph_api_version: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main("arkret <-> Messenger bridge", |app: AppConfig, _ctx| {
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> Messenger bridge",
+    |app: AppConfig, _ctx| {
         Ok(MessengerApp::new(
             app.page_access_token,
             app.verify_token,
@@ -34,6 +35,5 @@ async fn main() -> anyhow::Result<()> {
             app.graph_api_version
                 .unwrap_or_else(|| DEFAULT_GRAPH_API_VERSION.to_owned()),
         ))
-    })
-    .await
-}
+    }
+);

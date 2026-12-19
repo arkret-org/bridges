@@ -31,6 +31,7 @@ use crate::managed_actor_authoring::ManagedActorAuthoringService;
 use crate::{ArkretEdge, AuthoringStore, BridgeError, Result, run_blocking};
 
 mod attachment;
+pub use attachment::AttachmentSegments;
 mod authorization;
 mod business;
 pub use business::{ReactionChange, ReactionEmoji};

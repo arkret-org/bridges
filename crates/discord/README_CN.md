@@ -1,5 +1,7 @@
 # arkret-bridge-discord
 
+同频道原生回复双向映射不可变的父消息。只有 Discord 明确列出的用户和经授权反查的 Ghost 能参与定向提及。出站关闭角色、全员、回复作者及未授权用户提醒。 仅在显式启用 `bridge.forward_ghost_mentions`、具备查询授权且目标仍为有效 Ghost 时转换新消息提及。出站还要求当前网关和现有父子授权都覆盖同一频道及 Strand，编辑不重新提醒。
+
 Rust 实现的 **arkret ⇄ Discord** 桥接。基于共享核心 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),
 应用侧使用 [`serenity`](https://crates.io/crates/serenity) gateway。
 
@@ -13,8 +15,7 @@ Rust 实现的 **arkret ⇄ Discord** 桥接。基于共享核心 [`arkret-bridg
 
 - **入站(Discord → arkret)**:serenity gateway 收到消息 → `MessageContext::submit_app_message`
   → 核心构造并签名 `ak.message.create` 事件 → `events_submit` 提交到 arkret。
-- **出站(arkret → Discord)**:arkret server 经 applet 端点
-  `POST /_arkret/edge/applet/transactions` 推送事件 → 核心入站队列 → `send_to_app`
+- **出站(arkret → Discord)**:受管设备验证原生事件后调用 `send_to_app`，
   用 serenity HTTP 发到 Discord 频道。
 - **媒体(双向)**:入站附件从 Discord CDN 下载 → `upload_blob` → `submit_media_message`;
   出站 `MediaContent` 经 `download_blob` → serenity `CreateAttachment` 发回频道。
@@ -22,15 +23,17 @@ Rust 实现的 **arkret ⇄ Discord** 桥接。基于共享核心 [`arkret-bridg
 
 ## 快速开始
 
+先按[部署说明](../../README.zh.md)配置 Service、Station、归档密钥和网关。
+
 ```bash
 cp config/config.sample.yaml config.yaml
-# 填入 arkret.access_token / signing_key_seed_hex 与 app.bot_token
+# 填入 arkret 的身份解析材料、签名种子、受管设备授权及网关映射 与 app.bot_token
 cargo run -p arkret-bridge-discord -- --config config.yaml
 ```
 
 ## 配置要点
 
-- `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
+- `arkret.*`:arkret 接入(server_url、service_did、applet_id、service_resolution、签名种子及受管设备授权)。
 - `app.bot_token`:Discord bot token。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。
 

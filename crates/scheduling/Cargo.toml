@@ -1,0 +1,18 @@
+[package]
+name = "arkret-bridge-scheduling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Ordered channel scheduling, vendor cooldowns and retry policy for Arkret bridges"
+
+[dependencies]
+arkret-retry.workspace = true
+parking_lot.workspace = true
+tokio = { version = "1.53", features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

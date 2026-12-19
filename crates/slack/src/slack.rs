@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use arkret_bridge_messaging::runtime::{BridgeError, Result, bridge_retry_delay};
+use arkret_bridge_messaging::runtime::{BridgeError, Result, backoff::ReceiveBackoff};
 use arkret_bridge_messaging::{
     AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange, InboundAppMessage,
     InboundMediaAuthorization, MessageBridge, MessageContext, OutboundAppMessage, ReactionChange,
@@ -136,34 +136,28 @@ impl SlackApp {
         }
         let media = slack_media(event);
         if !media.is_empty() {
-            let mut accepted = true;
-            for item in media {
-                let inbound = InboundAppMessage {
-                    app_channel: item.channel,
-                    app_user: item.user,
-                    app_message_id: item.id,
-                    body: item.caption,
-                };
-                if let Err(error) = ctx
-                    .forward_external_media(
-                        "slack",
-                        inbound,
-                        ExternalMediaRequest {
-                            url: &item.url,
-                            authorization: Some(InboundMediaAuthorization::Bearer(
-                                self.bot_token.clone(),
-                            )),
-                            allowed_hosts: &["files.slack.com"],
-                            mime_hint: item.mime,
-                            filename: item.filename,
-                        },
-                    )
-                    .await
-                {
-                    accepted &= !error.is_retriable();
-                }
-            }
-            return accepted;
+            let inbound = InboundAppMessage {
+                mentioned_users: slack_mentions(event),
+                reply_to_id: slack_thread_parent(event),
+                app_channel: event["channel"].as_str().unwrap_or_default().to_owned(),
+                app_user: event["user"].as_str().unwrap_or_default().to_owned(),
+                app_message_id: event["ts"].as_str().unwrap_or_default().to_owned(),
+                body: event["text"].as_str().unwrap_or_default().to_owned(),
+            };
+            let requests = media
+                .iter()
+                .map(|item| ExternalMediaRequest {
+                    url: &item.url,
+                    authorization: Some(InboundMediaAuthorization::Bearer(self.bot_token.clone())),
+                    allowed_hosts: &["files.slack.com"],
+                    mime_hint: item.mime.clone(),
+                    filename: item.filename.clone(),
+                })
+                .collect();
+            return !ctx
+                .forward_external_media_batch("slack", inbound, requests)
+                .await
+                .is_err_and(|e| e.is_retriable());
         }
         let Some(inbound) = slack_inbound_message(event) else {
             return true;
@@ -231,6 +225,60 @@ fn slack_change(payload: &Value) -> Option<InboundAppChange> {
     })
 }
 
+fn slack_user_id(id: &str) -> bool {
+    matches!(id.as_bytes().first(), Some(b'U' | b'W'))
+        && id.len() > 1
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn slack_mentions(event: &Value) -> Vec<String> {
+    fn collect(node: &Value, ids: &mut Vec<String>) {
+        match node["type"].as_str() {
+            Some("rich_text" | "rich_text_list" | "rich_text_section" | "rich_text_quote") => {
+                for item in node["elements"].as_array().into_iter().flatten() {
+                    collect(item, ids);
+                }
+            }
+            Some("user") => {
+                if let Some(id) = node["user_id"].as_str().filter(|s| slack_user_id(s)) {
+                    ids.push(id.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    for node in event["blocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["type"] == "rich_text")
+    {
+        collect(node, &mut ids);
+    }
+    ids
+}
+
+fn slack_text(msg: &OutboundAppMessage) -> String {
+    let mut text = msg
+        .rendered_body(SenderRenderStyle::SingleAsterisk)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    for id in msg.mentioned_users.iter().filter(|id| slack_user_id(id)) {
+        text.push_str(&format!(" <@{id}>"));
+    }
+    text
+}
+
+fn slack_thread_parent(event: &Value) -> Option<String> {
+    let root = event.get("thread_ts")?.as_str()?;
+    (!root.is_empty() && Some(root) != event.get("ts").and_then(Value::as_str))
+        .then(|| root.to_owned())
+}
+
 fn slack_inbound_message(event: &Value) -> Option<InboundAppMessage> {
     if event.get("type").and_then(Value::as_str) != Some("message") {
         return None;
@@ -247,6 +295,8 @@ fn slack_inbound_message(event: &Value) -> Option<InboundAppMessage> {
         .unwrap_or_default();
     let ts = event.get("ts").and_then(Value::as_str).unwrap_or_default();
     Some(InboundAppMessage {
+        mentioned_users: slack_mentions(event),
+        reply_to_id: slack_thread_parent(event),
         app_channel: channel.to_owned(),
         app_user: user.to_owned(),
         app_message_id: ts.to_owned(),
@@ -255,10 +305,6 @@ fn slack_inbound_message(event: &Value) -> Option<InboundAppMessage> {
 }
 
 struct SlackMedia {
-    channel: String,
-    user: String,
-    id: String,
-    caption: String,
     url: String,
     mime: Option<String>,
     filename: Option<String>,
@@ -268,32 +314,18 @@ fn slack_media(event: &Value) -> Vec<SlackMedia> {
     if event.get("type").and_then(Value::as_str) != Some("message") {
         return Vec::new();
     }
-    // Ignore the bot itself and subtype messages (edits, joins, etc.) to avoid loops.
-    if event.get("bot_id").is_some() || event.get("subtype").is_some() {
+    if event.get("bot_id").is_some()
+        || !matches!(event["subtype"].as_str(), None | Some("file_share"))
+    {
         return Vec::new();
     }
-    let Some(files) = event.get("files").and_then(Value::as_array) else {
+    let Some(files) = event["files"].as_array() else {
         return Vec::new();
     };
-    let Some(channel) = event.get("channel").and_then(Value::as_str) else {
-        return Vec::new();
-    };
-    let user = event
-        .get("user")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let caption = event
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     files
         .iter()
         .filter_map(|file| {
             Some(SlackMedia {
-                channel: channel.to_owned(),
-                user: user.to_owned(),
-                id: file.get("id")?.as_str()?.to_owned(),
-                caption: caption.to_owned(),
                 url: file.get("url_private_download")?.as_str()?.to_owned(),
                 mime: file
                     .get("mimetype")
@@ -307,6 +339,16 @@ fn slack_media(event: &Value) -> Vec<SlackMedia> {
 
 #[async_trait]
 impl MessageBridge for SlackApp {
+    fn supports_ghost_mentions(&self) -> bool {
+        true
+    }
+    fn supports_replies(&self) -> bool {
+        true
+    }
+    fn replies_use_thread_root(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "slack"
     }
@@ -318,7 +360,7 @@ impl MessageBridge for SlackApp {
         // nevertheless the workspace-owned arkret-retry curve: it escalates
         // across consecutive failures and resets only after an inbound frame
         // proves that the newly connected socket is healthy.
-        let mut reconnect_attempt = 0_u32;
+        let mut reconnect = ReceiveBackoff::default();
         loop {
             // Reaction notifications carry the bot user ID without a bot_id marker.
             let auth = send_json_expect(
@@ -336,16 +378,14 @@ impl MessageBridge for SlackApp {
                 .filter(|id| !id.is_empty())
             else {
                 tracing::warn!("Slack bot identity unavailable");
-                tokio::time::sleep(bridge_retry_delay(reconnect_attempt)).await;
-                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                reconnect.wait().await;
                 continue;
             };
             let url = match self.open_socket_url(&ctx).await {
                 Ok(u) => u,
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to fetch Slack socket URL, retrying");
-                    tokio::time::sleep(bridge_retry_delay(reconnect_attempt)).await;
-                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    reconnect.wait().await;
                     continue;
                 }
             };
@@ -354,8 +394,7 @@ impl MessageBridge for SlackApp {
                 Ok(pair) => pair,
                 Err(e) => {
                     tracing::warn!(error = %e, "Slack socket connection failed, retrying");
-                    tokio::time::sleep(bridge_retry_delay(reconnect_attempt)).await;
-                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    reconnect.wait().await;
                     continue;
                 }
             };
@@ -395,7 +434,7 @@ impl MessageBridge for SlackApp {
                 };
                 // Any inbound frame proves the connection is live.
                 awaiting_pong = false;
-                reconnect_attempt = 0;
+                reconnect.reset();
                 let WsMessage::Text(txt) = frame else {
                     continue;
                 };
@@ -426,8 +465,7 @@ impl MessageBridge for SlackApp {
             }
 
             tracing::warn!("Slack socket disconnected, reconnecting shortly");
-            tokio::time::sleep(bridge_retry_delay(reconnect_attempt)).await;
-            reconnect_attempt = reconnect_attempt.saturating_add(1);
+            reconnect.wait().await;
         }
     }
 
@@ -438,7 +476,7 @@ impl MessageBridge for SlackApp {
         msg: OutboundAppMessage,
     ) -> Result<()> {
         self.mutation(&ctx, "chat.update", json!({
-            "channel":msg.app_channel, "ts":id, "text":msg.rendered_body(SenderRenderStyle::SingleAsterisk),
+            "channel":msg.app_channel, "ts":id, "text":slack_text(&msg),"link_names":false,"parse":"none",
         })).await
     }
 
@@ -474,11 +512,14 @@ impl MessageBridge for SlackApp {
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let body = msg.rendered_body(SenderRenderStyle::SingleAsterisk);
-        let payload = json!({
+        let body = slack_text(&msg);
+        let mut payload = json!({
             "channel": msg.app_channel,
-            "text": body,
+            "text": body,"link_names":false,"parse":"none",
         });
+        if let Some(root) = msg.reply_to_id {
+            payload["thread_ts"] = json!(root);
+        }
         let resp = send_json_expect(
             ctx.http
                 .post(CHAT_POST_MESSAGE)?
@@ -575,10 +616,6 @@ mod tests {
         });
         let media = slack_media(&event);
         assert_eq!(media.len(), 1);
-        assert_eq!(media[0].channel, "C123");
-        assert_eq!(media[0].user, "U456");
-        assert_eq!(media[0].id, "F1");
-        assert_eq!(media[0].caption, "caption");
         assert_eq!(media[0].mime.as_deref(), Some("application/pdf"));
         assert_eq!(media[0].filename.as_deref(), Some("report.pdf"));
     }

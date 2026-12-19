@@ -2,7 +2,6 @@
 
 mod wechat;
 
-use arkret_bridge_messaging::bridge_main;
 use serde::Deserialize;
 
 use crate::wechat::WechatApp;
@@ -24,17 +23,18 @@ struct AppConfig {
     encoding_aes_key: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main("arkret <-> WeChat bridge", |app: AppConfig, ctx| {
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> WeChat bridge",
+    |app: AppConfig, ctx| {
+        let cache = ctx.token_cache(&format!("wechat:{}:{:?}", app.credential_id, app.agent_id));
         WechatApp::new(
             app.credential_id,
             app.credential_secret,
             app.agent_id,
             app.webhook_token,
             app.encoding_aes_key,
-            ctx.token_cache("wechat_access_token"),
+            cache,
         )
-    })
-    .await
-}
+    }
+);

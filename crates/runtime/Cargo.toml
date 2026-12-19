@@ -30,10 +30,11 @@ managed-authoring = [ "dep:emojis", "dep:hmac", "dep:sha2", "dep:chacha20poly130
 db       = ["dep:diesel", "dep:diesel_migrations", "dep:horme", "dep:diesel-async", "dep:deadpool"]
 sqlite   = ["db", "diesel/sqlite", "horme/sqlite", "dep:libsqlite3-sys"]
 postgres = ["arkret-canonical/postgres", "db", "diesel/postgres", "horme/postgres"]
-web      = ["dep:metrics", "dep:metrics-exporter-prometheus", "dep:salvo"]
+web      = ["arkret/server", "dep:metrics", "dep:metrics-exporter-prometheus", "dep:salvo"]
 runtime  = ["db", "web", "dep:arkret-egress-reqwest"]
 
 [dependencies]
+arkret-bridge-scheduling = { path = "../scheduling", version = "0.3.0" }
 emojis = { version = "0.9", optional = true }
 hmac = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

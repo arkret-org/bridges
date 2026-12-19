@@ -5,7 +5,6 @@ mod teams;
 
 use std::sync::Arc;
 
-use arkret_bridge_messaging::bridge_main;
 use arkret_bridge_messaging::webhook::{JwtAuthConfig, JwtVerifier};
 use serde::Deserialize;
 
@@ -25,26 +24,24 @@ struct AppConfig {
     graph: evidence::GraphConfig,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bridge_main(
-        "arkret <-> Microsoft Teams bridge",
-        |app: AppConfig, ctx| {
-            evidence::validate(&app)?;
-            let graph_cache = ctx.token_cache(&format!(
-                "teams_graph_{}_{}",
-                app.app_id, app.graph.tenant_id
-            ));
-            Ok(TeamsApp::new(
-                app.app_id,
-                app.app_password,
-                app.service_url,
-                Arc::new(JwtVerifier::new(app.inbound_jwt, ctx.http.clone())),
-                ctx.token_cache("teams_botframework_token"),
-                app.graph,
-                graph_cache,
-            ))
-        },
-    )
-    .await
-}
+arkret_bridge_messaging::declare_bridge!(
+    AppConfig,
+    "arkret <-> Microsoft Teams bridge",
+    |app: AppConfig, ctx| {
+        evidence::validate(&app)?;
+        let graph_cache = ctx.token_cache(&format!(
+            "teams_graph_{}_{}",
+            app.app_id, app.graph.tenant_id
+        ));
+        let cache = ctx.token_cache(&format!("teams-bot:{}", app.app_id));
+        Ok(TeamsApp::new(
+            app.app_id,
+            app.app_password,
+            app.service_url,
+            Arc::new(JwtVerifier::new(app.inbound_jwt, ctx.http.clone())),
+            cache,
+            app.graph,
+            graph_cache,
+        ))
+    },
+);

@@ -53,6 +53,12 @@ pub struct ResolvedRealm {
     pub external_ref: Option<ExternalRef>,
 }
 
+/// A configured Portal alias is an authorization input, independent of its display title.
+pub struct ResolvedLocation {
+    pub alias: String,
+    pub portal: ResolvedRealm,
+}
+
 /// Optional ghost/portal resolution backing the applet `resolve_actor` /
 /// `resolve_realm` endpoints. The generic runtime owns no mapping schema, so a
 /// higher layer (e.g. `arkret-bridge-messaging`) installs an implementation via
@@ -60,7 +66,17 @@ pub struct ResolvedRealm {
 /// `exists: false`, preserving the previous behaviour.
 pub trait AppletResolver: Send + Sync + 'static {
     fn resolve_actor(&self, actor_id: &str) -> Option<ResolvedActor>;
+    fn resolve_location(
+        &self,
+        protocol: &str,
+        instance: Option<&str>,
+        external: &str,
+    ) -> crate::Result<Option<ResolvedLocation>>;
     fn resolve_realm(&self, realm_id_or_alias: &str) -> Option<ResolvedRealm>;
+    fn resolve_protocol(
+        &self,
+        protocol: &str,
+    ) -> Option<arkret_models_applet::AppletProtocolMetadata>;
 }
 
 /// Runtime context shared with every adapter. Generic: it exposes the arkret

@@ -278,14 +278,14 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/arkret-rust-sdk
           path: arkret-org/arkret-rust-sdk
-          ref: 63f01cf822b8b3bcd13137daedc66f8ef90c259c
+          ref: e0ea873856832694f077e0201c0d7b5950010bbc
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
       - name: Checkout garth
         uses: actions/checkout@v6
         with:
           repository: ${{ github.repository_owner }}/garth
           path: arkret-org/garth
-          ref: 19ef286ff8e10b69416c9cfb5f2fa2ccb74328fd
+          ref: 56bc1622e1ec9397cbd26328d8464268e8316c67
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
       - uses: actions/setup-python@v6
         with:
@@ -297,7 +297,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev cmake ninja-build nasm
+          sudo apt-get install -y pkg-config cmake ninja-build nasm
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: arkret-org/bridges

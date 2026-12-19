@@ -6,6 +6,8 @@ diesel::table! {
     /// resolved lazily through the §10.1 acquisition path and cached here.
     channel_realm_mappings (id) {
         id -> BigInt,
+        protocol -> Text,
+        instance_id -> Text,
         app_channel_id -> Text,
         arkret_realm_id -> Text,
         portal_alias -> Nullable<Text>,
@@ -23,6 +25,7 @@ diesel::table! {
         instance_id -> Text,
         app_channel_id -> Text,
         app_message_id -> Text,
+        reply_to_id -> Nullable<Text>,
         normalized_sender -> Text,
         arkret_event_id -> Text,
         arkret_realm_id -> Text,
@@ -34,13 +37,12 @@ diesel::table! {
     /// External protocol/user <-> keyless Arkret Ghost actor mapping.
     user_mappings (id) {
         id -> BigInt,
-        applet_id -> Text,
         realm_id -> Text,
         protocol -> Text,
-        tenant -> Text,
+        instance_id -> Text,
         external_user_id -> Text,
         arkret_actor_id -> Text,
-        creation_ref -> Text,
+        creation_ref -> Nullable<Text>,
         display_name -> Nullable<Text>,
         created_at -> BigInt,
     }
@@ -69,6 +71,7 @@ diesel::table! {
         origin_realm -> Text,
         origin_sender -> Text,
         receipt -> Nullable<Text>,
+        reply_to_id -> Nullable<Text>,
     }
 }
 

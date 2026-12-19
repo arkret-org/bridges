@@ -18,13 +18,13 @@ uses the release job's `contents: write` permission.
 Each platform archive contains all fourteen bridge executables. Targets are
 Linux x64/ARM64, Windows x64 and macOS ARM64. Linux builds target Ubuntu 24.04
 (glibc 2.39 or newer). Provider credentials and configuration are supplied by
-the operator. The container job also publishes Linux amd64/arm64 images for
-each bridge on a tag; it must succeed before the GitHub Release is created.
+the operator.
 
-Release containers reuse the checked and checksummed Linux binaries from the
-platform build jobs, with an Ubuntu 24.04 runtime matching their glibc baseline.
-They do not recompile Rust once per bridge or architecture.
+The release job verifies the archives and checksums before publishing. It then
+dispatches `docker.yml` for the published tag. That workflow builds Linux
+binaries from the tagged sources, checks their archives and uses the binaries
+for each platform image. It adds checksummed source SBOMs to the published
+release. Check the image workflow separately before announcing container availability.
 
-The archives include `config/<bridge>.yaml` provider configuration samples.
-Checksummed source SBOMs are attached by the final release job; image jobs do
-not independently modify GitHub releases.
+Each archive includes `config/<bridge>.yaml` samples. Replace the placeholder
+identities, keys, grant scopes and platform settings before starting a bridge.
