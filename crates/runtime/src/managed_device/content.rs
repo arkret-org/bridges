@@ -14,13 +14,64 @@ pub(super) use reactions::ActiveReaction;
 #[serde(deny_unknown_fields)]
 pub struct NativeContent {
     original: arkret::CommittedEventFullView,
+    #[serde(deserialize_with = "restore_decrypted_message")]
     message: Option<MessageCreatePayload>,
+    #[serde(deserialize_with = "restore_decrypted_revision")]
     revised_content: Option<arkret::ContentBlock>,
     reaction: Option<reactions::Projection>,
     // Retain only the authenticated message and its descriptors in the
     // receive checkpoint. Each attempt opens authorized Blob bytes anew.
     #[serde(skip)]
     attachments: std::collections::BTreeMap<String, VerifiedMedia>,
+}
+
+fn validate_opened_block(block: &arkret::ContentBlock) -> Result<()> {
+    block.validate_media_carrier(true)?;
+    arkret_models_collaboration::events_payloads::validate_content_block(&block.to_value()?)
+        .map_err(invalid)
+}
+
+fn restore_decrypted_revision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<arkret::ContentBlock>, D::Error> {
+    use serde::de::Error as _;
+    let block = Option::<arkret::ContentBlock>::deserialize(deserializer)?;
+    if let Some(content) = &block {
+        validate_opened_block(content).map_err(D::Error::custom)?;
+        if content.kind != arkret::ContentBlockKind::Text {
+            return Err(D::Error::custom(
+                "adapter cannot replace media in a text edit",
+            ));
+        }
+    }
+    Ok(block)
+}
+
+// A checkpoint stores the opened MLS block, not a plaintext wire Message.
+// Decode the registered protected block separately from its routing fields.
+fn restore_decrypted_message<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<MessageCreatePayload>, D::Error> {
+    use serde::de::Error as _;
+    let Some(mut fields) =
+        Option::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+    else {
+        return Ok(None);
+    };
+    let content = fields
+        .remove("content")
+        .ok_or_else(|| D::Error::missing_field("content"))?;
+    let block = arkret::ContentBlock::from_value(content).map_err(D::Error::custom)?;
+    validate_opened_block(&block).map_err(D::Error::custom)?;
+    let mut message: MessageCreatePayload =
+        serde_json::from_value(serde_json::Value::Object(fields)).map_err(D::Error::custom)?;
+    if message.encrypted_content.is_some() || message.encrypted_metadata.is_some() {
+        return Err(D::Error::custom(
+            "checkpoint mixes opened and sealed payloads",
+        ));
+    }
+    message.content = Some(block);
+    Ok(Some(message))
 }
 
 impl NativeContent {
@@ -263,10 +314,8 @@ impl NativeContent {
                     };
                 };
                 let block: arkret::ContentBlock = serde_json::from_slice(&bytes)?;
-                block.validate_media_carrier(true)?;
+                validate_opened_block(&block)?;
                 let value = block.to_value()?;
-                arkret_models_collaboration::events_payloads::validate_content_block(&value)
-                    .map_err(invalid)?;
                 arkret_models_collaboration::events_payloads::validate_mentions_in_realm(
                     &value,
                     &event.require_realm_id()?,
@@ -482,4 +531,82 @@ pub trait NativeContentSink: Send + Sync + 'static {
         recipient: &NativeContentRecipient,
         content: &NativeContent,
     ) -> Result<()>;
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn decrypted_checkpoint_restores_only_protected_media_and_text_revisions() {
+        // The first authorized file from content-history-fixture.json.
+        let file = json!({
+            "kind": "ak.content.file",
+            "body": "attachment",
+            "filename": "part-0.txt",
+            "attachment": {
+                "encrypted": true,
+                "encryption_profile": "ak.blob.whole_file_aead.v1",
+                "encryption_algorithm": "mls_exporter_aead_aes_256_gcm",
+                "key_ref": {
+                    "algorithm": "MLS",
+                    "group_state_ref": "ak:event:AUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB"
+                },
+                "content_key_salt": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo",
+                "size_bytes": 21,
+                "media_type": "text/plain",
+                "producer": {
+                    "actor_id": {
+                        "kind": "account",
+                        "account_id": {
+                            "principal_id": "ak:did_core:webvh:z6mkfixture",
+                            "station_id": "ak:did_core:webvh:z6mkfixturestationexample"
+                        }
+                    },
+                    "endpoint": {
+                        "kind": "device",
+                        "device_id": "ak:device:019a0000-0000-7000-8000-000000000001"
+                    },
+                    "authorization_event_id": "ak:event:AUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB",
+                    "signature_key_base64url": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+                },
+                "key_commitment": "sha256:86d8d60a4221e0eac8bfdfcaef2260dcf926b064ed63b4239b8c6336dd3dc342",
+                "blob_ref": "ak:blob:sha256:4eabd04a9b2e39b502e0e3f9153b46f61aeff41123978e3a1a563ca2d790c78f"
+            }
+        });
+        let mut payload = json!({
+            "strand_id":"ak:strand:AbrgMKK4KXMpRsGsFrsEQEsjo207metUd4zt8yjzB-UH",
+            "track_name":"discussion","content":file
+        });
+        assert!(serde_json::from_value::<MessageCreatePayload>(payload.clone()).is_err());
+        let opened = restore_decrypted_message(payload.clone()).unwrap().unwrap();
+        assert_eq!(opened.content.unwrap().to_value().unwrap(), file);
+        assert!(restore_decrypted_revision(file.clone()).is_err());
+        assert!(
+            restore_decrypted_revision(json!({"kind":"ak.content.text","body":"edited"}))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            restore_decrypted_revision(
+                json!({"kind":"ak.content.text","body":"edited","format":"unknown"})
+            )
+            .is_err()
+        );
+        payload["content"]["blob_ref"] = file["attachment"]["blob_ref"].clone();
+        assert!(restore_decrypted_message(payload.clone()).is_err());
+        payload["content"]["media_type"] = json!("text/plain");
+        payload["content"]
+            .as_object_mut()
+            .unwrap()
+            .remove("attachment");
+        assert!(restore_decrypted_message(payload.clone()).is_err());
+        payload["content"] = file;
+        payload["content"]["attachment"]["content_key_salt"] = json!("AA");
+        assert!(restore_decrypted_message(payload).is_err());
+        assert!(restore_decrypted_message(json!(null)).unwrap().is_none());
+        assert!(restore_decrypted_revision(json!(null)).unwrap().is_none());
+    }
 }
