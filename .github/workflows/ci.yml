@@ -63,7 +63,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/arkret-rust-sdk
           path: arkret-rust-sdk
-          ref: af16cdca3568de5a15e3a8ebfb5c73bf3e672270
+          ref: e5120016144bdd3fbafa65f95de7a4a0e9b7a6e8
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
 
       - name: Checkout Garth
@@ -71,7 +71,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/garth
           path: garth
-          ref: 08a440d2ea00b874fe815c7dda07aada4a8261b1
+          ref: cd6069670b0b75b51f0e439d2191d182dfac7404
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
 
       - name: Checkout Arkret Spec fixtures
@@ -79,7 +79,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/arkret
           path: arkret
-          ref: e5b389a78583127e9a51457c715ca3264b199afa
+          ref: 69b199748d8bf29ee4fe602f9f283009021ddfd8
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
 
       - name: Install Rust
@@ -135,7 +135,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/arkret-rust-sdk
           path: arkret-rust-sdk
-          ref: af16cdca3568de5a15e3a8ebfb5c73bf3e672270
+          ref: e5120016144bdd3fbafa65f95de7a4a0e9b7a6e8
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
 
       - name: Checkout Garth
@@ -143,7 +143,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/garth
           path: garth
-          ref: 08a440d2ea00b874fe815c7dda07aada4a8261b1
+          ref: cd6069670b0b75b51f0e439d2191d182dfac7404
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
 
       - name: Install Rust
@@ -170,7 +170,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/arkret-rust-sdk
           path: arkret-rust-sdk
-          ref: af16cdca3568de5a15e3a8ebfb5c73bf3e672270
+          ref: e5120016144bdd3fbafa65f95de7a4a0e9b7a6e8
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
 
       - name: Checkout Garth
@@ -178,7 +178,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/garth
           path: garth
-          ref: 08a440d2ea00b874fe815c7dda07aada4a8261b1
+          ref: cd6069670b0b75b51f0e439d2191d182dfac7404
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
 
       - name: Checkout Arkret Spec fixtures
@@ -186,7 +186,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/arkret
           path: arkret
-          ref: e5b389a78583127e9a51457c715ca3264b199afa
+          ref: 69b199748d8bf29ee4fe602f9f283009021ddfd8
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
 
       - name: Install Rust 1.99
