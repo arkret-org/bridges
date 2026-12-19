@@ -833,7 +833,8 @@ async fn applet_protocol(req: &mut Request, depot: &mut Depot, res: &mut Respons
         return;
     }
     match state.handler.resolve_protocol(&protocol) {
-        Ok(body) => res.render(Json(body)),
+        Ok(body) if body.protocol == protocol => res.render(Json(body)),
+        Ok(_) => internal_error(res, "Applet protocol response mismatch"),
         Err(_) => unsupported_feature(res, "external protocol is not served by this bridge"),
     }
 }
@@ -922,12 +923,7 @@ fn location_query(req: &Request) -> Option<LocationQuery> {
         }
     }
     let query: LocationQuery = serde_json::from_value(serde_json::Value::Object(fields)).ok()?;
-    let p = query.protocol.as_bytes();
-    (p.len() <= 64
-        && p.first()?.is_ascii_lowercase()
-        && p.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(c)))
-    .then_some(query)
+    arkret_wire::valid_ghost_protocol(&query.protocol).then_some(query)
 }
 
 fn applet_state<'a>(depot: &'a Depot, res: &mut Response) -> Option<&'a AppletWebState> {

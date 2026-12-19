@@ -967,11 +967,11 @@ impl ManagedDeviceRuntime {
             let value = serde_json::to_value(&content)?;
             Some(match K::KIND {
                 arkret::EventKind::MessageCreate => {
-                    let payload: MessageCreatePayload = serde_json::from_value(value)?;
-                    if payload.track_name != "discussion" {
+                    if value["track_name"] != "discussion" {
                         return Err(invalid("Ghost publication requires the discussion track"));
                     }
-                    gateway::gateway_binding(&external_map, payload.strand_id)?
+                    let strand = serde_json::from_value(value["strand_id"].clone())?;
+                    gateway::gateway_binding(&external_map, strand)?
                 }
                 arkret::EventKind::MessageRedact
                 | arkret::EventKind::MessageRevise
@@ -1022,25 +1022,22 @@ impl ManagedDeviceRuntime {
                 return self.submit_device_original(device, &operation, event).await;
             }
             let (key, previous, mut record) = self.accepted_device_record(device).await?;
-            let intent = TypedEventDraft::<K>::new(
-                scope.clone(),
-                author.clone(),
-                serde_json::from_value(serde_json::to_value(&content)?)?,
-            )?
-            .with_applet_id(arkret::AppletId::new(self.edge.applet_id().to_owned())?)
-            .with_authorization_ref(child.clone().into());
-            let intent = if binding.is_some() {
-                intent.with_executed_by(actor.clone())
-            } else {
-                intent
+            // Protected media cannot pass through a provisional plaintext wire payload.
+            let draft = arkret::EventContentDraft::<K>::new(scope.clone(), author.clone(), at)?
+                .with_applet_id(arkret::AppletId::new(self.edge.applet_id().to_owned())?);
+            let mut intent = draft
+                .intent()
+                .clone()
+                .with_authorization_ref(child.clone().into())
+                .with_external_ref(
+                    external_map
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                );
+            if binding.is_some() {
+                intent = intent.with_executed_by(actor.clone());
             }
-            .into_intent(at)?
-            .with_external_ref(
-                external_map
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            );
             let mut value = serde_json::to_value(&content)?;
             if encrypt {
                 let mut group = super::inbox::restore_group(&record, device)?.ok_or_else(|| {
@@ -1092,11 +1089,29 @@ impl ManagedDeviceRuntime {
                         at,
                     )
                     .await?;
-                let protection = arkret_models_crypto::ContentProtection {
+                let mut protection = arkret_models_crypto::ContentProtection {
                     root_refs: vec![root_ref.clone()],
                     blob_refs: vec![],
                     backup_refs: publication.backup_refs().map_err(invalid)?,
                 };
+                if matches!(
+                    K::KIND,
+                    arkret::EventKind::MessageCreate | arkret::EventKind::MessageRevise
+                ) {
+                    let block: arkret::ContentBlock =
+                        serde_json::from_value(value["content"].clone())?;
+                    self.bind_attachment_roots(
+                        device,
+                        &reader,
+                        &operation,
+                        at,
+                        &block,
+                        &root_context,
+                        &producer,
+                        &mut protection,
+                    )
+                    .await?;
+                }
                 let store = self.content_root_store(device)?;
                 let endpoint = arkret::EndpointId::Device {
                     device_id: device.device_id.clone(),
@@ -1261,7 +1276,7 @@ impl ManagedDeviceRuntime {
                 )?;
             }
             let typed: K::Payload = serde_json::from_value(value)?;
-            let intent = intent.with_typed_payload::<K>(typed)?;
+            let intent = draft.with_prepared_outer(intent)?.install_payload(typed)?;
             let event = self.sign_device_intent(device, intent)?;
             reader.check_device(device)?;
             if self

@@ -345,6 +345,96 @@ impl ManagedDeviceRuntime {
         Ok(descriptor)
     }
 
+    // Upload and send can span an MLS epoch change. Authenticate every original
+    // before committing its root, backup and blob dependencies to the envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn bind_attachment_roots(
+        &self,
+        device: &ManagedDevice,
+        reader: &ManagedDeviceReader,
+        operation: &str,
+        at: arkret_canonical::Timestamp,
+        block: &arkret::ContentBlock,
+        current: &arkret_models_crypto::ContentRootContext,
+        producer: &arkret_models_crypto::ContentEndpoint,
+        protection: &mut arkret_models_crypto::ContentProtection,
+    ) -> Result<()> {
+        block.validate_media_carrier(true)?;
+        let mut epochs = std::collections::BTreeMap::new();
+        for attachment in block.encrypted_attachments()? {
+            protection.blob_refs.push(attachment.blob_ref().clone());
+            let reference = attachment.key_ref().group_state_ref.event_id()?;
+            if reference == current.group_state_ref {
+                if attachment.producer() != producer {
+                    return Err(invalid("attachment producer differs from local epoch"));
+                }
+                continue;
+            }
+            if let Some(previous) = epochs.insert(reference.clone(), attachment.producer().clone())
+            {
+                if previous != *attachment.producer() {
+                    return Err(invalid("conflicting attachment producers"));
+                }
+                continue;
+            }
+            let (original, mut group) = self.load_attachment_epoch(device, &reference).await?;
+            let read = garth::own_station_results::consume_own_station_device_event(
+                reader.client(),
+                &reference,
+                reader.client().committed_event_get(&reference).await?,
+            )
+            .await
+            .map_err(invalid)?;
+            if read.full().map_err(invalid)? != &original {
+                return Err(invalid("attachment epoch differs from authorized original"));
+            }
+            let genesis = self
+                .install_received_roster(device, reader, &original, &mut group)
+                .await?;
+            if genesis != current.genesis_event_ref
+                || group.epoch() >= current.epoch
+                || group.local_content_endpoint().map_err(invalid)? != *attachment.producer()
+            {
+                return Err(invalid("attachment is not from a preceding local epoch"));
+            }
+            let root_context = self
+                .content_root_context(device, reader, &original, &group, &genesis)
+                .await?;
+            let root = group.export_content_root(&root_context).map_err(invalid)?;
+            let root_ref = arkret::crypto::content_history::content_root_ref(&root, &root_context)
+                .map_err(invalid)?;
+            let publication = self
+                .publish_content_root(
+                    device,
+                    reader,
+                    operation,
+                    &arkret_models_crypto::ContentRootBackupEntry {
+                        item_kind: arkret_models_crypto::ContentRootItemKind::ContentEpochRoot,
+                        secret_id: format!(
+                            "root_{}",
+                            root_ref.as_str().trim_start_matches("sha256:")
+                        ),
+                        root_context,
+                        root_ref: root_ref.clone(),
+                        root_base64url: root,
+                    },
+                    at,
+                )
+                .await?;
+            protection.root_refs.push(root_ref);
+            protection
+                .backup_refs
+                .extend(publication.backup_refs().map_err(invalid)?);
+        }
+        protection.root_refs.sort();
+        protection.root_refs.dedup();
+        protection.blob_refs.sort();
+        protection.blob_refs.dedup();
+        protection.backup_refs.sort();
+        protection.backup_refs.dedup();
+        Ok(())
+    }
+
     async fn load_attachment_epoch(
         &self,
         device: &ManagedDevice,

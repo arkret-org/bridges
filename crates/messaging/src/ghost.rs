@@ -60,15 +60,7 @@ impl MessageChannel {
     }
 
     pub fn new(protocol: String, instance_id: String, channel: &str) -> Result<Self> {
-        if protocol.len() > 64
-            || !protocol
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_lowercase)
-            || !protocol
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
-        {
+        if !arkret_wire::valid_ghost_protocol(&protocol) {
             return Err(BridgeError::App("invalid bridge protocol".into()));
         }
         for id in [instance_id.as_str(), channel] {
@@ -134,7 +126,7 @@ pub(crate) async fn provision_ghost_actor(
     realm_id: RealmId,
     external_ref: GhostExternalTuple,
 ) -> Result<ProvisionedGhostActor> {
-    if external_ref.protocol.is_empty()
+    if !arkret_wire::valid_ghost_protocol(&external_ref.protocol)
         || external_ref.instance_id.is_empty()
         || external_ref.external_id.is_empty()
     {
