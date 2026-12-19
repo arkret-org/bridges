@@ -309,33 +309,24 @@ impl ManagedDeviceRuntime {
                 scheme: BlobStorageEncryptionScheme::StreamV1,
             }),
         };
-        // The borrowed input never escapes this method. Backpressure from the
-        // HTTP body bounds the queue independently of the attachment length.
-        use futures::SinkExt as _;
-        let (mut tx, rx) = futures::channel::mpsc::channel(1);
-        let producer = async {
-            let mut scratch = Vec::new();
-            for index in 0..count {
-                reader.check_device(&device)?;
-                let start = index as usize * saved.segment_bytes as usize;
-                scratch.resize((size - start).min(saved.segment_bytes as usize), 0);
-                source.read_exact(&mut scratch).await.map_err(invalid)?;
-                let part = encoder.push_segment(&scratch).map_err(invalid)?;
-                tx.send(Ok(part))
-                    .await
-                    .map_err(|_| BridgeError::Runtime("Blob upload stopped reading".into()))?;
-            }
-            drop(tx);
-            encoder.finish().map_err(invalid)
-        };
-        let upload = async {
-            device
-                .client()
-                .blob_upload_stream(&metadata, rx)
-                .await
-                .map_err(BridgeError::from)
-        };
-        let (uploaded, descriptor) = futures::try_join!(upload, producer)?;
+        // Device HTTP signatures cover the complete multipart body, including
+        // its boundary. Read plaintext one segment at a time and retain only
+        // the bounded ciphertext (MAX_ATTACHMENT_BYTES plus one tag per segment).
+        let mut ciphertext = Vec::with_capacity(metadata.size_bytes as usize);
+        let mut scratch = Vec::new();
+        for index in 0..count {
+            reader.check_device(&device)?;
+            let start = index as usize * saved.segment_bytes as usize;
+            scratch.resize((size - start).min(saved.segment_bytes as usize), 0);
+            source.read_exact(&mut scratch).await.map_err(invalid)?;
+            ciphertext.extend_from_slice(&encoder.push_segment(&scratch).map_err(invalid)?);
+        }
+        let descriptor = encoder.finish().map_err(invalid)?;
+        reader.check_device(&device)?;
+        let uploaded = device
+            .client()
+            .blob_upload_bytes(&metadata, ciphertext)
+            .await?;
         reader.check_device(&device)?;
         read.full().map_err(invalid)?;
         if &uploaded.blob_ref != descriptor.blob_ref() || uploaded.size_bytes != metadata.size_bytes
