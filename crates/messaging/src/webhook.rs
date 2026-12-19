@@ -6,13 +6,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::{Aes128, Aes256};
 pub use arkret_bridge_runtime::ReplayGuardVerdict;
-use arkret_bridge_runtime::{BridgeError, ReplayGuardStore, Result as BridgeResult, run_blocking};
+use arkret_bridge_runtime::VendorHttp;
+use arkret_bridge_runtime::{ReplayGuardStore, Result as BridgeResult, run_blocking};
 use base64::Engine as _;
 use cbc::Decryptor;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use hmac::{Hmac, KeyInit, Mac};
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use salvo::http::StatusCode;
 use salvo::prelude::*;
@@ -52,7 +53,7 @@ pub fn unix_timestamp_is_fresh(timestamp: &str, max_skew: Duration) -> bool {
     let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return false;
     };
-    (now.as_secs() as i64 - ts).unsigned_abs() <= max_skew.as_secs()
+    (now.as_secs() as i64).abs_diff(ts) <= max_skew.as_secs()
 }
 
 /// Parse a Unix timestamp in milliseconds and verify that it is within
@@ -67,7 +68,22 @@ pub fn unix_timestamp_millis_is_fresh(timestamp: &str, max_skew: Duration) -> bo
     };
     let now_ms = now.as_millis().min(i64::MAX as u128) as i64;
     let max_skew_ms = max_skew.as_millis().min(i64::MAX as u128) as u64;
-    (now_ms - ts).unsigned_abs() <= max_skew_ms
+    now_ms.abs_diff(ts) <= max_skew_ms
+}
+
+// Signed event time is the original occurrence, including on redelivery.
+// Keep a bounded retry horizon, with room for future skew and second rounding.
+const SIGNED_EVENT_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+const FUTURE_SKEW_SECS: u64 = 60;
+pub const SIGNED_EVENT_REPLAY_TTL: Duration =
+    Duration::from_secs(SIGNED_EVENT_AGE_SECS + FUTURE_SKEW_SECS + 2);
+
+pub fn signed_event_is_fresh(at: Duration) -> bool {
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    now.saturating_sub(at) <= Duration::from_secs(SIGNED_EVENT_AGE_SECS)
+        && at.saturating_sub(now) <= Duration::from_secs(FUTURE_SKEW_SECS)
 }
 
 /// Durable replay guard for webhook schemes whose vendor verification does not
@@ -120,21 +136,6 @@ impl ReplayWindow {
         let store = self.store.clone();
         let ttl_secs = self.ttl_secs;
         run_blocking(move || store.check_and_record(&key, ttl_secs)).await
-    }
-
-    /// Release a previously claimed key after a retriable downstream failure.
-    pub async fn forget(&self, key: impl Into<String>) {
-        let key = key.into();
-        if key.trim().is_empty() {
-            return;
-        }
-        let store = self.store.clone();
-        match run_blocking(move || store.forget(&key)).await {
-            Ok(()) => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "replay guard release failed");
-            }
-        }
     }
 }
 
@@ -413,6 +414,19 @@ pub struct JwtAuthConfig {
     pub jwks_url: String,
 }
 
+#[derive(Deserialize)]
+struct JwkSet {
+    keys: Vec<SigningKey>,
+}
+
+#[derive(Deserialize)]
+struct SigningKey {
+    #[serde(default)]
+    endorsements: Vec<String>,
+    #[serde(flatten)]
+    key: Jwk,
+}
+
 #[derive(Clone)]
 struct CachedJwks {
     set: Arc<JwkSet>,
@@ -428,7 +442,7 @@ const JWKS_MISSING_KEY_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(30);
 /// handlers.
 pub struct JwtVerifier {
     config: JwtAuthConfig,
-    http: reqwest::Client,
+    http: VendorHttp,
     policy: JwtVerificationPolicy,
     jwks: RwLock<Option<CachedJwks>>,
     /// Last time a MissingKey-triggered refresh was actually performed; used to
@@ -459,13 +473,13 @@ enum JwtDecodeFailure {
 }
 
 impl JwtVerifier {
-    pub fn new(config: JwtAuthConfig, http: reqwest::Client) -> Self {
+    pub fn new(config: JwtAuthConfig, http: VendorHttp) -> Self {
         Self::new_with_policy(config, http, JwtVerificationPolicy::default())
     }
 
     fn new_with_policy(
         config: JwtAuthConfig,
-        http: reqwest::Client,
+        http: VendorHttp,
         policy: JwtVerificationPolicy,
     ) -> Self {
         // The workspace dependency graph can enable both jsonwebtoken crypto
@@ -486,6 +500,14 @@ impl JwtVerifier {
         &self,
         authorization: Option<&str>,
     ) -> std::result::Result<Value, String> {
+        self.verify_for_channel(authorization, None).await
+    }
+
+    pub async fn verify_for_channel(
+        &self,
+        authorization: Option<&str>,
+        channel: Option<&str>,
+    ) -> std::result::Result<Value, String> {
         let token = bearer_token(authorization)?;
         let header = decode_header(token).map_err(|err| format!("JWT header is invalid: {err}"))?;
         if !matches!(header.alg, Algorithm::RS256) {
@@ -498,7 +520,7 @@ impl JwtVerifier {
             .ok_or_else(|| "JWT kid header is required".to_owned())?;
 
         let jwks = self.cached_jwks().await?;
-        match self.decode_with_jwks(token, kid, &jwks) {
+        match self.decode_with_jwks(token, kid, &jwks, channel) {
             Ok(claims) => Ok(claims),
             Err(JwtDecodeFailure::MissingKey) => {
                 // Throttle refreshes for unknown kids so a flood of random-kid
@@ -515,7 +537,7 @@ impl JwtVerifier {
                 }
                 *self.last_missing_key_refresh.write().await = Some(Instant::now());
                 let refreshed = self.refresh_jwks().await?;
-                self.decode_with_jwks(token, kid, &refreshed)
+                self.decode_with_jwks(token, kid, &refreshed, channel)
                     .map_err(jwt_decode_failure_message)
             }
             Err(err) => Err(jwt_decode_failure_message(err)),
@@ -533,17 +555,31 @@ impl JwtVerifier {
     }
 
     async fn refresh_jwks(&self) -> std::result::Result<Arc<JwkSet>, String> {
-        let set = self
+        #[cfg(not(test))]
+        if !self.config.jwks_url.starts_with("https://") {
+            return Err("JWKS requires HTTPS".into());
+        }
+        let mut response = self
             .http
             .get(&self.config.jwks_url)
+            .map_err(|_| "JWKS destination denied")?
             .send()
             .await
-            .map_err(|err| format!("JWKS fetch failed: {err}"))?
-            .error_for_status()
-            .map_err(|err| format!("JWKS fetch failed: {err}"))?
-            .json::<JwkSet>()
-            .await
-            .map_err(|err| format!("JWKS parse failed: {err}"))?;
+            .map_err(|_| "JWKS fetch failed")?;
+        if !response.status().is_success() {
+            return Err("JWKS fetch failed".into());
+        }
+        let mut bytes = Vec::new();
+        // Microsoft's Connector key set includes certificate chains and
+        // channel endorsements and already exceeds 750 KiB.
+        const LIMIT: usize = 2 * 1024 * 1024;
+        while let Some(chunk) = response.chunk().await.map_err(|_| "JWKS read failed")? {
+            if chunk.len() > LIMIT - bytes.len() {
+                return Err("JWKS response exceeds limit".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let set: JwkSet = serde_json::from_slice(&bytes).map_err(|_| "JWKS parse failed")?;
         let set = Arc::new(set);
         *self.jwks.write().await = Some(CachedJwks {
             set: set.clone(),
@@ -557,13 +593,17 @@ impl JwtVerifier {
         token: &str,
         kid: &str,
         jwks: &JwkSet,
+        channel: Option<&str>,
     ) -> std::result::Result<Value, JwtDecodeFailure> {
         let jwk = jwks
             .keys
             .iter()
-            .find(|jwk| jwk.common.key_id.as_deref() == Some(kid))
+            .find(|jwk| jwk.key.common.key_id.as_deref() == Some(kid))
             .ok_or(JwtDecodeFailure::MissingKey)?;
-        let key = DecodingKey::from_jwk(jwk)
+        if channel.is_some_and(|id| !jwk.endorsements.iter().any(|value| value == id)) {
+            return Err(JwtDecodeFailure::Invalid("JWT channel not endorsed".into()));
+        }
+        let key = DecodingKey::from_jwk(&jwk.key)
             .map_err(|err| JwtDecodeFailure::Invalid(format!("JWT JWK is invalid: {err}")))?;
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[self.config.issuer.as_str()]);
@@ -653,30 +693,13 @@ pub async fn submit_change_deduped(
     // Only a completed delivery can acknowledge a replay. An interrupted
     // replacement must resume its frozen remove/add submissions on retry.
     let key = format!("completed/{}", ctx.change_replay_key(&change, delivery_id));
-    ctx.core()
-        .queue
-        .run(&key, || async {
-            match replay.contains(&key).await {
-                Ok(true) => return SubmitResponseBody::Accepted,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::error!(bridge = label, %error, "change replay lookup failed");
-                    return SubmitResponseBody::Retry;
-                }
-            }
-            let result = ctx
-                .submit_app_change_delivery(change.clone(), delivery_id)
-                .await;
-            let outcome = classify_change(ctx, label, change, result).await;
-            if outcome == SubmitResponseBody::Accepted
-                && let Err(error) = replay.check_and_record(key.as_str()).await
-            {
-                tracing::error!(bridge = label, %error, "change completion record failed");
-                return SubmitResponseBody::Retry;
-            }
-            outcome
-        })
-        .await
+    completed(ctx, label, replay, key, async {
+        let result = ctx
+            .submit_app_change_delivery(change.clone(), delivery_id)
+            .await;
+        classify_change(ctx, label, change, result).await
+    })
+    .await
 }
 
 async fn classify_change(
@@ -699,45 +722,130 @@ async fn classify_change(
     SubmitResponseBody::Accepted
 }
 
-/// Submit one inbound message behind a replay guard. The replay key is claimed
-/// before submit so concurrent duplicate deliveries cannot both enter the
-/// bridge; retriable downstream failures release the claim so the vendor
-/// redelivery can try again.
+fn create_key(ctx: &MessageContext, channel: &str, user: &str, id: &str, kind: &str) -> String {
+    let cfg = &ctx.core().config;
+    let bytes = serde_json::to_vec(&(
+        crate::ghost::bridge_protocol(cfg),
+        crate::ghost::bridge_tenant(cfg),
+        &cfg.arkret.applet_id,
+        channel,
+        user,
+        id,
+        kind,
+    ))
+    .expect("serializable delivery coordinates");
+    format!(
+        "completed/create/{}",
+        arkret_canonical::canonical::sha256_digest(bytes)
+    )
+}
+
 pub async fn submit_deduped(
     ctx: Arc<MessageContext>,
     label: &str,
     replay: &ReplayWindow,
-    replay_key: impl Into<String>,
     inbound: InboundAppMessage,
 ) -> SubmitResponseBody {
-    let replay_key = replay_key.into();
-    submit_deduped_with(label, replay, replay_key, || submit(ctx, label, inbound)).await
+    let key = create_key(
+        &ctx,
+        &inbound.app_channel,
+        &inbound.app_user,
+        &inbound.app_message_id,
+        "text",
+    );
+    completed(
+        &ctx,
+        label,
+        replay,
+        key,
+        submit(ctx.clone(), label, inbound),
+    )
+    .await
+}
+
+pub async fn submit_media_deduped(
+    ctx: &MessageContext,
+    label: &str,
+    replay: &ReplayWindow,
+    channel: &str,
+    user: &str,
+    id: &str,
+    forward: impl Future<Output = BridgeResult<String>>,
+) -> SubmitResponseBody {
+    let key = create_key(ctx, channel, user, id, "media");
+    completed(ctx, label, replay, key, async {
+        match forward.await {
+            Err(e) if e.is_retriable() => SubmitResponseBody::Retry,
+            _ => SubmitResponseBody::Accepted,
+        }
+    })
+    .await
+}
+
+pub async fn unsupported_media_deduped(
+    ctx: &MessageContext,
+    replay: &ReplayWindow,
+    label: &str,
+    channel: String,
+    user: String,
+    id: String,
+    kind: impl AsRef<str>,
+) -> SubmitResponseBody {
+    let key = create_key(ctx, &channel, &user, &id, "unsupported");
+    completed(ctx, label, replay, key, async {
+        if ctx
+            .report_unsupported_inbound_media(label, channel, user, id, kind)
+            .await
+        {
+            SubmitResponseBody::Retry
+        } else {
+            SubmitResponseBody::Accepted
+        }
+    })
+    .await
+}
+
+// Serialize duplicates locally. Across replicas the durable message mapping and
+// publication identity remain authoritative. A cache miss never means success.
+async fn completed(
+    ctx: &MessageContext,
+    label: &str,
+    replay: &ReplayWindow,
+    key: String,
+    work: impl Future<Output = SubmitResponseBody>,
+) -> SubmitResponseBody {
+    ctx.core()
+        .queue
+        .run(&key, || {
+            submit_deduped_with(label, replay, key.as_str(), || work)
+        })
+        .await
 }
 
 async fn submit_deduped_with<F, Fut>(
     label: &str,
     replay: &ReplayWindow,
-    replay_key: String,
+    key: &str,
     submit_fresh: F,
 ) -> SubmitResponseBody
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = SubmitResponseBody>,
 {
-    match replay.check_and_record(replay_key.clone()).await {
-        Ok(ReplayGuardVerdict::Fresh) => {}
-        Ok(ReplayGuardVerdict::Replay) => {
-            tracing::debug!(bridge = label, replay_key = %replay_key, "webhook delivery replayed; skipping");
-            return SubmitResponseBody::Accepted;
-        }
+    match replay.contains(key).await {
+        Ok(true) => return SubmitResponseBody::Accepted,
+        Ok(false) => {}
         Err(error) => {
-            tracing::error!(bridge = label, replay_key = %replay_key, %error, "replay guard storage unavailable; requesting webhook redelivery");
+            tracing::error!(bridge=label,%error,"webhook completion lookup failed");
             return SubmitResponseBody::Retry;
         }
     }
     let outcome = submit_fresh().await;
-    if outcome == SubmitResponseBody::Retry {
-        replay.forget(replay_key).await;
+    if outcome == SubmitResponseBody::Accepted
+        && let Err(error) = replay.check_and_record(key).await
+    {
+        tracing::error!(bridge=label,%error,"webhook completion record failed");
+        return SubmitResponseBody::Retry;
     }
     outcome
 }
@@ -757,14 +865,6 @@ pub fn submission_retry(res: &mut Response) {
     res.render(Json(
         json!({ "ok": false, "error": "transient upstream failure; retry later" }),
     ));
-}
-
-/// Render a retriable response for a replay-guard storage failure. Hand-written
-/// adapter replay paths use this so an unavailable store is never acknowledged
-/// as a normal duplicate.
-pub fn replay_guard_unavailable(res: &mut Response, error: &BridgeError) {
-    tracing::error!(%error, "replay guard storage unavailable; requesting webhook redelivery");
-    submission_retry(res);
 }
 
 pub fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -950,9 +1050,9 @@ OeQdGwud4COtqrs5f1jdPtvd
             JwtAuthConfig {
                 issuer: TEST_ISSUER.to_owned(),
                 audience: TEST_AUDIENCE.to_owned(),
-                jwks_url: url,
+                jwks_url: url.clone(),
             },
-            reqwest::Client::new(),
+            VendorHttp::loopback(&url).expect("local JWT fixture"),
             policy,
         )
     }
@@ -1232,34 +1332,37 @@ OeQdGwud4COtqrs5f1jdPtvd
 
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn replay_window_forget_releases_claim() {
+    async fn redelivery_resumes_until_completion_is_recorded() {
         let window = memory_replay_window(Duration::from_secs(60));
-        assert_eq!(
-            window.check_and_record("a").await.unwrap(),
-            ReplayGuardVerdict::Fresh
-        );
-        assert!(window.contains("a").await.unwrap());
-        window.forget("a").await;
-        assert!(!window.contains("a").await.unwrap());
-        assert_eq!(
-            window.check_and_record("a").await.unwrap(),
-            ReplayGuardVerdict::Fresh
-        );
+        let calls = AtomicUsize::new(0);
+        for outcome in [
+            SubmitResponseBody::Retry,
+            SubmitResponseBody::Accepted,
+            SubmitResponseBody::Accepted,
+        ] {
+            let result = submit_deduped_with("test", &window, "delivery", || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                outcome
+            })
+            .await;
+            assert_eq!(result, outcome);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     struct FailingReplayGuardStore;
 
     impl ReplayGuardStore for FailingReplayGuardStore {
         fn contains(&self, _key: &str) -> BridgeResult<bool> {
-            Err(BridgeError::Database("replay store unavailable".to_owned()))
+            Err(arkret_bridge_runtime::BridgeError::Database(
+                "replay store unavailable".to_owned(),
+            ))
         }
 
         fn check_and_record(&self, _key: &str, _ttl_secs: i64) -> BridgeResult<ReplayGuardVerdict> {
-            Err(BridgeError::Database("replay store unavailable".to_owned()))
-        }
-
-        fn forget(&self, _key: &str) -> BridgeResult<()> {
-            Err(BridgeError::Database("replay store unavailable".to_owned()))
+            Err(arkret_bridge_runtime::BridgeError::Database(
+                "replay store unavailable".to_owned(),
+            ))
         }
     }
 
@@ -1269,12 +1372,11 @@ OeQdGwud4COtqrs5f1jdPtvd
         let submitted = Arc::new(AtomicBool::new(false));
         let submitted_in_call = submitted.clone();
 
-        let outcome =
-            submit_deduped_with("test", &window, "delivery-1".to_owned(), || async move {
-                submitted_in_call.store(true, Ordering::SeqCst);
-                SubmitResponseBody::Accepted
-            })
-            .await;
+        let outcome = submit_deduped_with("test", &window, "delivery-1", || async move {
+            submitted_in_call.store(true, Ordering::SeqCst);
+            SubmitResponseBody::Accepted
+        })
+        .await;
 
         assert_eq!(outcome, SubmitResponseBody::Retry);
         assert!(!submitted.load(Ordering::SeqCst));

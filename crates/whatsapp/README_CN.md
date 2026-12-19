@@ -7,6 +7,8 @@ Rust 实现的 **arkret ⇄ WhatsApp** 桥接。基于共享核心
 
 ## 架构
 
+- 入站验签后逐项核对事件发生时间，允许 7 天内的延迟重投及最多 60 秒未来时差。持久化去重记录覆盖整个接收区间。超时或缺失时间的事件不转发。
+
 - **消息变更** 接收与发送标准表态，空表情表示清空。同一发送者替换或清空时，只处理已确认的本人表态。
 - **入站(WhatsApp → arkret)**:Cloud API 通过 webhook(GET 校验 + POST 接收)推送消息,
   由 `MessageBridge::webhook_router` 暴露的路由处理(GET 校验 `verify_token`、POST 解析

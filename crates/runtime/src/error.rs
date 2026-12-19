@@ -6,6 +6,18 @@ pub type Result<T> = std::result::Result<T, BridgeError>;
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
+    #[error("vendor schema error: {0}")]
+    Schema(String),
+
+    #[error("no active Service grant for bridge error audit")]
+    AuditUnauthorized,
+
+    #[error("vendor rate limit reached")]
+    RateLimited,
+
+    #[error("vendor authentication failed")]
+    Authentication,
+
     #[error("configuration error: {0}")]
     Config(String),
 
@@ -21,11 +33,35 @@ pub enum BridgeError {
     #[error("runtime error: {0}")]
     Runtime(String),
 
+    /// The attempted message was conclusively not accepted and may be retried.
+    #[error("external message not sent: {0}")]
+    NotSent(String),
+
+    /// A definitive refusal for which automatic retries would not help.
+    #[error("external request rejected: {0}")]
+    Rejected(String),
+
+    /// A remote effect cannot be ruled out. Only receipt reconciliation is safe.
+    #[error("external outcome unknown, reconcile the vendor receipt")]
+    DeliveryUnknown,
+
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
 impl BridgeError {
+    /// Access-token acquisition runs before the vendor message request.
+    pub fn before_send(self) -> Self {
+        match self {
+            Self::Rejected(_)
+            | Self::Config(_)
+            | Self::NotSent(_)
+            | Self::RateLimited
+            | Self::Authentication => self,
+            _ => Self::NotSent(self.to_string()),
+        }
+    }
+
     /// Whether this failure is plausibly transient and worth a retry by the
     /// caller (e.g. the platform redelivering a webhook, or the outbound
     /// consumer re-attempting).
@@ -38,7 +74,11 @@ impl BridgeError {
     pub fn is_retriable(&self) -> bool {
         matches!(
             self,
-            BridgeError::Arkret(_) | BridgeError::Database(_) | BridgeError::Runtime(_)
+            BridgeError::NotSent(_)
+                | BridgeError::RateLimited
+                | BridgeError::Arkret(_)
+                | BridgeError::Database(_)
+                | BridgeError::Runtime(_)
         )
     }
 }

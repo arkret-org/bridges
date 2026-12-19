@@ -6,12 +6,13 @@ Rust 实现的 **arkret ⇄ Microsoft Teams** 桥接。基于共享核心
 
 ## 消息变更
 
-[编辑与软删除](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/agent-activity-handler-reference)使用消息自身的 `id` 和活动时间定位每次变更。[表态](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/agent-reactions)使用 `replyToId` 定位目标，先处理移除再处理新增。出站使用 Connector 编辑、删除和表态接口。仅转换 `TEAMS_REACTIONS` 明列的表态编码。恢复消息不视为编辑。
+入站使用 [Connector 签名和频道背书](https://learn.microsoft.com/azure/bot-service/rest-api/bot-framework-rest-connector-authentication)，并核对服务地址、组织和会话。每个实例只服务 `app.graph.tenant_id` 指定的组织。在 `app.graph.conversations` 为每个 Bot 会话配置经管理员核对的 Graph 会话或团队频道，主题回复另需 `root_message_id`。不要把多个独立会话指向同一资源。
+
+机器人需要读取会话成员，并获得 [Graph 消息读取权限](https://learn.microsoft.com/en-us/graph/api/chatmessage-get?view=graph-rest-1.0)，优先使用资源级 `ChannelMessage.Read.Group` 或 `ChatMessage.Read.Chat`。成员查询将 Bot 身份与 Entra 对象关联。新消息和编辑采用 Graph 返回的正文，HTML 按原文传递。表态新增以当前表态为准，移除还须匹配[变更历史](https://learn.microsoft.com/en-us/graph/api/resources/chatmessagehistoryitem?view=graph-rest-1.0)。删除回调和墓碑无法独立证明操作者，入站不代签撤回。出站使用 Connector 编辑、删除和表态接口。
 
 ## 架构
 
-- **出站(arkret → Teams)**:arkret server 经 applet 端点
-  `POST /_arkret/edge/applet/transactions` 推送事件 → 核心入站队列 → `send_to_app`:
+- **出站(arkret → Teams)**:受管网关设备读取并验证原生事件，新消息调用 `send_to_app`:
   1. 用 client_credentials 向 AAD(`login.microsoftonline.com/botframework.com`)取
      access token;
   2. `ctx.http` POST `{serviceUrl}/v3/conversations/{conversationId}/activities`

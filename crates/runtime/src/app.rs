@@ -15,8 +15,6 @@
 
 #[cfg(feature = "runtime")]
 use std::sync::Arc;
-#[cfg(feature = "runtime")]
-use std::time::Duration;
 
 use arkret::{ActorId, ExternalRef};
 #[cfg(feature = "runtime")]
@@ -74,7 +72,9 @@ pub struct BridgeContext {
     pub edge: Arc<ArkretEdge>,
     pub db: Arc<DatabaseManager>,
     pub queue: ChannelQueue,
-    pub http: reqwest::Client,
+    pub http: crate::VendorHttp,
+    #[cfg(feature = "managed-authoring")]
+    pub actor_manager: Arc<crate::managed_actor_authoring::ManagedActorManagerService>,
     /// Installed by a higher layer before the web service starts; read by the
     /// applet handler to answer actor/realm resolution probes.
     resolver: Mutex<Option<Arc<dyn AppletResolver>>>,
@@ -88,13 +88,15 @@ impl BridgeContext {
         db: Arc<DatabaseManager>,
     ) -> Result<Self> {
         crate::install_default_crypto_provider();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| BridgeError::Runtime(format!("build HTTP client: {err}")))?;
+        let http = crate::VendorHttp::public()?;
         Ok(Self {
             config,
+            #[cfg(feature = "managed-authoring")]
+            actor_manager: Arc::new(
+                crate::managed_actor_authoring::ManagedActorManagerService::open_deployment(
+                    edge.clone(),
+                )?,
+            ),
             edge,
             db,
             queue: ChannelQueue::new(),

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "arkret <-> QQ bridge (OneBot / QQ official bot, reqwest)."
+description = "arkret <-> QQ bridge (OneBot v11, reqwest)."
 
 [[bin]]
 name = "arkret-bridge-qq"

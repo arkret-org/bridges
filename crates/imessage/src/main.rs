@@ -20,11 +20,7 @@ struct AppConfig {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     bridge_main("arkret <-> iMessage bridge", |app: AppConfig, _ctx| {
-        Ok(IMessageApp::new(
-            app.gateway_url,
-            app.password,
-            app.webhook_secret,
-        ))
+        IMessageApp::new(app.gateway_url, app.password, app.webhook_secret)
     })
     .await
 }

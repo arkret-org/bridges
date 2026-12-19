@@ -27,7 +27,4 @@ pub trait ReplayGuardStore: Send + Sync + 'static {
     /// returned separately from a confirmed replay so callers can request
     /// vendor redelivery instead of acknowledging a fresh webhook.
     fn check_and_record(&self, key: &str, ttl_secs: i64) -> Result<ReplayGuardVerdict>;
-    /// Release a previously claimed key after a retriable downstream failure so
-    /// the vendor's redelivery can attempt the bridge submit again.
-    fn forget(&self, key: &str) -> Result<()>;
 }

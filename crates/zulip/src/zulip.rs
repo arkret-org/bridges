@@ -93,7 +93,7 @@ impl ZulipApp {
         if !channel.starts_with("pm/") {
             let body = send_json_expect(
                 ctx.http
-                    .get(&url)
+                    .get(&url)?
                     .basic_auth(&self.bot_email, Some(&self.api_key)),
                 "Zulip current message",
                 zulip_result_ok,
@@ -119,7 +119,7 @@ impl ZulipApp {
         let url = format!("{}/api/v1/register", self.site);
         let me = send_json_expect(
             ctx.http
-                .get(format!("{}/api/v1/users/me", self.site))
+                .get(format!("{}/api/v1/users/me", self.site))?
                 .basic_auth(&self.bot_email, Some(&self.api_key)),
             "Zulip bot identity",
             zulip_result_ok,
@@ -130,7 +130,7 @@ impl ZulipApp {
             .ok_or_else(|| BridgeError::App("Zulip bot identity missing".into()))?;
         let resp = ctx
             .http
-            .post(&url)
+            .post(&url)?
             .basic_auth(&self.bot_email, Some(&self.api_key))
             .form(&[
                 (
@@ -206,7 +206,7 @@ impl MessageBridge for ZulipApp {
                 // it times out.
                 let resp = ctx
                     .http
-                    .get(&events_url)
+                    .get(&events_url)?
                     .basic_auth(&self.bot_email, Some(&self.api_key))
                     .query(&[
                         ("queue_id", queue_id.as_str()),
@@ -433,7 +433,7 @@ impl MessageBridge for ZulipApp {
         let url = self.current_url(&ctx, &msg.app_channel, id).await?;
         send_json_expect(
             ctx.http
-                .patch(url)
+                .patch(url)?
                 .basic_auth(&self.bot_email, Some(&self.api_key))
                 .form(&[(
                     "content",
@@ -449,7 +449,7 @@ impl MessageBridge for ZulipApp {
     async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
         send_json_expect(
             ctx.http
-                .delete(self.current_url(&ctx, channel, id).await?)
+                .delete(self.current_url(&ctx, channel, id).await?)?
                 .basic_auth(&self.bot_email, Some(&self.api_key)),
             "Zulip delete",
             zulip_result_ok,
@@ -467,8 +467,8 @@ impl MessageBridge for ZulipApp {
     ) -> Result<()> {
         let url = format!("{}/reactions", self.current_url(&ctx, channel, id).await?);
         let (request, emoji) = match change {
-            ReactionChange::Add(e) => (ctx.http.post(url), e),
-            ReactionChange::Remove(e) => (ctx.http.delete(url), e),
+            ReactionChange::Add(e) => (ctx.http.post(url)?, e),
+            ReactionChange::Remove(e) => (ctx.http.delete(url)?, e),
         };
         let name = emoji
             .shortcode_name()
@@ -522,7 +522,7 @@ impl MessageBridge for ZulipApp {
 
         let request = ctx
             .http
-            .post(&url)
+            .post(&url)?
             .basic_auth(&self.bot_email, Some(&self.api_key))
             .form(&form);
         let payload = send_json_expect(request, "Zulip send", zulip_result_ok).await?;

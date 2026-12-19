@@ -62,11 +62,17 @@ impl MessageBridge for DiscordApp {
 
     async fn send_to_app(
         &self,
-        _ctx: Arc<MessageContext>,
+        ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let channel = parse_discord_channel_id(&msg.app_channel)?;
+        let channel = parse_discord_channel_id(&msg.app_channel)
+            .map_err(|e| BridgeError::Rejected(e.to_string()))?;
         let body = msg.rendered_body(SenderRenderStyle::MarkdownBold);
+
+        let mut message = CreateMessage::new()
+            .content(body)
+            .nonce(serenity::all::Nonce::String(msg.retry_nonce(&ctx)))
+            .enforce_nonce(true);
 
         // The native runtime supplies already verified and decrypted bytes.
         if let Some(att) = &msg.attachment {
@@ -75,18 +81,11 @@ impl MessageBridge for DiscordApp {
             })?;
             let filename = att.filename.clone().unwrap_or_else(|| "file".to_owned());
             let file = CreateAttachment::bytes(bytes, filename);
-            let message = CreateMessage::new().content(body).add_file(file);
-            let sent = channel
-                .send_message(self.http.as_ref(), message)
-                .await
-                .map_err(|e| discord_error("Discord file send", e))?;
-            return Ok(AppMessageRef {
-                app_message_id: sent.id.to_string(),
-            });
+            message = message.add_file(file);
         }
 
         let sent = channel
-            .say(self.http.as_ref(), body)
+            .send_message(self.http.as_ref(), message)
             .await
             .map_err(|e| discord_error("Discord send", e))?;
         Ok(AppMessageRef {
@@ -179,12 +178,15 @@ fn discord_error(operation: &str, error: serenity::Error) -> BridgeError {
         }
         serenity::Error::Http(HttpError::Request(error)) => {
             let status = error.status();
-            let local = error.is_builder() || error.is_redirect();
+            let local = error.is_builder();
+            let connect = error.is_connect();
             let detail = format!("{operation} failed: {}", error.without_url());
             if let Some(status) = status {
                 arkret_bridge_messaging::vendor_http_error(status.as_u16(), detail)
+            } else if connect {
+                BridgeError::NotSent(detail)
             } else if local {
-                BridgeError::App(detail)
+                BridgeError::Rejected(detail)
             } else {
                 BridgeError::Runtime(detail)
             }

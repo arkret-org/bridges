@@ -185,8 +185,9 @@ pub async fn serve(
         .push(applet);
     #[cfg(feature = "managed-authoring")]
     {
-        admin_router = admin_router.push(crate::web::managed_applet_router_with_bundles(
+        admin_router = admin_router.push(managed_applet_router_with_manager_and_bundles(
             ctx.edge.clone(),
+            ctx.actor_manager.clone(),
             true,
         )?);
     }
@@ -584,7 +585,12 @@ fn managed_applet_router_with_manager_and_bundles(
     advertise_applet_bundle: bool,
 ) -> Result<Router> {
     let description = service_description_router(&edge, advertise_applet_bundle)?;
-    let completion = managed_completion_router(edge.clone())?;
+    // A full host already registers transactions in applet_routes().
+    let router = if advertise_applet_bundle {
+        Router::new()
+    } else {
+        Router::new().push(managed_completion_router(edge.clone())?)
+    };
     author.require_edge(&edge)?;
     let maintenance = author.start_maintenance()?;
     let config = edge.config().clone();
@@ -596,11 +602,10 @@ fn managed_applet_router_with_manager_and_bundles(
             author.clone(),
         )?,
     );
-    Ok(Router::new()
+    Ok(router
         .hoop(affix_state::inject(maintenance))
         .push(description)
         .push(author.router())
-        .push(completion)
         .push(
             Router::with_path("_arkret/edge/applets/configurations/execute")
                 .hoop(OperationBinding(

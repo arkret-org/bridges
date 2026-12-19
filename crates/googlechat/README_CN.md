@@ -15,8 +15,7 @@ Rust 实现的 **arkret ⇄ Google Chat** 桥接。基于共享核心
   (Google JWKS + issuer/audience),再经 `webhook::submit` →
   `MessageContext::submit_app_message` 构造并签名 `ak.message.create` 事件 →
   `events_submit` 提交到 arkret;`run` 为保活循环。
-- **出站(arkret → Google Chat)**:arkret server 经 applet 端点
-  `POST /_arkret/edge/applet/transactions` 推送事件 → 核心入站队列 → `send_to_app`
+- **出站(arkret → Google Chat)**:受管网关设备读取并验证原生事件，新消息调用 `send_to_app`
   用 `ctx.http` POST `https://chat.googleapis.com/v1/{space}/messages` 发到 space。
 - **映射**:space↔realm、消息↔event、用户↔actor 存于 diesel 数据库(默认 sqlite)。
 
@@ -26,6 +25,8 @@ Google Chat API 需 OAuth2 Bearer 令牌(scope `https://www.googleapis.com/auth/
 
 - 在 `app.service_account_json` 填 service-account JSON 对象,由其 JWT
   断言向 `https://oauth2.googleapis.com/token` 换取 access_token 并缓存到过期前。
+
+[入站鉴权](https://developers.google.com/workspace/chat/verify-requests-from-chat)支持普通 Chat 应用。项目编号模式使用示例中的 Chat 服务账号专属公钥集。HTTP 地址模式使用 `https://accounts.google.com`、精确回调 URL 和 `https://www.googleapis.com/oauth2/v3/certs`，并核对已验证的 `chat@system.gserviceaccount.com` 邮箱。接收消息前用 [spaces.messages.get](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages/get) 回查原件，应用必须有权读取该消息。无法确认空间、发送者和正文时不会代发。
 
 ## 快速开始
 

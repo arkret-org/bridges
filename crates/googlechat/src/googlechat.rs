@@ -130,7 +130,7 @@ async fn fetch_service_account_token(
         .map_err(|e| BridgeError::App(format!("Google JWT assertion signing failed: {e}")))?;
 
     fetch_vendor_token(
-        ctx.http.post(&key.token_uri).form(&[
+        ctx.http.post(&key.token_uri)?.form(&[
             (
                 "grant_type",
                 "urn:ietf:parameters:oauth:grant-type:jwt-bearer",
@@ -157,14 +157,18 @@ impl MessageBridge for GoogleChatApp {
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let space = google_space(&msg.app_channel)?;
+        let space =
+            google_space(&msg.app_channel).map_err(|e| BridgeError::Rejected(e.to_string()))?;
         let url = format!("{CHAT_API_BASE}/{space}/messages");
         let body = msg.rendered_body(SenderRenderStyle::Plain);
         let payload = json!({ "text": body });
 
-        let token = self.bearer_token(&ctx).await?;
+        let token = self
+            .bearer_token(&ctx)
+            .await
+            .map_err(BridgeError::before_send)?;
         let value = send_json_expect_status(
-            ctx.http.post(&url).bearer_auth(token).json(&payload),
+            ctx.http.post(&url)?.bearer_auth(token).json(&payload),
             "Google Chat send",
         )
         .await?;
@@ -187,7 +191,7 @@ impl MessageBridge for GoogleChatApp {
         let token = self.bearer_token(&ctx).await?;
         send_json_expect_status(
             ctx.http
-                .patch(url)
+                .patch(url)?
                 .query(&[("updateMask", "text")])
                 .bearer_auth(token)
                 .json(&json!({"text":msg.rendered_body(SenderRenderStyle::Plain)})),
@@ -228,7 +232,7 @@ impl MessageBridge for GoogleChatApp {
         let filter = format!(r#"emoji.unicode = "{emoji}" AND user.name = "users/app""#);
         let page = send_json_expect_status(
             ctx.http
-                .get(&url)
+                .get(&url)?
                 .bearer_auth(&token)
                 .query(&[("filter", filter)]),
             "Google Chat list own reactions",
@@ -239,7 +243,7 @@ impl MessageBridge for GoogleChatApp {
             (true, None) => {
                 send_json_expect_status(
                     ctx.http
-                        .post(url)
+                        .post(url)?
                         .bearer_auth(token)
                         .json(&json!({"emoji":{"unicode":emoji}})),
                     "Google Chat add reaction",
@@ -260,7 +264,7 @@ impl MessageBridge for GoogleChatApp {
             salvo::Router::with_path("webhooks/googlechat")
                 .hoop(affix_state::inject(GoogleChatWebhookState {
                     ctx,
-                    inbound_jwt: self.inbound_jwt.clone(),
+                    app: self,
                     replay,
                 }))
                 .post(googlechat_delivery),
@@ -331,7 +335,7 @@ fn google_reaction_name<'a>(
 async fn google_delete(ctx: &MessageContext, url: &str, token: &str) -> Result<()> {
     let response = ctx
         .http
-        .delete(url)
+        .delete(url)?
         .bearer_auth(token)
         .send()
         .await
@@ -360,7 +364,7 @@ const GOOGLECHAT_REPLAY_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 #[derive(Clone)]
 struct GoogleChatWebhookState {
     ctx: Arc<MessageContext>,
-    inbound_jwt: Arc<webhook::JwtVerifier>,
+    app: Arc<GoogleChatApp>,
     /// Durable replay guard keyed on the message resource name; a captured,
     /// validly authenticated delivery is accepted at most once inside the
     /// window.
@@ -373,12 +377,20 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
         return;
     };
     let authorization = req.header::<String>("authorization");
-    if let Err(error) = state
+    let Ok(claims) = state
+        .app
         .inbound_jwt
         .verify_authorization(authorization.as_deref())
         .await
+    else {
+        webhook::unauthorized(res, "Google Chat JWT rejected");
+        return;
+    };
+    if claims["iss"] != "chat@system.gserviceaccount.com"
+        && (claims["email_verified"] != true
+            || claims["email"] != "chat@system.gserviceaccount.com")
     {
-        webhook::unauthorized(res, format!("Google Chat JWT rejected: {error}"));
+        webhook::unauthorized(res, "Invalid Google Chat service account");
         return;
     }
     let Some(body) = webhook::json_body(req, res).await else {
@@ -388,51 +400,86 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
         webhook::ok_json(res, json!({ "ok": true }));
         return;
     }
-    let message = body.get("message").unwrap_or(&body);
+    let (Some(channel), Some(message_id), Some(user)) = (
+        webhook::non_empty_string_at(&body, "/space/name"),
+        webhook::non_empty_string_at(&body, "/message/name"),
+        webhook::non_empty_string_at(&body, "/user/name"),
+    ) else {
+        webhook::bad_request(res, "Google Chat identity missing");
+        return;
+    };
+    let Ok(url) = google_message_url(&channel, &message_id) else {
+        webhook::bad_request(res, "Invalid Google Chat message location");
+        return;
+    };
+    // The webhook is only a lookup hint. Never publish unverified content.
+    let lookup: Result<Value> = async {
+        let token = state.app.bearer_token(&state.ctx).await?;
+        send_json_expect_status(
+            state.ctx.http.get(url)?.bearer_auth(token),
+            "Google Chat message lookup",
+        )
+        .await
+    }
+    .await;
+    let message = match lookup {
+        Ok(value) => value,
+        Err(error) if error.is_retriable() => {
+            webhook::submission_retry(res);
+            return;
+        }
+        Err(_) => {
+            webhook::unauthorized(res, "Google Chat message unavailable");
+            return;
+        }
+    };
+    if message["name"] != message_id
+        || message["space"]["name"] != channel
+        || message["sender"]["name"] != user
+        || message["sender"]["type"] != "HUMAN"
+        || !message["deleteTime"].is_null()
+        || message["text"] != body["message"]["text"]
+        || body
+            .pointer("/message/sender/name")
+            .is_some_and(|v| v != &message["sender"]["name"])
+        || body
+            .pointer("/message/space/name")
+            .is_some_and(|v| v != &message["space"]["name"])
+    {
+        webhook::unauthorized(res, "Google Chat message mismatch");
+        return;
+    }
+    let message = &message;
     let Some(text) = webhook::str_at(message, "/text") else {
         if let Some((channel, user, message_id, media_kind)) =
             googlechat_unsupported_media(&body, message)
         {
-            state
-                .ctx
-                .report_unsupported_inbound_media(
-                    "googlechat",
-                    channel,
-                    user,
-                    message_id,
-                    media_kind,
-                )
-                .await;
+            if webhook::unsupported_media_deduped(
+                &state.ctx,
+                &state.replay,
+                "googlechat",
+                channel,
+                user,
+                message_id,
+                media_kind,
+            )
+            .await
+                == webhook::SubmitResponseBody::Retry
+            {
+                webhook::submission_retry(res);
+                return;
+            }
         }
         webhook::ok_json(res, json!({ "ok": true }));
         return;
     };
-    let channel = webhook::string_at(message, "/space/name")
-        .or_else(|| webhook::string_at(&body, "/space/name"))
-        .unwrap_or_default();
-    let Some(user) =
-        webhook::first_non_empty_string_at(&body, &["/user/name", "/message/sender/name"])
-    else {
-        webhook::bad_request(res, "Google Chat sender missing");
-        return;
-    };
-    let Some(message_id) = webhook::non_empty_string_at(message, "/name") else {
-        webhook::bad_request(res, "Google Chat message name missing");
-        return;
-    };
-    if google_message_url(&channel, &message_id).is_err() {
-        webhook::bad_request(res, "Google Chat message space mismatch");
-        return;
-    }
     // Replay/dedupe on the stable message resource name (contract G-4): the
     // JWT does not bind the body, so a captured request replays verbatim
     // inside the token lifetime without this guard.
-    let replay_key = format!("googlechat:{message_id}");
     let outcome = webhook::submit_deduped(
         state.ctx.clone(),
         "googlechat",
         &state.replay,
-        replay_key,
         InboundAppMessage {
             app_channel: channel,
             app_user: user,

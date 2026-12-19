@@ -1,7 +1,7 @@
 //! iMessage adapter (via HTTP gateways such as BlueBubbles / AirMessage, pure reqwest).
 //!
 //! - Inbound (iMessage -> arkret): gateway JSON callbacks are accepted at `/webhooks/imessage`.
-//! - Outbound (arkret → iMessage): [`MessageBridge::send_to_app`] uses `ctx.http` to POST the
+//! - Outbound (arkret → iMessage): [`MessageBridge::send_to_app`] uses the origin-bound gateway to POST the
 //!   gateway's send endpoint (using BlueBubbles `/api/v1/message/text` as an example).
 
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 pub struct IMessageApp {
     /// Gateway base, e.g. BlueBubbles' `http://127.0.0.1:1234`.
     gateway_url: String,
+    http: arkret_bridge_messaging::runtime::VendorHttp,
     /// Gateway access password (BlueBubbles uses it as the `?password=` query parameter).
     password: Option<String>,
     /// HMAC secret required on inbound webhook calls. When `None`, inbound
@@ -37,12 +38,14 @@ impl IMessageApp {
         gateway_url: impl Into<String>,
         password: Option<String>,
         webhook_secret: impl Into<String>,
-    ) -> Self {
-        Self {
-            gateway_url: gateway_url.into(),
+    ) -> Result<Self> {
+        let gateway_url = gateway_url.into();
+        Ok(Self {
+            http: arkret_bridge_messaging::runtime::VendorHttp::gateway(&gateway_url)?,
+            gateway_url,
             password,
             webhook_secret: webhook_secret.into(),
-        }
+        })
     }
 }
 
@@ -63,9 +66,9 @@ fn message_guid(id: &str) -> Result<&str> {
 }
 
 impl IMessageApp {
-    async fn post(&self, ctx: &MessageContext, path: &str, payload: Value) -> Result<Value> {
+    async fn post(&self, path: &str, payload: Value) -> Result<Value> {
         let base = self.gateway_url.trim_end_matches('/');
-        let mut req = ctx.http.post(format!("{base}/api/v1/message/{path}"));
+        let mut req = self.http.post(format!("{base}/api/v1/message/{path}"))?;
         if let Some(pw) = &self.password {
             req = req.query(&[("password", pw)]);
         }
@@ -81,7 +84,7 @@ impl MessageBridge for IMessageApp {
 
     async fn send_to_app(
         &self,
-        ctx: Arc<MessageContext>,
+        _ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
         // Uses BlueBubbles' text send endpoint: POST /api/v1/message/text.
@@ -93,7 +96,7 @@ impl MessageBridge for IMessageApp {
             "method": "apple-script",
         });
 
-        let value = self.post(&ctx, "text", payload).await?;
+        let value = self.post("text", payload).await?;
         let message_id = webhook::non_empty_string_at(&value, "/data/guid")
             .ok_or_else(|| BridgeError::App("Missing iMessage gateway GUID".into()))?;
         Ok(AppMessageRef {
@@ -103,13 +106,12 @@ impl MessageBridge for IMessageApp {
 
     async fn revise_in_app(
         &self,
-        ctx: Arc<MessageContext>,
+        _ctx: Arc<MessageContext>,
         id: &str,
         msg: OutboundAppMessage,
     ) -> Result<()> {
         let text = msg.rendered_body(SenderRenderStyle::Plain);
         self.post(
-            &ctx,
             &format!("{}/edit", message_guid(id)?),
             json!({"partIndex":0,"editedMessage":text,"backwardsCompatibilityMessage":text}),
         )
@@ -117,9 +119,8 @@ impl MessageBridge for IMessageApp {
         Ok(())
     }
 
-    async fn redact_in_app(&self, ctx: Arc<MessageContext>, _: &str, id: &str) -> Result<()> {
+    async fn redact_in_app(&self, _ctx: Arc<MessageContext>, _: &str, id: &str) -> Result<()> {
         self.post(
-            &ctx,
             &format!("{}/unsend", message_guid(id)?),
             json!({"partIndex":0}),
         )
@@ -133,7 +134,7 @@ impl MessageBridge for IMessageApp {
 
     async fn react_in_app(
         &self,
-        ctx: Arc<MessageContext>,
+        _ctx: Arc<MessageContext>,
         channel: &str,
         id: &str,
         change: ReactionChange,
@@ -146,7 +147,7 @@ impl MessageBridge for IMessageApp {
             .iter()
             .find(|(_, symbol)| *symbol == emoji.as_str())
             .ok_or_else(|| BridgeError::App("Unsupported iMessage Tapback".into()))?;
-        self.post(&ctx,"react",json!({"partIndex":0,"selectedMessageGuid":message_guid(id)?,"chatGuid":channel,"reaction":format!("{prefix}{name}")})).await?;
+        self.post("react",json!({"partIndex":0,"selectedMessageGuid":message_guid(id)?,"chatGuid":channel,"reaction":format!("{prefix}{name}")})).await?;
         Ok(())
     }
 
@@ -161,7 +162,7 @@ impl MessageBridge for IMessageApp {
         // acceptance window spans 2*skew (past+future). The replay TTL must cover
         // that full window or a captured delivery could be replayed in the
         // off-window gap.
-        let replay = ctx.replay_window(2 * IMESSAGE_DELIVERY_MAX_SKEW);
+        let replay = ctx.replay_window(2 * IMESSAGE_DELIVERY_MAX_SKEW + Duration::from_secs(2));
         Ok(Some(
             salvo::Router::with_path("webhooks/imessage")
                 .hoop(affix_state::inject(IMessageWebhookState {
@@ -250,30 +251,27 @@ async fn imessage_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         webhook::ok_json(res, json!({"ok":true}));
         return;
     }
-    let replay_key = format!("{timestamp}\u{1f}{signature}");
-    match state.replay.check_and_record(replay_key.clone()).await {
-        Ok(webhook::ReplayGuardVerdict::Fresh) => {}
-        Ok(webhook::ReplayGuardVerdict::Replay) => {
-            webhook::unauthorized(res, "iMessage webhook replay");
-            return;
-        }
-        Err(error) => {
-            webhook::replay_guard_unavailable(res, &error);
-            return;
-        }
-    }
     let inbound = match imessage_inbound_message(&body) {
         Ok(Some(inbound)) => inbound,
         Ok(None) => {
             if let Ok(Some((channel, user, message_id, media_kind))) =
                 imessage_unsupported_media(&body)
             {
-                state
-                    .ctx
-                    .report_unsupported_inbound_media(
-                        "imessage", channel, user, message_id, media_kind,
-                    )
-                    .await;
+                if webhook::unsupported_media_deduped(
+                    &state.ctx,
+                    &state.replay,
+                    "imessage",
+                    channel,
+                    user,
+                    message_id,
+                    media_kind,
+                )
+                .await
+                    == webhook::SubmitResponseBody::Retry
+                {
+                    webhook::submission_retry(res);
+                    return;
+                }
             }
             webhook::ok_json(res, json!({ "ok": true }));
             return;
@@ -283,10 +281,8 @@ async fn imessage_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     };
-    let outcome = webhook::submit(state.ctx.clone(), "imessage", inbound).await;
-    if outcome == webhook::SubmitResponseBody::Retry {
-        state.replay.forget(replay_key).await;
-    }
+    let outcome =
+        webhook::submit_deduped(state.ctx.clone(), "imessage", &state.replay, inbound).await;
     webhook::respond_submit(res, outcome);
 }
 

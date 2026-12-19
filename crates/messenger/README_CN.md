@@ -6,6 +6,8 @@ Rust 实现的 **arkret ⇄ Messenger** 桥接(通用 / Facebook Messenger)。�
 
 ## 架构
 
+- 入站验签后逐项核对事件发生时间，允许 7 天内的延迟重投及最多 60 秒未来时差。持久化去重记录覆盖整个接收区间。超时或缺失时间的事件不转发。
+
 - **消息变更** 接收带版本的消息编辑、明确的用户删除和表态变更，过滤主页回声。出站按平台支持的表情发送或清除表态。
 - **入站(Messenger → arkret)**:Facebook 经 webhook 推送的 `messages` 事件由
   `MessageBridge::webhook_router` 暴露的路由处理(含 GET `verify_token` 验证握手与

@@ -416,6 +416,7 @@ dependencies = [
  "anyhow",
  "arkret",
  "arkret-canonical",
+ "arkret-egress-reqwest",
  "arkret-event-draft",
  "arkret-identifiers",
  "arkret-models-applet",
@@ -2392,7 +2393,6 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "url",
- "web-time",
  "zeroize",
 ]
 

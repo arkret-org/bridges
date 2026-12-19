@@ -113,25 +113,32 @@ impl WechatApp {
     /// vendor-reported expiry, then re-fetched.
     async fn access_token(&self, ctx: &Arc<MessageContext>) -> Result<String> {
         self.token_cache
-            .get_or_try_refresh(|| {
-                let url = match self.mode() {
-                    WechatMode::Work => format!(
-                        "{WECHAT_WORK_BASE}/gettoken?corpid={}&corpsecret={}",
-                        self.cred_id, self.cred_secret
-                    ),
-                    WechatMode::OfficialAccount => format!(
-                        "{WECHAT_OFFICIAL_BASE}/token?grant_type=client_credential&appid={}&secret={}",
-                        self.cred_id, self.cred_secret
-                    ),
+            .get_or_try_refresh(|| async {
+                let request = match self.mode() {
+                    WechatMode::Work => ctx
+                        .http
+                        .get(format!("{WECHAT_WORK_BASE}/gettoken"))?
+                        .query(&[("corpid", &self.cred_id), ("corpsecret", &self.cred_secret)]),
+                    WechatMode::OfficialAccount => ctx
+                        .http
+                        .get(format!("{WECHAT_OFFICIAL_BASE}/token"))?
+                        .query(&[
+                            ("grant_type", "client_credential"),
+                            ("appid", self.cred_id.as_str()),
+                            ("secret", self.cred_secret.as_str()),
+                        ]),
                 };
                 fetch_vendor_token(
-                    ctx.http.get(&url),
+                    request,
                     "WeChat token",
-                    VendorTokenCheck::JsonBody(|body| body.get("errcode").is_none() || wechat_errcode_ok(body)),
+                    VendorTokenCheck::JsonBody(|body| {
+                        body.get("errcode").is_none() || wechat_errcode_ok(body)
+                    }),
                     "/access_token",
                     "/expires_in",
                     WECHAT_TOKEN_FALLBACK,
                 )
+                .await
             })
             .await
     }
@@ -148,13 +155,16 @@ impl MessageBridge for WechatApp {
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let token = self.access_token(&ctx).await?;
+        let token = self
+            .access_token(&ctx)
+            .await
+            .map_err(BridgeError::before_send)?;
 
         let text = msg.rendered_body(SenderRenderStyle::Plain);
 
         let (url, payload) = match self.mode() {
             WechatMode::Work => (
-                format!("{WECHAT_WORK_BASE}/message/send?access_token={token}"),
+                format!("{WECHAT_WORK_BASE}/message/send"),
                 json!({
                     "touser": msg.app_channel,
                     "msgtype": "text",
@@ -163,7 +173,7 @@ impl MessageBridge for WechatApp {
                 }),
             ),
             WechatMode::OfficialAccount => (
-                format!("{WECHAT_OFFICIAL_BASE}/message/custom/send?access_token={token}"),
+                format!("{WECHAT_OFFICIAL_BASE}/message/custom/send"),
                 json!({
                     "touser": msg.app_channel,
                     "msgtype": "text",
@@ -173,17 +183,24 @@ impl MessageBridge for WechatApp {
         };
 
         let body = send_json_expect(
-            ctx.http.post(&url).json(&payload),
+            ctx.http
+                .post(&url)?
+                .query(&[("access_token", token)])
+                .json(&payload),
             "WeChat send",
             wechat_errcode_ok,
         )
         .await?;
-        // WeChat APIs often return no standalone message id; msgid is used when present.
+        // Official Account customer-service sends acknowledge without a message ID.
         let message_id = body
             .get("msgid")
             .and_then(json_scalar_id_string)
-            .unwrap_or_default()
-            .to_owned();
+            .unwrap_or_default();
+        if matches!(self.mode(), WechatMode::Work) && message_id.trim().is_empty() {
+            return Err(BridgeError::Runtime(
+                "WeCom send missing message receipt".into(),
+            ));
+        }
         Ok(AppMessageRef {
             app_message_id: message_id,
         })
@@ -198,7 +215,7 @@ impl MessageBridge for WechatApp {
         let token = self.access_token(&ctx).await?;
         send_json_expect(
             ctx.http
-                .post(format!("{WECHAT_WORK_BASE}/message/recall"))
+                .post(format!("{WECHAT_WORK_BASE}/message/recall"))?
                 .query(&[("access_token", token)])
                 .json(&json!({"msgid": id})),
             "WeCom recall",
@@ -219,8 +236,9 @@ impl MessageBridge for WechatApp {
         // the acceptance window spans 2*window (past+future). The replay TTL
         // must cover the whole window or a captured delivery could be replayed in
         // the off-window gap.
-        let replay_window =
-            ctx.replay_window(Duration::from_secs(2 * WECHAT_TIMESTAMP_WINDOW_SECS as u64));
+        let replay_window = ctx.replay_window(Duration::from_secs(
+            2 * WECHAT_TIMESTAMP_WINDOW_SECS as u64 + 2,
+        ));
         Ok(Some(
             salvo::Router::with_path("webhooks/wechat")
                 .hoop(affix_state::inject(WechatWebhookState {
@@ -291,13 +309,6 @@ fn wechat_signature_ok(token: &str, input: &WechatSignatureInput) -> bool {
     }
     let expected = webhook::sha1_hex_sorted(&[token, &input.timestamp, &input.nonce]);
     webhook::constant_time_eq(expected.as_bytes(), input.signature.as_bytes())
-}
-
-fn wechat_replay_key(input: &WechatSignatureInput) -> String {
-    format!(
-        "{}\u{1f}{}\u{1f}{}",
-        input.timestamp, input.nonce, input.signature
-    )
 }
 
 /// Verify the WeChat **safe mode** `msg_signature`, which authenticates the
@@ -444,23 +455,6 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         webhook::unauthorized(res, "WeChat msg_signature mismatch");
         return;
     }
-    // Replay-bind the authenticated (timestamp, nonce, msg_signature) triple.
-    let replay_key = wechat_replay_key(&sig_input);
-    match state
-        .replay_window
-        .check_and_record(replay_key.clone())
-        .await
-    {
-        Ok(webhook::ReplayGuardVerdict::Fresh) => {}
-        Ok(webhook::ReplayGuardVerdict::Replay) => {
-            webhook::unauthorized(res, "WeChat callback replay");
-            return;
-        }
-        Err(error) => {
-            webhook::replay_guard_unavailable(res, &error);
-            return;
-        }
-    }
     let inner_xml = match wechat_decrypt_safe_mode(&state.aes_key, &state.cred_id, &encrypt) {
         Some(plain) => plain,
         None => {
@@ -474,16 +468,21 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let channel = user.clone();
     if fields.msg_type.as_deref() != Some("text") {
         if let Some(message_id) = fields.msg_id.filter(|id| !id.is_empty()) {
-            state
-                .ctx
-                .report_unsupported_inbound_media(
-                    "wechat",
-                    channel,
-                    user,
-                    message_id,
-                    fields.msg_type.as_deref().unwrap_or("unknown"),
-                )
-                .await;
+            if webhook::unsupported_media_deduped(
+                &state.ctx,
+                &state.replay_window,
+                "wechat",
+                channel,
+                user,
+                message_id,
+                fields.msg_type.as_deref().unwrap_or("unknown"),
+            )
+            .await
+                == webhook::SubmitResponseBody::Retry
+            {
+                webhook::submission_retry(res);
+                return;
+            }
         }
         webhook::ok_text(res, "success");
         return;
@@ -496,9 +495,10 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         webhook::bad_request(res, "WeChat MsgId missing");
         return;
     };
-    let outcome = webhook::submit(
+    let outcome = webhook::submit_deduped(
         state.ctx.clone(),
         "wechat",
+        &state.replay_window,
         InboundAppMessage {
             app_channel: channel,
             app_user: user,
@@ -507,9 +507,6 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         },
     )
     .await;
-    if outcome == webhook::SubmitResponseBody::Retry {
-        state.replay_window.forget(replay_key).await;
-    }
     match outcome {
         // WeChat treats the literal body "success" as acknowledgement.
         webhook::SubmitResponseBody::Accepted => webhook::ok_text(res, "success"),

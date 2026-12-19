@@ -9,6 +9,8 @@ Rust 实现的 **arkret ⇄ Discord** 桥接。基于共享核心 [`arkret-bridg
 
 ## 架构
 
+- 文本与附件发送都启用 `enforce_nonce`，同一事件和目标复用固定 `nonce`。Discord 仅说明近期数分钟内去重，不能据此保证长时间中断后的重发安全。
+
 - **入站(Discord → arkret)**:serenity gateway 收到消息 → `MessageContext::submit_app_message`
   → 核心构造并签名 `ak.message.create` 事件 → `events_submit` 提交到 arkret。
 - **出站(arkret → Discord)**:arkret server 经 applet 端点

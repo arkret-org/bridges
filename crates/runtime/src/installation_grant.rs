@@ -1,0 +1,164 @@
+use arkret_models_applet::AppletRegistrationPayload;
+use arkret_models_applet::applet_installation_authority::{
+    AppletAuthorityMaterialRequestBody, AppletAuthorityMaterialResponseBody,
+    AppletInstallationCurrentBinding,
+};
+use arkret_models_applet::exact_current_state::{
+    ExactCurrentState, ExactCurrentStateReadResponseBody,
+};
+use arkret_models_kernel::governance::grant_constraint::{
+    CapabilityGrant, CapabilityGrantStatus, GrantConstraintKind, GrantConstraintSubkind,
+};
+
+use crate::{BridgeError, Result};
+use arkret::ScopeRef;
+
+fn invalid(detail: impl std::fmt::Display) -> BridgeError {
+    BridgeError::Database(detail.to_string())
+}
+
+/// Check current registration and grant evidence. Callers needing an original
+/// installation source must additionally use an independently retained hint.
+/// `current_binding` alone does not prove that an arbitrary business parent
+/// belongs to the installation aggregate; the hint comes from its actual
+/// install outcome, or from an already accepted creation's authorization ref.
+pub(crate) fn source_grant(
+    applet: &arkret::AppletId,
+    service: &arkret::DidCoreId,
+    request: &AppletAuthorityMaterialRequestBody,
+    material: &AppletAuthorityMaterialResponseBody,
+    registration: Option<(&arkret::EventId, &arkret::Hash)>,
+) -> Result<CapabilityGrant> {
+    material.validate_for_request(applet, request)?;
+    let AppletInstallationCurrentBinding::Active {
+        registration_ref,
+        registration_epoch,
+        service_id,
+    } = &material.current_binding
+    else {
+        return Err(BridgeError::App(
+            "exact Applet installation is inactive".into(),
+        ));
+    };
+    let payload: AppletRegistrationPayload =
+        serde_json::from_value(serde_json::to_value(&material.registration.event.payload)?)?;
+    if service_id != service
+        || payload.service_id != *service
+        || payload.applet_id != *applet
+        || &payload.registration_epoch != registration_epoch
+        || registration_ref.event_id != material.registration.event.event_id
+        || registration_ref.commit_id != material.registration.commit.commit_id
+        || registration_ref.stream_ref != material.registration.commit.stream_ref
+        || registration_ref.stream_position != material.registration.commit.stream_position
+        || registration.is_some_and(|(event, epoch)| {
+            event != &registration_ref.event_id || epoch != registration_epoch
+        })
+    {
+        return Err(invalid(
+            "installation source differs from its current registration",
+        ));
+    }
+    let [id] = request.grant_ids.as_slice() else {
+        return Err(invalid("installation source requires one exact grant"));
+    };
+    let mut rows = material
+        .current_states
+        .iter()
+        .filter_map(|entry| match entry {
+            ExactCurrentStateReadResponseBody::Present {
+                current_state: ExactCurrentState::CapabilityGrant(row),
+                ..
+            } if &row.selector.grant_id == id => Some(row),
+            _ => None,
+        });
+    let row = rows
+        .next()
+        .ok_or_else(|| invalid("installation source has no exact current grant"))?;
+    if rows.next().is_some() {
+        return Err(invalid(
+            "installation source repeats the exact current grant",
+        ));
+    }
+    let bindings: Vec<_> = row
+        .value
+        .constraints
+        .iter()
+        .filter(|constraint| {
+            constraint.constraint_kind == GrantConstraintKind::AuthorityControl
+                && constraint.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority)
+        })
+        .collect();
+    if &row.selector.grant_id != id
+        || &row.value.id != id
+        || row.value.status != CapabilityGrantStatus::Active
+        || bindings.len() != 1
+        || bindings[0].registration_epoch.as_ref() != Some(registration_epoch)
+    {
+        return Err(BridgeError::App(
+            "installation source grant is not active".into(),
+        ));
+    }
+    Ok(row.value.clone())
+}
+
+pub(crate) async fn verified_source_grant(
+    edge: &crate::ArkretEdge,
+    route: &crate::realm_governance::RealmRoute,
+    scope: &ScopeRef,
+    id: &arkret::GrantId,
+    registration: Option<(&arkret::EventId, &arkret::Hash)>,
+) -> Result<CapabilityGrant> {
+    let request = AppletAuthorityMaterialRequestBody {
+        effective_scope: scope.clone(),
+        grant_ids: vec![id.clone()],
+    };
+
+    let material = route
+        .client
+        .applet_authority_material(edge.applet_identifier(), &request)
+        .await
+        .map_err(|error| match error {
+            arkret::http_client::Error::Api {
+                status: 401 | 403 | 404,
+                ..
+            } => BridgeError::App("installation not visible".into()),
+            other => BridgeError::from(other),
+        })?;
+    let commits: Vec<_> = std::iter::once(&material.registration.commit)
+        .chain(material.grant_events.iter().map(|pair| &pair.commit))
+        .collect();
+    let keys = garth::historical_station_keys::fetch_historical_station_keys_for_commits(
+        &route.client,
+        &route.bundle,
+        &commits,
+    )
+    .await
+    .map_err(|error| invalid(error.to_string()))?;
+    for original in std::iter::once(&material.registration).chain(&material.grant_events) {
+        route
+            .authority
+            .verify_committed_item(
+                &arkret::CommittedEventFullView {
+                    event: original.event.clone(),
+                    commit: original.commit.clone(),
+                },
+                &keys,
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    if material.current_states.iter().any(|row| {
+        !matches!(row, ExactCurrentStateReadResponseBody::Present { governance_generation, .. }
+                if *governance_generation == route.authority.current_generation())
+    }) {
+        return Err(invalid(
+            "installation current belongs to another governance cut",
+        ));
+    }
+    source_grant(
+        &arkret::AppletId::new(edge.applet_id())?,
+        edge.service_actor_id(),
+        &request,
+        &material,
+        registration,
+    )
+}

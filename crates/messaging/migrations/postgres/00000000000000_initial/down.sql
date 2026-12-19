@@ -1,3 +1,4 @@
+DROP TABLE IF EXISTS deployment_audit;
 DROP VIEW IF EXISTS unresolved_outbound_intents;
 DROP TABLE IF EXISTS outbound_intents;
 DROP TABLE IF EXISTS prepared_ghost_provisions;

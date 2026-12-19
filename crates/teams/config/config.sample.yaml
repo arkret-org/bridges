@@ -65,6 +65,18 @@ app:
   app_password: "CHANGE_ME_TEAMS_APP_PASSWORD"
   # Bot Framework serviceUrl 基地址(随入站 Activity 下发,区域不同而异)。
   service_url: "https://smba.trafficmanager.net/amer/"
+  # 单一组织的 Graph 应用权限和经管理员核对的会话定位。
+  graph:
+    tenant_id: "CHANGE_ME_DIRECTORY_TENANT_UUID"
+    conversations:
+      "CHANGE_ME_BOT_CONVERSATION_ID":
+        kind: chat
+        chat_id: "CHANGE_ME_GRAPH_CHAT_ID"
+      # "CHANGE_ME_CHANNEL_CONVERSATION_ID":
+      #   kind: channel
+      #   team_id: "CHANGE_ME_GRAPH_TEAM_UUID"
+      #   channel_id: "CHANGE_ME_GRAPH_CHANNEL_ID"
+      #   root_message_id: "CHANGE_ME_GRAPH_THREAD_ROOT_ID"
   inbound_jwt:
     issuer: "https://api.botframework.com"
     audience: "CHANGE_ME_TEAMS_APP_ID"

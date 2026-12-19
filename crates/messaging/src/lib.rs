@@ -28,9 +28,7 @@ use arkret::{AppletId, ContentBlock, EventKind, MessageId, MessageRedactPayload,
 pub use arkret_bridge_runtime as runtime;
 use arkret_bridge_runtime::app::{BridgeApp, BridgeContext};
 use arkret_bridge_runtime::db::{DbReplayGuardStore, DbTokenStore};
-use arkret_bridge_runtime::{
-    BridgeError, ReplayGuardStore, Result, TokenCache, TokenStore, redact_sensitive_url_values,
-};
+use arkret_bridge_runtime::{BridgeError, ReplayGuardStore, Result, TokenCache, TokenStore};
 use arkret_event_draft::{AppletBridgeErrorBuilder, EventPayloadExt};
 use arkret_models_applet::AppletBridgeVisibilityScope;
 use async_trait::async_trait;
@@ -47,7 +45,6 @@ pub use media::InboundMediaAuthorization;
 use media::{
     HttpInboundMediaFetcher, InboundMediaFetchPolicy, InboundMediaFetcher, InboundMediaReference,
 };
-use runtime::managed_actor_authoring::ManagedActorManagerService;
 pub use runtime::managed_device::{ReactionChange, ReactionEmoji};
 pub use runtime::salvo;
 use serde_json::{Value, json};
@@ -187,9 +184,9 @@ pub struct MessageContext {
     /// Shared durable store backing every [`TokenCache`] this bridge builds
     /// (one live vendor token across replicas).
     token_store: Arc<dyn TokenStore>,
-    managed_actor_authoring: Arc<ManagedActorManagerService>,
     managed_devices: Arc<runtime::managed_device::ManagedDeviceRuntime>,
-    pub http: reqwest::Client,
+    pub http: runtime::VendorHttp,
+    media_fetcher: HttpInboundMediaFetcher,
 }
 
 impl MessageContext {
@@ -198,9 +195,6 @@ impl MessageContext {
         let replay_guard: Arc<dyn ReplayGuardStore> =
             Arc::new(DbReplayGuardStore::new(inner.db.clone()));
         let token_store: Arc<dyn TokenStore> = Arc::new(DbTokenStore::new(inner.db.clone()));
-        let managed_actor_authoring = Arc::new(ManagedActorManagerService::open_deployment(
-            inner.edge.clone(),
-        )?);
         let managed_devices = Arc::new(runtime::managed_device::ManagedDeviceRuntime::new(
             inner.edge.clone(),
         )?);
@@ -209,9 +203,9 @@ impl MessageContext {
             store,
             replay_guard,
             token_store,
-            managed_actor_authoring,
             managed_devices,
             http,
+            media_fetcher: HttpInboundMediaFetcher::new()?,
         })
     }
 
@@ -291,15 +285,20 @@ impl MessageContext {
             realm.clone(),
             AppletId::new(edge.applet_id().to_owned())?,
             arkret::ActorId::service(edge.service_actor_id().clone()),
-            failed_ref,
+            failed_ref.clone(),
             bridge_error_class(error),
             bridge_error_code(error),
             retriable,
             AppletBridgeVisibilityScope::RealmAdmins,
         )
         .with_external_ref(external_ref);
-        edge.submit_bridge_error(&realm, builder).await?;
-        Ok(())
+        match edge.submit_bridge_error(&realm, builder).await {
+            Err(BridgeError::AuditUnauthorized) => {
+                self.audit_locally(realm_id, &msg.app_channel, &failed_ref, error, retriable)
+                    .await
+            }
+            result => result.map(|_| ()),
+        }
     }
 
     /// Collapse the three-step inbound-failure audit shared by the gateway /
@@ -391,7 +390,39 @@ impl MessageContext {
             AppletBridgeVisibilityScope::RealmAdmins,
         )
         .with_external_ref(external_ref);
-        edge.submit_bridge_error(&realm, builder).await?;
+        match edge.submit_bridge_error(&realm, builder).await {
+            Err(BridgeError::AuditUnauthorized) => {
+                self.audit_locally(realm_id, app_channel, failed_event_id, error, retriable)
+                    .await
+            }
+            result => result.map(|_| ()),
+        }
+    }
+
+    // A revoked or ungranted Service cannot publish a new Realm audit.
+    // Persist the failure locally before allowing a terminal delivery to ACK.
+    async fn audit_locally(
+        &self,
+        realm: &str,
+        channel: &str,
+        failed: &str,
+        error: &BridgeError,
+        retriable: bool,
+    ) -> Result<()> {
+        let code = bridge_error_code(error);
+        let location = MessageChannel::configured(&self.inner.config, channel)?;
+        let key = external_id_object_ref_digest(&serde_json::to_string(&(
+            self.inner.edge.applet_id(),
+            realm,
+            location,
+            failed,
+            code,
+            retriable,
+        ))?);
+        self.store
+            .record_deployment_audit(&key, realm, failed, code, retriable)
+            .await?;
+        tracing::warn!(%realm,%code,%key,"no active Realm audit grant; recorded deployment audit");
         Ok(())
     }
 
@@ -412,7 +443,7 @@ impl MessageContext {
                 .map(|host| (*host).to_owned())
                 .collect(),
         };
-        HttpInboundMediaFetcher::new()?
+        self.media_fetcher
             .fetch(&reference, InboundMediaFetchPolicy::default())
             .await
     }
@@ -545,7 +576,11 @@ impl MessageContext {
                     }
                     .to_string();
                     store
-                        .set_channel_portal_strand_async(app_channel, strand_id.clone())
+                        .set_channel_portal_strand_async(
+                            app_channel,
+                            realm.to_string(),
+                            strand_id.clone(),
+                        )
                         .await?;
                     Ok(strand_id)
                 }
@@ -596,7 +631,7 @@ impl MessageContext {
             let provisioned = provision_ghost_actor(
                 &self.inner.edge,
                 self.store.clone(),
-                self.managed_actor_authoring.as_ref(),
+                self.inner.actor_manager.as_ref(),
                 applet.clone(),
                 realm.clone(),
                 arkret_models_applet::GhostExternalTuple {
@@ -1002,81 +1037,79 @@ pub async fn send_json_expect(
     let body = send_json_expect_status(request, label).await?;
     if !is_success(&body) {
         return Err(BridgeError::App(format!(
-            "{label} returned an error: {}",
-            redact_sensitive_url_values(body.to_string())
-                .chars()
-                .take(ERROR_BODY_SNIPPET_MAX_CHARS)
-                .collect::<String>()
+            "{label} did not acknowledge the request"
         )));
     }
     Ok(body)
 }
 
-/// Character cap applied to vendor error bodies quoted into error messages, so
-/// a large (or hostile) error response cannot bloat logs or audit events.
-const ERROR_BODY_SNIPPET_MAX_CHARS: usize = 2048;
-
-/// Send an outbound vendor API request whose success signal is the **HTTP
-/// status** (as opposed to a flag inside the JSON body — that family uses
-/// [`send_json_expect`]), and return the parsed JSON response body.
-///
-/// One shared order for the whole family (BRG-DRY-01): send → check status —
-/// on failure read the error body as text (works for non-JSON vendor errors),
-/// truncate and redact it — then parse JSON only on success. `label` names the
-/// call for error messages (e.g. `"WhatsApp send"`).
+/// Keep credentials and arbitrary vendor response bodies out of audit records.
 pub async fn send_json_expect_status(
     request: reqwest::RequestBuilder,
     label: &str,
 ) -> Result<Value> {
+    send_json_accept_status(request, label, |_, _| false).await
+}
+
+/// Decode a platform-specific acknowledgement (for example, a duplicate
+/// request with a matching vendor acceptance header) with the same size cap.
+pub async fn send_json_accept_status(
+    request: reqwest::RequestBuilder,
+    label: &str,
+    accept: impl Fn(reqwest::StatusCode, &reqwest::header::HeaderMap) -> bool,
+) -> Result<Value> {
     let response = request.send().await.map_err(|e| {
-        BridgeError::Runtime(format!(
+        let detail = format!(
             "{label} request failed: {}",
-            redact_sensitive_url_values(e.to_string())
-        ))
+            e.status().map_or_else(
+                || "transport error".to_string(),
+                |status| status.to_string()
+            )
+        );
+        if e.is_connect() {
+            BridgeError::NotSent(detail)
+        } else if e.is_builder() {
+            BridgeError::Rejected(detail)
+        } else {
+            BridgeError::Runtime(detail)
+        }
     })?;
     let status = response.status();
+    let accepted = status.is_success() || accept(status, response.headers());
+    // A refusal is already conclusive, even if reading its diagnostic
+    // body would fail. Do not wait on that body or log vendor payloads.
+    if !accepted {
+        return Err(vendor_http_error(
+            status.as_u16(),
+            format!("{label} failed status={status}"),
+        ));
+    }
     let mut response = response;
-    let max = if status.is_success() {
-        1024 * 1024
-    } else {
-        ERROR_BODY_SNIPPET_MAX_CHARS
-    };
+    const MAX_BYTES: usize = 1024 * 1024;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| {
-        BridgeError::Runtime(format!(
-            "{label} response interrupted (status={status}): {}",
-            redact_sensitive_url_values(e.to_string())
-        ))
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        BridgeError::Runtime(format!("{label} response interrupted (status={status})"))
     })? {
-        let available = max - bytes.len();
-        if chunk.len() > available && status.is_success() {
-            return Err(BridgeError::App(format!(
-                "{label} JSON response exceeds {max} bytes"
+        if chunk.len() > MAX_BYTES - bytes.len() {
+            return Err(BridgeError::Schema(format!(
+                "{label} JSON response exceeds {MAX_BYTES} bytes"
             )));
         }
-        bytes.extend_from_slice(&chunk[..chunk.len().min(available)]);
-        if !status.is_success() && bytes.len() == max {
-            break;
-        }
+        bytes.extend_from_slice(&chunk);
     }
-    if !status.is_success() {
-        let detail = format!(
-            "{label} failed status={status}: {}",
-            redact_sensitive_url_values(String::from_utf8_lossy(&bytes).into_owned())
-        );
-        return Err(vendor_http_error(status.as_u16(), detail));
-    }
-    serde_json::from_slice(&bytes).map_err(|error| {
-        BridgeError::App(format!(
-            "{label} response parse failed (status={status}): {error}"
-        ))
+    serde_json::from_slice(&bytes).map_err(|_| {
+        BridgeError::Schema(format!("{label} invalid JSON response (status={status})"))
     })
 }
 
 /// Preserve transient delivery failures for the next worker attempt.
 pub fn vendor_http_error(status: u16, detail: String) -> BridgeError {
     match status {
-        408 | 429 | 500..=599 => BridgeError::Runtime(detail),
+        401 => BridgeError::Authentication,
+        408 => BridgeError::NotSent(detail),
+        429 => BridgeError::RateLimited,
+        400..=499 => BridgeError::Rejected(detail),
+        500..=599 => BridgeError::Runtime(detail),
         _ => BridgeError::App(detail),
     }
 }
@@ -1273,6 +1306,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
                         return Ok(());
                     };
                     let msg = OutboundAppMessage {
+                        event_id: event.event_id.to_string(),
                         app_channel: channel.clone(),
                         sender_display: sender_display_for_event(
                             self.ctx.store.clone(),
@@ -1383,6 +1417,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
         )
         .await?;
         let mut out = OutboundAppMessage {
+            event_id: event.event_id.to_string(),
             app_channel: channel.clone(),
             sender_display,
             body,
@@ -1390,56 +1425,98 @@ impl<M: MessageBridge> MessageAdapter<M> {
         };
         self.apply_outbound_capability_guard(&realm_id, &event_id, &mut out)
             .await;
-        if !self
-            .ctx
-            .store
-            .clone()
-            .claim_outbound_async(message_channel.clone(), event_id.clone())
-            .await?
-        {
-            tracing::error!(%event_id, %channel, "outbound receipt requires reconciliation");
-            return Err(BridgeError::App(
-                "unconfirmed outbound intent; reconcile before resending".into(),
-            ));
-        }
-        let app_ref = match self.user.send_to_app(self.ctx.clone(), out).await {
-            Ok(app_ref) => app_ref,
-            Err(error) => {
-                let retriable = error.is_retriable();
+        use store::Claim;
+        let store = &self.ctx.store;
+        let claim = store
+            .claim_outbound(
+                &message_channel,
+                &event_id,
+                &realm_id,
+                &event.actor_id.to_string(),
+            )
+            .await?;
+        let decision = match claim {
+            Claim::Send(attempt) => {
+                let result = tokio::time::timeout(
+                    store::SEND_TIMEOUT,
+                    self.user.send_to_app(self.ctx.clone(), out),
+                )
+                .await
+                .unwrap_or_else(|_| Err(BridgeError::Runtime("outbound send timed out".into())));
+                let (state, receipt, decision) = match result {
+                    Ok(sent) if sent.app_message_id.trim().is_empty() => {
+                        ("unmapped", None, Claim::Unmapped)
+                    }
+                    Ok(sent) => (
+                        "accepted",
+                        Some(sent.app_message_id.clone()),
+                        Claim::Accepted(sent.app_message_id),
+                    ),
+                    Err(error @ (BridgeError::NotSent(_) | BridgeError::RateLimited)) => {
+                        store
+                            .complete_outbound(&message_channel, &event_id, attempt, "retry", None)
+                            .await?;
+                        self.ctx
+                            .report_outbound_bridge_error(
+                                &realm_id, &channel, &event_id, &error, true,
+                            )
+                            .await;
+                        return Err(error);
+                    }
+                    Err(BridgeError::Authentication) => {
+                        ("authentication", None, Claim::Authentication)
+                    }
+                    Err(BridgeError::Rejected(_) | BridgeError::Config(_)) => {
+                        ("rejected", None, Claim::Rejected)
+                    }
+                    Err(_) => ("unknown", None, Claim::Unknown),
+                };
+                store
+                    .complete_outbound(
+                        &message_channel,
+                        &event_id,
+                        attempt,
+                        state,
+                        receipt.as_deref(),
+                    )
+                    .await?;
+                decision
+            }
+            saved => saved,
+        };
+        let app_message_id = match decision {
+            Claim::Accepted(id) => id,
+            // Some vendors acknowledge successful delivery without exposing a
+            // message ID. Preserve that receipt without fabricating a mapping.
+            Claim::Unmapped => {
+                record_bridge_message(
+                    &self.ctx.core().config.bridge.bridge_id,
+                    MessageDirection::Outbound,
+                    "ok",
+                );
+                return Ok(());
+            }
+            Claim::Rejected | Claim::Authentication | Claim::Unknown => {
+                let error = if matches!(decision, Claim::Authentication) {
+                    BridgeError::Authentication
+                } else if matches!(decision, Claim::Rejected) {
+                    BridgeError::Rejected("vendor rejected outbound message".into())
+                } else {
+                    tracing::error!(%event_id,%channel,"outbound receipt requires reconciliation");
+                    BridgeError::DeliveryUnknown
+                };
                 record_bridge_message(
                     &self.ctx.core().config.bridge.bridge_id,
                     MessageDirection::Outbound,
                     "error",
                 );
-                tracing::warn!(
-                    %error,
-                    bridge = self.name(),
-                    retriable,
-                    realm = %realm_id,
-                    app_channel = %channel,
-                    "arkret → app delivery failed"
-                );
-                // Durable audit, symmetric with the inbound path. Best-effort.
-                self.ctx
-                    .report_outbound_bridge_error(&realm_id, &channel, &event_id, &error, retriable)
+                return self
+                    .ctx
+                    .emit_outbound_bridge_error(&realm_id, &channel, &event_id, &error, false)
                     .await;
-                // Propagate so the runtime's inbound consumer applies its retry /
-                // dead-letter policy for retriable failures.
-                return Err(error);
             }
+            Claim::Send(_) => unreachable!(),
         };
-        let app_message_id = app_ref.app_message_id;
-        if app_message_id.is_empty() {
-            record_bridge_message(
-                &self.ctx.core().config.bridge.bridge_id,
-                MessageDirection::Outbound,
-                "error",
-            );
-            return Err(BridgeError::App(
-                "external delivery has no message identity; durable acknowledgement is unavailable"
-                    .into(),
-            ));
-        }
         self.ctx
             .store
             .clone()
@@ -1513,10 +1590,6 @@ impl<M: MessageBridge> BridgeApp for MessageAdapter<M> {
 
     fn webhook_router(self: Arc<Self>, _ctx: Arc<BridgeContext>) -> Result<Option<salvo::Router>> {
         self.user.clone().webhook_router(self.ctx.clone())
-    }
-
-    fn internal_router(self: Arc<Self>, _ctx: Arc<BridgeContext>) -> Option<salvo::Router> {
-        Some(self.ctx.managed_actor_authoring.router())
     }
 }
 
@@ -1594,6 +1667,32 @@ where
                 .help("Configuration file path (.yaml)")
                 .default_value("config.yaml"),
         )
+        .subcommand(
+            clap::Command::new("reconcile")
+                .about("Resolve one outbound attempt offline using a verified vendor decision")
+                .arg(clap::Arg::new("channel").required(true))
+                .arg(clap::Arg::new("event").required(true))
+                .arg(
+                    clap::Arg::new("attempt")
+                        .required(true)
+                        .value_parser(clap::value_parser!(i64)),
+                )
+                .arg(
+                    clap::Arg::new("receipt")
+                        .long("receipt")
+                        .value_name("APP_MESSAGE_ID"),
+                )
+                .arg(
+                    clap::Arg::new("rejected")
+                        .long("rejected")
+                        .action(clap::ArgAction::SetTrue),
+                )
+                .group(
+                    clap::ArgGroup::new("resolution")
+                        .args(["receipt", "rejected"])
+                        .required(true),
+                ),
+        )
         .get_matches();
     let config_path = matches
         .get_one::<String>("config")
@@ -1601,6 +1700,26 @@ where
 
     let config = runtime::Config::load(config_path)?;
     runtime::logging::init(&config.logging);
+    if let Some(args) = matches.subcommand_matches("reconcile") {
+        let channel =
+            MessageChannel::configured(&config, args.get_one::<String>("channel").unwrap())?;
+        let event = args.get_one::<String>("event").unwrap();
+        let attempt = *args.get_one::<i64>("attempt").unwrap();
+        let receipt = args.get_one::<String>("receipt").map(String::as_str);
+        anyhow::ensure!(
+            attempt > 0 && !receipt.is_some_and(|r| r.trim().is_empty()),
+            "invalid attempt or receipt"
+        );
+        let store = runtime::run_blocking(move || {
+            let db = runtime::db::DatabaseManager::connect(&config.database)?;
+            MessageStore::new(Arc::new(db))
+        })
+        .await?;
+        Arc::new(store)
+            .reconcile(channel, event, attempt, receipt)
+            .await?;
+        return Ok(());
+    }
 
     // `config.app` defaults to JSON null when the section is omitted; map that
     // to an empty object so serde reports each missing field by name.

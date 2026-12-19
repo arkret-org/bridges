@@ -44,14 +44,32 @@ CREATE TABLE IF NOT EXISTS outbound_intents (
     app_channel_id TEXT NOT NULL,
     event_id TEXT NOT NULL,
     created_at BIGINT NOT NULL,
+    attempt BIGINT NOT NULL DEFAULT 1,
+    disposition TEXT NOT NULL DEFAULT 'sending'
+    CHECK (disposition IN ('sending','retry','accepted','unmapped','rejected','authentication','unknown')),
+    origin_realm TEXT NOT NULL,
+    origin_sender TEXT NOT NULL,
+    receipt TEXT,
+    CHECK ((disposition = 'accepted') = (receipt IS NOT NULL)),
+    CHECK (attempt > 0),
     PRIMARY KEY (protocol, instance_id, app_channel_id, event_id)
 );
 
 CREATE VIEW IF NOT EXISTS unresolved_outbound_intents AS
-SELECT i.protocol, i.instance_id, i.app_channel_id, i.event_id, i.created_at
+SELECT i.protocol, i.instance_id, i.app_channel_id, i.event_id, i.created_at, i.attempt, i.disposition, i.origin_realm, i.origin_sender, i.receipt
 FROM outbound_intents i
-WHERE NOT EXISTS (
+WHERE i.disposition NOT IN ('rejected','authentication','retry') AND NOT EXISTS (
     SELECT 1 FROM message_mappings m
     WHERE m.protocol = i.protocol AND m.instance_id = i.instance_id
       AND m.app_channel_id = i.app_channel_id AND m.arkret_event_id = i.event_id
+);
+
+-- Local audit when the Service lacks an active Realm audit grant.
+CREATE TABLE IF NOT EXISTS deployment_audit (
+    audit_key TEXT PRIMARY KEY NOT NULL,
+    realm_id TEXT NOT NULL,
+    failed_ref TEXT NOT NULL,
+    error_code TEXT NOT NULL,
+    retriable BOOLEAN NOT NULL,
+    created_at BIGINT NOT NULL
 );

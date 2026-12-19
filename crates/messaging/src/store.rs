@@ -38,14 +38,50 @@ pub struct MessageStore {
     db: Arc<DatabaseManager>,
 }
 
+// Covers authentication and the actual send. Expiry never permits a resend.
+pub(crate) const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+pub(crate) enum Claim {
+    Send(i64),
+    Accepted(String),
+    Rejected,
+    Authentication,
+    Unknown,
+    Unmapped,
+}
+
 impl MessageStore {
+    pub(crate) async fn record_deployment_audit(
+        &self,
+        key: &str,
+        realm: &str,
+        failed: &str,
+        code: &str,
+        retriable: bool,
+    ) -> Result<()> {
+        use schema::deployment_audit::dsl;
+        diesel::insert_into(dsl::deployment_audit)
+            .values((
+                dsl::audit_key.eq(key),
+                dsl::realm_id.eq(realm),
+                dsl::failed_ref.eq(failed),
+                dsl::error_code.eq(code),
+                dsl::retriable.eq(retriable),
+                dsl::created_at.eq(now_ts()),
+            ))
+            .on_conflict_do_nothing()
+            .execute(&mut self.db.queries())
+            .await?;
+        Ok(())
+    }
+
     pub fn new(db: Arc<DatabaseManager>) -> Result<Self> {
         db.run_migrations(MIGRATIONS)?;
         // Fail at startup if the runtime cannot query its outbound delivery table.
         db.block_on(async {
             let mut conn = db.queries();
             schema::outbound_intents::table.limit(0)
-                .load::<(String, String, String, String, i64)>(&mut conn).await
+                .select(schema::outbound_intents::disposition).load::<String>(&mut conn).await
                 .map_err(|error| BridgeError::Database(format!(
                     "cannot access outbound_intents ({error}). Check database permissions and the schema for this deployment"
                 )))?;
@@ -129,39 +165,27 @@ impl MessageStore {
             use schema::channel_realm_mappings::dsl;
 
             let mut conn = self.db.queries();
-            let exists = dsl::channel_realm_mappings
-                .filter(dsl::app_channel_id.eq(app_channel))
-                .first::<ChannelRealmMapping>(&mut conn)
-                .await
-                .optional()?;
-            if let Some(existing) = exists {
-                // A realm change invalidates the cached portal strand (the strand
-                // belongs to the previous realm); it is re-resolved lazily.
-                let portal_strand_id = if existing.arkret_realm_id == realm_id {
-                    existing.portal_strand_id.clone()
-                } else {
-                    None
-                };
-                diesel::update(dsl::channel_realm_mappings.filter(dsl::id.eq(existing.id)))
-                    .set((
+            diesel::insert_into(dsl::channel_realm_mappings)
+                .values(NewChannelRealmMapping {
+                    app_channel_id: app_channel,
+                    arkret_realm_id: realm_id,
+                    portal_alias: alias,
+                    portal_strand_id: None,
+                    created_at: now_ts(),
+                })
+                .on_conflict(dsl::app_channel_id)
+                .do_update()
+                .set((
+                    dsl::arkret_realm_id.eq(realm_id),
+                    dsl::portal_alias.eq(alias),
+                    dsl::portal_strand_id.eq(diesel::dsl::case_when(
                         dsl::arkret_realm_id.eq(realm_id),
-                        dsl::portal_alias.eq(alias),
-                        dsl::portal_strand_id.eq(portal_strand_id),
-                    ))
-                    .execute(&mut conn)
-                    .await?;
-            } else {
-                diesel::insert_into(dsl::channel_realm_mappings)
-                    .values(NewChannelRealmMapping {
-                        app_channel_id: app_channel,
-                        arkret_realm_id: realm_id,
-                        portal_alias: alias,
-                        portal_strand_id: None,
-                        created_at: now_ts(),
-                    })
-                    .execute(&mut conn)
-                    .await?;
-            }
+                        dsl::portal_strand_id,
+                    )
+                    .otherwise(None::<String>)),
+                ))
+                .execute(&mut conn)
+                .await?;
             Ok(())
         })
     }
@@ -182,15 +206,34 @@ impl MessageStore {
     }
 
     /// Persist the resolved portal strand for an app channel (§10.1 step 1 cache).
-    pub fn set_channel_portal_strand(&self, app_channel: &str, strand_id: &str) -> Result<()> {
+    pub fn set_channel_portal_strand(
+        &self,
+        app_channel: &str,
+        realm: &str,
+        strand_id: &str,
+    ) -> Result<()> {
         self.db.block_on(async {
             use schema::channel_realm_mappings::dsl;
 
             let mut conn = self.db.queries();
-            diesel::update(dsl::channel_realm_mappings.filter(dsl::app_channel_id.eq(app_channel)))
-                .set(dsl::portal_strand_id.eq(Some(strand_id)))
-                .execute(&mut conn)
-                .await?;
+            let changed = diesel::update(
+                dsl::channel_realm_mappings
+                    .filter(dsl::app_channel_id.eq(app_channel))
+                    .filter(dsl::arkret_realm_id.eq(realm))
+                    .filter(
+                        dsl::portal_strand_id
+                            .is_null()
+                            .or(dsl::portal_strand_id.eq(strand_id)),
+                    ),
+            )
+            .set(dsl::portal_strand_id.eq(Some(strand_id)))
+            .execute(&mut conn)
+            .await?;
+            if changed != 1 {
+                return Err(BridgeError::Database(
+                    "portal mapping changed during strand resolution".into(),
+                ));
+            }
             Ok(())
         })
     }
@@ -209,37 +252,198 @@ impl MessageStore {
         })
     }
 
-    // An interrupted send can have succeeded remotely. Keep the claim
-    // across restarts until an operator reconciles the vendor receipt.
-    async fn claim_outbound(&self, channel: &MessageChannel, event: &str) -> Result<bool> {
+    // The generation fences delayed completions. Only an explicit retry
+    // disposition lets another consumer acquire this event for a new send.
+    pub(crate) async fn claim_outbound(
+        &self,
+        channel: &MessageChannel,
+        event: &str,
+        realm: &str,
+        sender: &str,
+    ) -> Result<Claim> {
         use schema::outbound_intents::dsl;
         let mut conn = self.db.queries();
-        let result = diesel::insert_into(dsl::outbound_intents)
+        let key = (
+            &channel.protocol,
+            &channel.instance_id,
+            &channel.location_id,
+            event,
+        );
+        let inserted = diesel::insert_into(dsl::outbound_intents)
             .values((
                 dsl::protocol.eq(&channel.protocol),
                 dsl::instance_id.eq(&channel.instance_id),
                 dsl::app_channel_id.eq(&channel.location_id),
                 dsl::event_id.eq(event),
                 dsl::created_at.eq(now_ts()),
+                dsl::disposition.eq("sending"),
+                dsl::origin_realm.eq(realm),
+                dsl::origin_sender.eq(sender),
             ))
+            .on_conflict_do_nothing()
             .execute(&mut conn)
-            .await;
-        match result {
-            Ok(_) => Ok(true),
-            Err(horme::Error::Query(diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            ))) => Ok(false),
-            Err(error) => Err(error.into()),
+            .await?;
+        if inserted == 1 {
+            return Ok(Claim::Send(1));
+        }
+        let (attempt, state, receipt, stored_realm, stored_sender, started) = dsl::outbound_intents
+            .find(key)
+            .select((
+                dsl::attempt,
+                dsl::disposition,
+                dsl::receipt,
+                dsl::origin_realm,
+                dsl::origin_sender,
+                dsl::created_at,
+            ))
+            .first::<(i64, String, Option<String>, String, String, i64)>(&mut conn)
+            .await?;
+        if stored_realm != realm || stored_sender != sender {
+            return Err(BridgeError::Database("outbound identity conflict".into()));
+        }
+        match state.as_str() {
+            "retry" => {
+                let next = attempt
+                    .checked_add(1)
+                    .ok_or_else(|| BridgeError::Database("outbound generation exhausted".into()))?;
+                let changed = diesel::update(
+                    dsl::outbound_intents
+                        .find(key)
+                        .filter(dsl::attempt.eq(attempt))
+                        .filter(dsl::disposition.eq("retry")),
+                )
+                .set((
+                    dsl::attempt.eq(next),
+                    dsl::disposition.eq("sending"),
+                    dsl::created_at.eq(now_ts()),
+                ))
+                .execute(&mut conn)
+                .await?;
+                if changed == 1 {
+                    Ok(Claim::Send(next))
+                } else {
+                    Err(BridgeError::Database("concurrent outbound retry".into()))
+                }
+            }
+            "accepted" => receipt
+                .map(Claim::Accepted)
+                .ok_or_else(|| BridgeError::Database("missing accepted receipt".into())),
+            "unmapped" => Ok(Claim::Unmapped),
+            "rejected" => Ok(Claim::Rejected),
+            "authentication" => Ok(Claim::Authentication),
+            "sending" => {
+                // A parallel consumer must not acknowledge an active attempt.
+                // After a crash fence this generation and quarantine it.
+                if now_ts().saturating_sub(started) <= SEND_TIMEOUT.as_secs() as i64 + 30 {
+                    return Err(BridgeError::Database(
+                        "outbound attempt still running".into(),
+                    ));
+                }
+                drop(conn);
+                self.complete_outbound(channel, event, attempt, "unknown", None)
+                    .await?;
+                Ok(Claim::Unknown)
+            }
+            "unknown" => Ok(Claim::Unknown),
+            _ => Err(BridgeError::Database("unknown outbound disposition".into())),
         }
     }
 
-    pub(crate) async fn claim_outbound_async(
+    pub(crate) async fn complete_outbound(
+        &self,
+        channel: &MessageChannel,
+        event: &str,
+        attempt: i64,
+        state: &str,
+        receipt: Option<&str>,
+    ) -> Result<()> {
+        use schema::outbound_intents::dsl;
+        let mut conn = self.db.queries();
+        let changed = diesel::update(
+            dsl::outbound_intents
+                .find((
+                    &channel.protocol,
+                    &channel.instance_id,
+                    &channel.location_id,
+                    event,
+                ))
+                .filter(dsl::attempt.eq(attempt))
+                .filter(dsl::disposition.eq("sending")),
+        )
+        .set((dsl::disposition.eq(state), dsl::receipt.eq(receipt)))
+        .execute(&mut conn)
+        .await?;
+        if changed != 1 {
+            return Err(BridgeError::Database("stale outbound completion".into()));
+        }
+        Ok(())
+    }
+
+    /// Offline only. A receipt is persisted before mapping so repeating this
+    /// operation after a crash repairs the mapping without sending again.
+    pub(crate) async fn reconcile(
         self: Arc<Self>,
         channel: MessageChannel,
-        event: String,
-    ) -> Result<bool> {
-        run_blocking(move || self.db.block_on(self.claim_outbound(&channel, &event))).await
+        event: &str,
+        attempt: i64,
+        receipt: Option<&str>,
+    ) -> Result<()> {
+        use schema::outbound_intents::dsl;
+        let mut conn = self.db.queries();
+        let key = (
+            &channel.protocol,
+            &channel.instance_id,
+            &channel.location_id,
+            event,
+        );
+        let (realm, sender, state, prior) = dsl::outbound_intents
+            .find(key)
+            .filter(dsl::attempt.eq(attempt))
+            .select((
+                dsl::origin_realm,
+                dsl::origin_sender,
+                dsl::disposition,
+                dsl::receipt,
+            ))
+            .first::<(String, String, String, Option<String>)>(&mut conn)
+            .await?;
+        if state == "unmapped" && receipt.is_none() {
+            return Err(BridgeError::Config(
+                "acknowledged send requires a receipt".into(),
+            ));
+        }
+
+        if matches!(state.as_str(), "unknown" | "unmapped") {
+            let changed = diesel::update(
+                dsl::outbound_intents
+                    .find(key)
+                    .filter(dsl::attempt.eq(attempt))
+                    .filter(dsl::disposition.eq(&state)),
+            )
+            .set((
+                dsl::disposition.eq(if receipt.is_some() {
+                    "accepted"
+                } else {
+                    "rejected"
+                }),
+                dsl::receipt.eq(receipt),
+            ))
+            .execute(&mut conn)
+            .await?;
+            if changed != 1 {
+                return Err(BridgeError::Database("concurrent reconciliation".into()));
+            }
+        } else if state != "accepted" || receipt.is_none() || prior.as_deref() != receipt {
+            return Err(BridgeError::Config(
+                "intent is not reconcilable with this decision".into(),
+            ));
+        }
+        drop(conn);
+        if let Some(id) = receipt {
+            self.record_message_async(channel, id.to_owned(), sender, event.to_owned(), realm)
+                .await?;
+        }
+        Ok(())
     }
 
     pub fn record_message(
@@ -434,64 +638,60 @@ impl MessageStore {
         display: Option<&str>,
     ) -> Result<()> {
         self.db.block_on(async {
-        use schema::user_mappings::dsl;
+            use schema::user_mappings::dsl;
 
-        let ghost = actor_id.realm_ghost_id();
-        if ghost.realm_id != *realm_id
-            || ghost.ghost_id != GhostId::from_event_id(&creation_ref.event_id)
-            || creation_ref.stream_ref
-                != (arkret::StreamRef::RealmControl {
-                    realm_id: realm_id.clone(),
-                })
-        {
-            return Err(BridgeError::Database(
-                "Ghost mapping requires its exact Realm identity and creation".to_owned(),
-            ));
-        }
-        let actor_key = arkret::canonical::canonical_json_string(actor_id)?;
-        let mut conn = self.db.queries();
-        let creation = serde_json::to_string(creation_ref)?;
-        let inserted = diesel::insert_into(dsl::user_mappings)
-            .values(NewUserMapping {
-                applet_id: applet_id.as_str(),
-                realm_id: realm_id.as_str(),
-                protocol,
-                tenant,
-                external_user_id,
-                arkret_actor_id: &actor_key,
-                creation_ref: &creation,
-                display_name: display,
-                created_at: now_ts(),
-            })
-            .execute(&mut conn).await;
-        match inserted {
-            Ok(_) => Ok(()),
-            Err(horme::Error::Query(diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            ))) => {
-                let updated = diesel::update(
-                    dsl::user_mappings
-                        .filter(dsl::applet_id.eq(applet_id.as_str()))
-                        .filter(dsl::realm_id.eq(realm_id.as_str()))
-                        .filter(dsl::protocol.eq(protocol))
-                        .filter(dsl::tenant.eq(tenant))
-                        .filter(dsl::external_user_id.eq(external_user_id))
-                        .filter(dsl::arkret_actor_id.eq(&actor_key))
-                        .filter(dsl::creation_ref.eq(&creation)),
-                )
-                .set(dsl::display_name.eq(display))
-                .execute(&mut conn).await?;
-                if updated != 1 {
-                    return Err(BridgeError::Database(
-                        "Ghost mapping cannot replace its bound Realm identity or original creation".to_owned(),
-                    ));
-                }
-                Ok(())
+            let ghost = actor_id.realm_ghost_id();
+            if ghost.realm_id != *realm_id
+                || ghost.ghost_id != GhostId::from_event_id(&creation_ref.event_id)
+                || creation_ref.stream_ref
+                    != (arkret::StreamRef::RealmControl {
+                        realm_id: realm_id.clone(),
+                    })
+            {
+                return Err(BridgeError::Database(
+                    "Ghost mapping requires its exact Realm identity and creation".to_owned(),
+                ));
             }
-            Err(err) => Err(err.into()),
-        }
-    })
+            let actor_key = arkret::canonical::canonical_json_string(actor_id)?;
+            let mut conn = self.db.queries();
+            let creation = serde_json::to_string(creation_ref)?;
+            let inserted = diesel::insert_into(dsl::user_mappings)
+                .values(NewUserMapping {
+                    applet_id: applet_id.as_str(),
+                    realm_id: realm_id.as_str(),
+                    protocol,
+                    tenant,
+                    external_user_id,
+                    arkret_actor_id: &actor_key,
+                    creation_ref: &creation,
+                    display_name: display,
+                    created_at: now_ts(),
+                })
+                .on_conflict((
+                    dsl::applet_id,
+                    dsl::realm_id,
+                    dsl::protocol,
+                    dsl::tenant,
+                    dsl::external_user_id,
+                ))
+                .do_update()
+                .set(dsl::display_name.eq(display));
+            let changed = diesel::query_dsl::methods::FilterDsl::filter(
+                inserted,
+                dsl::arkret_actor_id
+                    .eq(&actor_key)
+                    .and(dsl::creation_ref.eq(&creation)),
+            )
+            .execute(&mut conn)
+            .await?;
+            if changed != 1 {
+                return Err(BridgeError::Database(
+                    "Ghost mapping cannot replace its bound Realm identity or original creation"
+                        .into(),
+                ));
+            }
+            Ok(())
+        })
     }
 
     pub fn ghost_actor_for_app_user(
@@ -573,9 +773,10 @@ impl MessageStore {
     pub async fn set_channel_portal_strand_async(
         self: Arc<Self>,
         app_channel: String,
+        realm: String,
         strand_id: String,
     ) -> Result<()> {
-        run_blocking(move || self.set_channel_portal_strand(&app_channel, &strand_id)).await
+        run_blocking(move || self.set_channel_portal_strand(&app_channel, &realm, &strand_id)).await
     }
 
     pub async fn channel_for_realm_async(
@@ -724,19 +925,26 @@ mod tests {
     }
 
     #[test]
-    fn outbound_claim_survives_unconfirmed_send() {
-        let store = sqlite_store("unknown-send").unwrap();
-        let claim = |name: &str, event: &str| {
-            let channel = MessageChannel::new("teams".into(), "tenant".into(), name).unwrap();
+    fn confirmed_retry_and_receipt_survive_reopen() {
+        let store = sqlite_store("delivery").unwrap();
+        let channel = MessageChannel::new("teams".into(), "tenant".into(), "channel").unwrap();
+        store.db.block_on(async {
+            let claim = || store.claim_outbound(&channel, "event", "realm", "sender");
+            assert!(matches!(claim().await.unwrap(), Claim::Send(1)));
             store
-                .db
-                .block_on(store.claim_outbound(&channel, event))
-                .unwrap()
-        };
-        assert!(claim("channel", "one"));
-        assert!(!claim("channel", "one"));
-        assert!(claim("second", "one"));
-        assert!(claim("channel", "two"));
+                .complete_outbound(&channel, "event", 1, "retry", None)
+                .await
+                .unwrap();
+            assert!(matches!(claim().await.unwrap(), Claim::Send(2)));
+            store
+                .complete_outbound(&channel, "event", 2, "accepted", Some("receipt"))
+                .await
+                .unwrap();
+        });
+        let restored = MessageStore::new(store.db.clone()).unwrap();
+        assert!(
+            matches!(restored.db.block_on(restored.claim_outbound(&channel,"event","realm","sender")).unwrap(),Claim::Accepted(id) if id=="receipt")
+        );
     }
 
     #[test]

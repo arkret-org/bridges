@@ -260,9 +260,16 @@ fn validate_authored_ghost_request(
 /// underlying message text, so it never leaks external content).
 pub(crate) fn bridge_error_code(error: &BridgeError) -> &'static str {
     match error {
+        BridgeError::Schema(_) => "external_invalid_response",
+        BridgeError::AuditUnauthorized => "audit_unauthorized",
+        BridgeError::RateLimited => "external_rate_limited",
+        BridgeError::Authentication => "external_authentication_failed",
         BridgeError::Arkret(_) => "arkret_unavailable",
         BridgeError::Database(_) => "bridge_storage_error",
         BridgeError::Runtime(_) => "bridge_runtime_error",
+        BridgeError::Rejected(_) => "external_rejected",
+        BridgeError::DeliveryUnknown => "external_delivery_unknown",
+        BridgeError::NotSent(_) => "external_not_sent",
         BridgeError::App(_) => "app_adapter_error",
         BridgeError::Config(_) => "bridge_misconfigured",
         BridgeError::Other(_) => "bridge_internal_error",
@@ -271,9 +278,16 @@ pub(crate) fn bridge_error_code(error: &BridgeError) -> &'static str {
 
 pub(crate) fn bridge_error_class(error: &BridgeError) -> AppletBridgeErrorClass {
     match error {
-        BridgeError::Config(_) => AppletBridgeErrorClass::Policy,
-        BridgeError::App(_) => AppletBridgeErrorClass::Schema,
-        BridgeError::Arkret(_)
+        BridgeError::Config(_) | BridgeError::AuditUnauthorized | BridgeError::Rejected(_) => {
+            AppletBridgeErrorClass::Policy
+        }
+        BridgeError::Authentication => AppletBridgeErrorClass::Authentication,
+        BridgeError::RateLimited => AppletBridgeErrorClass::RateLimit,
+        BridgeError::App(_) => AppletBridgeErrorClass::Policy,
+        BridgeError::Schema(_) => AppletBridgeErrorClass::Schema,
+        BridgeError::DeliveryUnknown
+        | BridgeError::NotSent(_)
+        | BridgeError::Arkret(_)
         | BridgeError::Database(_)
         | BridgeError::Runtime(_)
         | BridgeError::Other(_) => AppletBridgeErrorClass::ExternalNetwork,

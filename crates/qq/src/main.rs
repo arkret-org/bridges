@@ -21,11 +21,7 @@ struct AppConfig {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     bridge_main("arkret <-> QQ bridge", |app: AppConfig, _ctx| {
-        Ok(QqApp::new(
-            app.onebot_url,
-            app.access_token,
-            app.signing_secret,
-        ))
+        QqApp::new(app.onebot_url, app.access_token, app.signing_secret)
     })
     .await
 }

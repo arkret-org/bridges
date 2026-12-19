@@ -64,6 +64,11 @@ diesel::table! {
         app_channel_id -> Text,
         event_id -> Text,
         created_at -> BigInt,
+        attempt -> BigInt,
+        disposition -> Text,
+        origin_realm -> Text,
+        origin_sender -> Text,
+        receipt -> Nullable<Text>,
     }
 }
 
@@ -73,3 +78,14 @@ diesel::allow_tables_to_appear_in_same_query!(
     user_mappings,
     prepared_ghost_provisions
 );
+
+diesel::table! {
+    deployment_audit (audit_key) {
+        audit_key -> Text,
+        realm_id -> Text,
+        failed_ref -> Text,
+        error_code -> Text,
+        retriable -> Bool,
+        created_at -> BigInt,
+    }
+}

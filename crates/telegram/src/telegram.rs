@@ -156,7 +156,8 @@ impl MessageBridge for TelegramApp {
         _ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let chat = parse_telegram_chat_id(&msg.app_channel)?;
+        let chat = parse_telegram_chat_id(&msg.app_channel)
+            .map_err(|e| BridgeError::Rejected(e.to_string()))?;
         let bot = &self.bot;
         let body = msg.rendered_body(SenderRenderStyle::Plain);
 
@@ -171,23 +172,13 @@ impl MessageBridge for TelegramApp {
                 .send_document(chat, file)
                 .caption(body)
                 .await
-                .map_err(|e| {
-                    BridgeError::App(format!(
-                        "Telegram document send failed: {}",
-                        redact_sensitive_url_values(e.to_string())
-                    ))
-                })?;
+                .map_err(telegram_error)?;
             return Ok(AppMessageRef {
                 app_message_id: sent.id.0.to_string(),
             });
         }
 
-        let sent = bot.send_message(chat, body).await.map_err(|e| {
-            BridgeError::App(format!(
-                "Telegram send failed: {}",
-                redact_sensitive_url_values(e.to_string())
-            ))
-        })?;
+        let sent = bot.send_message(chat, body).await.map_err(telegram_error)?;
         Ok(AppMessageRef {
             app_message_id: sent.id.0.to_string(),
         })
@@ -195,12 +186,16 @@ impl MessageBridge for TelegramApp {
 }
 
 fn telegram_error(error: teloxide_core::RequestError) -> BridgeError {
-    let detail = redact_sensitive_url_values(error.to_string());
+    use teloxide_core::RequestError;
     match error {
-        teloxide_core::RequestError::Network(_) | teloxide_core::RequestError::RetryAfter(_) => {
-            BridgeError::Runtime(detail)
+        RequestError::RetryAfter(_) => BridgeError::RateLimited,
+        RequestError::Network(e) if e.is_connect() => {
+            BridgeError::NotSent("Telegram connection unavailable".into())
         }
-        _ => BridgeError::App(detail),
+        RequestError::Api(_) | RequestError::MigrateToChatId(_) => {
+            BridgeError::Rejected("Telegram rejected request".into())
+        }
+        _ => BridgeError::Runtime("Telegram outcome unavailable".into()),
     }
 }
 
@@ -391,10 +386,7 @@ async fn forward_media(
     let file = match bot.get_file(file_id).await {
         Ok(file) => file,
         Err(e) => {
-            let e = BridgeError::App(format!(
-                "Telegram get_file failed: {}",
-                redact_sensitive_url_values(e.to_string())
-            ));
+            let e = telegram_error(e);
             // Platform-specific pre-step failures get the same inbound-failure
             // audit the shared forwarder applies.
             ctx.report_inbound_failure("telegram", &inbound, &e).await;

@@ -31,7 +31,7 @@ Cargo workspace,所有 crate 位于 `crates/`(文件夹名去掉 `arkret-bridge-
 | `arkret-bridge-zulip` | Zulip | reqwest event queue long-polling | 9107 |
 | `arkret-bridge-whatsapp` | WhatsApp | reqwest (Cloud API) | 9108 |
 | `arkret-bridge-line` | LINE | reqwest | 9109 |
-| `arkret-bridge-qq` | QQ | reqwest (OneBot/官方) | 9110 |
+| `arkret-bridge-qq` | QQ | reqwest (OneBot v11) | 9110 |
 | `arkret-bridge-googlechat` | Google Chat | reqwest | 9111 |
 | `arkret-bridge-imessage` | iMessage | reqwest (网关) | 9112 |
 | `arkret-bridge-messenger` | Messenger | reqwest (Graph API) | 9113 |
@@ -155,15 +155,29 @@ admin 面默认回环绑定隔离,无请求级鉴权;若显式放宽 `admin_bind
 (WeChat 类"取新令旧失效"平台在多副本下因此可用)。水平扩展多副本时,各副本必须指向同一
 `database.url`(共享 postgres;sqlite 仅适合单副本)。
 
+## HTTP 出站与审计
+
+平台 HTTP 默认只允许公网 HTTPS，禁用自动重定向及环境代理。OneBot 和 BlueBubbles 可以配置本机回环网关，访问范围限定为所配置的协议、主机和端口。远程网关须使用公网 HTTPS。
+
+数据库沿用两个后端的初始 SQL。已初始化的部署需在停机备份后核对 `outbound_intents`、`unresolved_outbound_intents` 和 `deployment_audit` 的结构，初始脚本不会自动升级旧表。审计授权缺失时只写本地 `deployment_audit`，保留失败引用、错误码、重试属性和时间，不记录消息正文。管理员应同时检查该表和平台回执。
+
 ## 外发结果核对
 
-桥启动时通过初始迁移建立数据库结构，并检查发送意图表是否可读。
+发送前按协议、实例、频道、事件 ID 和尝试序号持久化意图。明确未送达的暂时错误允许下一次尝试。永久拒绝和结果不确定时先按授权范围持久记录审计，再推进消费。确认成功却没有消息 ID 的平台只记录成功，不创建虚假映射。
 
-向应用发送消息前，桥按频道和事件 ID 持久化发送意图。可通过
-`SELECT protocol, instance_id, app_channel_id, event_id, created_at FROM unresolved_outbound_intents`
-查询尚无消息映射的意图，查询结果也包括正在发送的请求。核对前先暂停该频道的消费。
-若厂商确认成功，请根据真实消息 ID 补齐原事件的消息映射。只有厂商确认未送达时，
-才可移除对应的单条意图并重新消费。结果未知时保留意图，避免重发。请求跟踪号不能作为撤回目标。
+使用有权操作本桥数据库的本地账号执行以下查询。仍在发送的 `sending` 不可人工改写。若原进程中断，重启消费者后由它在尝试超时并经过缓冲期后将遗留记录隔离为 `unknown`，审计错误码为 `external_delivery_unknown`。核销前停止该库所有发送进程并核实平台侧证据。仅凭超时或记录年龄不能判定未送达。
+
+```sql
+SELECT protocol, instance_id, app_channel_id, event_id, attempt, disposition, receipt
+FROM unresolved_outbound_intents;
+```
+
+在对应桥程序使用原配置。以下两条命令按核对结果选一条。`--rejected` 确认平台拒绝并终止该次投递，不会重发。`--receipt` 使用真实消息 ID 恢复原发送者、Realm 与事件的映射，也可用于补齐 `unmapped` 或修复已有 `accepted` 回执的缺失映射。重复补写必须使用相同回执。核对尚无结论时保留记录。
+
+```sh
+arkret-bridge-slack -c config.yaml reconcile CHANNEL EVENT ATTEMPT --receipt MESSAGE_ID
+arkret-bridge-slack -c config.yaml reconcile CHANNEL EVENT ATTEMPT --rejected
+```
 
 ## 容器发布
 

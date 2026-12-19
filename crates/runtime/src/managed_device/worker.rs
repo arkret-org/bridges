@@ -272,16 +272,21 @@ impl WorkerLimits {
 }
 
 async fn drive_output(
+    acknowledged: &Notify,
     retained_delivery: bool,
     drain: impl Future<Output = Result<bool>>,
     flush: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     if retained_delivery {
-        drain.await?;
+        if drain.await? {
+            acknowledged.notify_one();
+        }
         flush.await
     } else {
         flush.await?;
-        drain.await?;
+        if drain.await? {
+            acknowledged.notify_one();
+        }
         Ok(())
     }
 }
@@ -295,11 +300,17 @@ fn spawn_worker(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let ready = Notify::new();
+        let acknowledged = Notify::new();
         let receive = async {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                interval.tick().await;
+                // A durable ACK frees the single delivery slot. Only idle
+                // polling and failed attempts need to wait for the next tick.
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = acknowledged.notified() => {},
+                }
                 if reader.client().check_context().is_err() {
                     break;
                 }
@@ -346,6 +357,7 @@ fn spawn_worker(
                             .delivery_has_retained_output(&device, &reader)
                             .await?;
                         drive_output(
+                            &acknowledged,
                             replay,
                             Box::pin(runtime.drain_content(&device, &reader, sink.as_ref())),
                             sink.flush(&device, &reader),
@@ -377,7 +389,9 @@ mod tests {
         for replay in [false, true] {
             let acknowledged = Cell::new(false);
             let flushed = Cell::new(false);
+            let ready = Notify::new();
             drive_output(
+                &ready,
                 replay,
                 async {
                     assert_eq!(flushed.get(), !replay);
@@ -393,6 +407,7 @@ mod tests {
             .await
             .unwrap();
             assert!(acknowledged.get() && flushed.get());
+            assert!(futures::poll!(Box::pin(ready.notified())).is_ready());
         }
     }
 

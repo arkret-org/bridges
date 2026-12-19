@@ -122,7 +122,10 @@ impl HttpInboundMediaFetcher {
             .map_err(|_| FetchFailure::retryable("media download request failed"))?;
         validate_media_url(response.url(), &reference.allowed_hosts)?;
         let status = response.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        if status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+        {
             return Err(FetchFailure::retryable(format!(
                 "media download returned retryable status {status}"
             )));
@@ -226,7 +229,7 @@ impl InboundMediaFetcher for HttpInboundMediaFetcher {
                 tokio::time::sleep(bridge_retry_delay(attempt)).await;
             }
         }
-        Err(BridgeError::App(
+        Err(BridgeError::Runtime(
             last_error.unwrap_or_else(|| "media download failed".to_owned()),
         ))
     }

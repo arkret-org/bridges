@@ -77,7 +77,7 @@ impl DatabaseManager {
             .runtime(deadpool::Runtime::Tokio1)
             .post_create(horme::pool::deadpool::Hook::async_fn(|conn: &mut AsyncDbConnection, _| Box::pin(async move {
                 #[cfg(feature = "sqlite")]
-                let sql = "PRAGMA busy_timeout = 5000;";
+                let sql = "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;";
                 #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
                 let sql = "SET statement_timeout = '30s'; SET lock_timeout = '5s'; SET idle_in_transaction_session_timeout = '60s';";
                 conn.batch_execute(sql).await.map_err(|error| {
@@ -325,39 +325,21 @@ impl ReplayGuardStore for DbReplayGuardStore {
 
             let mut conn = self.db.queries();
             let now = now_ts();
-            diesel::delete(
-                dsl::webhook_replay_guard
-                    .filter(dsl::replay_key.eq(key))
-                    .filter(dsl::expires_at.le(now)),
-            )
-            .execute(&mut conn)
-            .await?;
-            let inserted = diesel::insert_into(dsl::webhook_replay_guard)
-                .values((dsl::replay_key.eq(key), dsl::expires_at.eq(now + ttl_secs)))
-                .execute(&mut conn)
-                .await;
-            match inserted {
-                Ok(_) => Ok(ReplayGuardVerdict::Fresh),
-                // A concurrent writer (another replica) won the insert race, or the
-                // key is already present: either way this delivery is a replay.
-                Err(horme::Error::Query(diesel::result::Error::DatabaseError(
-                    diesel::result::DatabaseErrorKind::UniqueViolation,
-                    _,
-                ))) => Ok(ReplayGuardVerdict::Replay),
-                Err(err) => Err(err.into()),
-            }
-        })
-    }
-
-    fn forget(&self, key: &str) -> Result<()> {
-        self.db.block_on(async {
-            use schema::webhook_replay_guard::dsl;
-
-            let mut conn = self.db.queries();
-            diesel::delete(dsl::webhook_replay_guard.filter(dsl::replay_key.eq(key)))
-                .execute(&mut conn)
-                .await?;
-            Ok(())
+            let expires_at = now.saturating_add(ttl_secs);
+            let claim = diesel::insert_into(dsl::webhook_replay_guard)
+                .values((dsl::replay_key.eq(key), dsl::expires_at.eq(expires_at)))
+                .on_conflict(dsl::replay_key)
+                .do_update()
+                .set(dsl::expires_at.eq(expires_at));
+            let changed =
+                diesel::query_dsl::methods::FilterDsl::filter(claim, dsl::expires_at.le(now))
+                    .execute(&mut conn)
+                    .await?;
+            Ok(if changed == 1 {
+                ReplayGuardVerdict::Fresh
+            } else {
+                ReplayGuardVerdict::Replay
+            })
         })
     }
 }
@@ -400,22 +382,18 @@ impl TokenStore for DbTokenStore {
             use schema::token_cache::dsl;
 
             let mut conn = self.db.queries();
-            conn.transaction(async |conn| {
-                diesel::delete(dsl::token_cache.filter(dsl::cache_key.eq(key)))
-                    .execute(conn)
-                    .await?;
-                diesel::insert_into(dsl::token_cache)
-                    .values((
-                        dsl::cache_key.eq(key),
-                        dsl::token_value.eq(token),
-                        dsl::expires_at.eq(expires_at),
-                    ))
-                    .execute(conn)
-                    .await?;
-                Ok::<_, horme::Error>(())
-            })
-            .await
-            .map_err(Into::into)
+            diesel::insert_into(dsl::token_cache)
+                .values((
+                    dsl::cache_key.eq(key),
+                    dsl::token_value.eq(token),
+                    dsl::expires_at.eq(expires_at),
+                ))
+                .on_conflict(dsl::cache_key)
+                .do_update()
+                .set((dsl::token_value.eq(token), dsl::expires_at.eq(expires_at)))
+                .execute(&mut conn)
+                .await?;
+            Ok(())
         })
     }
 }
@@ -492,17 +470,6 @@ mod tests {
         assert!(!store.contains("k2").unwrap());
         assert_eq!(
             store.check_and_record("k2", 600).unwrap(),
-            ReplayGuardVerdict::Fresh
-        );
-        assert_eq!(
-            store.check_and_record("k3", 600).unwrap(),
-            ReplayGuardVerdict::Fresh
-        );
-        assert!(store.contains("k3").unwrap());
-        store.forget("k3").unwrap();
-        assert!(!store.contains("k3").unwrap());
-        assert_eq!(
-            store.check_and_record("k3", 600).unwrap(),
             ReplayGuardVerdict::Fresh
         );
     }

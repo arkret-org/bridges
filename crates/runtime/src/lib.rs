@@ -51,6 +51,7 @@ mod config;
 pub mod did_binding;
 mod error;
 mod file_authoring_store;
+mod installation_grant;
 pub mod logging;
 #[cfg(feature = "managed-authoring")]
 pub mod managed_actor_authoring;
@@ -217,3 +218,8 @@ where
         r = runner => r.map_err(|e| BridgeError::Runtime(e.to_string()))?,
     }
 }
+
+#[cfg(feature = "runtime")]
+mod vendor_http;
+#[cfg(feature = "runtime")]
+pub use vendor_http::VendorHttp;

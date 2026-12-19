@@ -102,7 +102,7 @@ impl MessageBridge for WhatsAppApp {
 
         let value = send_json_expect_status(
             ctx.http
-                .post(&url)
+                .post(&url)?
                 .bearer_auth(&self.access_token)
                 .json(&body),
             "WhatsApp send",
@@ -144,7 +144,7 @@ impl MessageBridge for WhatsAppApp {
             self.graph_api_version, self.phone_number_id
         );
         let result = send_json_expect_status(
-            ctx.http.post(url).bearer_auth(&self.access_token).json(
+            ctx.http.post(url)?.bearer_auth(&self.access_token).json(
                 &serde_json::json!({"messaging_product":"whatsapp","to":channel,
                     "type":"reaction","reaction":{"message_id":id,"emoji":emoji}}),
             ),
@@ -162,7 +162,7 @@ impl MessageBridge for WhatsAppApp {
                 "WhatsApp verify_token and app_secret are required".into(),
             ));
         }
-        let replay = ctx.replay_window(WHATSAPP_REPLAY_TTL);
+        let replay = ctx.replay_window(webhook::SIGNED_EVENT_REPLAY_TTL);
         Ok(Some(
             salvo::Router::with_path("webhooks/whatsapp")
                 .hoop(affix_state::inject(WhatsAppWebhookState {
@@ -175,14 +175,6 @@ impl MessageBridge for WhatsAppApp {
         ))
     }
 }
-
-/// In-handler bounded replay window for WhatsApp. The Meta signature
-/// (`HMAC-SHA256(app_secret, raw_body)`) covers the body but carries no
-/// timestamp/nonce, so a captured `(body, signature)` pair would otherwise
-/// verify forever; the bridge contract (G-4) mandates a bounded replay/dedupe
-/// guard keyed on the stable platform message id. The TTL covers Meta's
-/// redelivery window with margin.
-const WHATSAPP_REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
 struct WhatsAppWebhookState {
@@ -233,17 +225,20 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
                 .into_iter()
                 .flatten()
             {
+                if !message["timestamp"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(Duration::from_secs)
+                    .is_some_and(webhook::signed_event_is_fresh)
+                {
+                    tracing::warn!("Skipping WhatsApp event outside the signed time window");
+                    continue;
+                }
                 let from = webhook::string_at(message, "/from").unwrap_or_default();
                 let Some(message_id) = webhook::non_empty_string_at(message, "/id") else {
                     tracing::warn!("WhatsApp message missing id; skipping");
                     continue;
                 };
-                // Bounded replay/dedupe (BRG-SEC-001 / contract G-4): the Meta
-                // signature does not bind a timestamp, so a captured event would
-                // replay forever. Text submits use the shared dedupe helper;
-                // media keeps local handling because it resolves Graph media
-                // before Arkret submit.
-                let replay_key = format!("whatsapp:{message_id}");
 
                 if message["type"] == "reaction" {
                     if from.is_empty()
@@ -295,7 +290,6 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
                         state.ctx.clone(),
                         "whatsapp",
                         &state.replay,
-                        replay_key,
                         InboundAppMessage {
                             app_channel: from.clone(),
                             app_user: from,
@@ -309,39 +303,24 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
                 }
 
                 if let Some((media_id, mime, filename)) = whatsapp_media_ref(message) {
-                    match state.replay.check_and_record(replay_key.clone()).await {
-                        Ok(webhook::ReplayGuardVerdict::Fresh) => {}
-                        Ok(webhook::ReplayGuardVerdict::Replay) => {
-                            tracing::debug!(message_id = %message_id, "WhatsApp event replayed; skipping");
-                            continue;
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, "WhatsApp replay guard storage unavailable");
-                            retry = true;
-                            continue;
-                        }
-                    }
-                    match forward_whatsapp_media(
-                        state,
+                    retry |= webhook::submit_media_deduped(
+                        &state.ctx,
+                        "whatsapp",
+                        &state.replay,
+                        &from,
                         &from,
                         &message_id,
-                        &media_id,
-                        mime,
-                        filename,
+                        forward_whatsapp_media(
+                            state,
+                            &from,
+                            &message_id,
+                            &media_id,
+                            mime,
+                            filename,
+                        ),
                     )
                     .await
-                    {
-                        Ok(_) => {}
-                        // The shared media forwarder already ran the inbound
-                        // failure audit; only translate retriability here.
-                        Err(e) => {
-                            tracing::warn!(error = %e, "WhatsApp media bridging failed");
-                            if e.is_retriable() {
-                                state.replay.forget(replay_key).await;
-                                retry = true;
-                            }
-                        }
-                    }
+                        == webhook::SubmitResponseBody::Retry;
                 }
             }
         }
@@ -397,7 +376,7 @@ async fn forward_whatsapp_media(
         state.app.graph_api_version
     );
     let meta = match send_json_expect_status(
-        state.ctx.http.get(&meta_url).bearer_auth(token),
+        state.ctx.http.get(&meta_url)?.bearer_auth(token),
         "WhatsApp media lookup",
     )
     .await

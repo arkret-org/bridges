@@ -11,9 +11,9 @@ use std::time::Duration;
 use arkret_bridge_messaging::runtime::cache::TokenCache;
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
-    AppDeleteReason, AppMessageChange, AppMessageRef, InboundAppChange, InboundAppMessage,
-    MessageBridge, MessageContext, OutboundAppMessage, ReactionChange, ReactionEmoji,
-    SenderRenderStyle, VendorTokenCheck, fetch_vendor_token, send_json_expect_status, webhook,
+    AppMessageChange, AppMessageRef, InboundAppChange, InboundAppMessage, MessageBridge,
+    MessageContext, OutboundAppMessage, ReactionChange, ReactionEmoji, SenderRenderStyle,
+    VendorTokenCheck, fetch_vendor_token, send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
@@ -26,13 +26,15 @@ const TEAMS_TOKEN_FALLBACK: Duration = Duration::from_secs(3600);
 /// Microsoft Teams bridge adapter.
 pub struct TeamsApp {
     /// Bot Framework / AAD application (client) ID.
-    app_id: String,
+    pub(crate) app_id: String,
     /// Application secret (client secret).
-    app_password: String,
+    pub(crate) app_password: String,
     /// Bot Framework serviceUrl base address (used to assemble the outbound activities endpoint).
-    service_url: String,
+    pub(crate) service_url: String,
     inbound_jwt: Arc<webhook::JwtVerifier>,
     token_cache: TokenCache,
+    pub(crate) graph: crate::evidence::GraphConfig,
+    pub(crate) graph_cache: TokenCache,
 }
 
 impl TeamsApp {
@@ -42,6 +44,8 @@ impl TeamsApp {
         service_url: impl Into<String>,
         inbound_jwt: Arc<webhook::JwtVerifier>,
         token_cache: TokenCache,
+        graph: crate::evidence::GraphConfig,
+        graph_cache: TokenCache,
     ) -> Self {
         Self {
             app_id: app_id.into(),
@@ -49,14 +53,16 @@ impl TeamsApp {
             service_url: service_url.into(),
             inbound_jwt,
             token_cache,
+            graph,
+            graph_cache,
         }
     }
 
     /// Returns a Bot Framework access token, served from the cache until it
     /// nears the AAD-reported expiry, then re-fetched via client_credentials.
-    async fn access_token(&self, ctx: &MessageContext) -> Result<String> {
+    pub(crate) async fn access_token(&self, ctx: &MessageContext) -> Result<String> {
         self.token_cache
-            .get_or_try_refresh(|| {
+            .get_or_try_refresh(|| async {
                 // The Bot Framework botframework.com multi-tenant login endpoint.
                 const TOKEN_URL: &str =
                     "https://login.microsoftonline.com/botframework.com/oauth2/v2.0/token";
@@ -67,13 +73,14 @@ impl TeamsApp {
                     ("scope", "https://api.botframework.com/.default"),
                 ];
                 fetch_vendor_token(
-                    ctx.http.post(TOKEN_URL).form(&parameters),
+                    ctx.http.post(TOKEN_URL)?.form(&parameters),
                     "Teams token",
                     VendorTokenCheck::HttpStatus,
                     "/access_token",
                     "/expires_in",
                     TEAMS_TOKEN_FALLBACK,
                 )
+                .await
             })
             .await
     }
@@ -90,7 +97,10 @@ impl MessageBridge for TeamsApp {
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let token = self.access_token(&ctx).await?;
+        let token = self
+            .access_token(&ctx)
+            .await
+            .map_err(BridgeError::before_send)?;
 
         // app_channel is treated as the Bot Framework conversationId.
         // activities endpoint: {serviceUrl}/v3/conversations/{conversationId}/activities
@@ -103,7 +113,7 @@ impl MessageBridge for TeamsApp {
         });
 
         let out = send_json_expect_status(
-            ctx.http.post(url).bearer_auth(&token).json(&activity),
+            ctx.http.post(url)?.bearer_auth(&token).json(&activity),
             "Teams send",
         )
         .await?;
@@ -123,7 +133,7 @@ impl MessageBridge for TeamsApp {
         let url = teams_activity_url(&self.service_url, &msg.app_channel, Some(app_message_id))?;
         let token = self.access_token(&ctx).await?;
         send_json_expect_status(
-            ctx.http.put(url).bearer_auth(token).json(&json!({
+            ctx.http.put(url)?.bearer_auth(token).json(&json!({
                 "type":"message", "id":app_message_id,
                 "text":msg.rendered_body(SenderRenderStyle::MarkdownBold),
             })),
@@ -154,9 +164,9 @@ impl MessageBridge for TeamsApp {
             .extend(["reactions", *kind]);
         let token = self.access_token(&ctx).await?;
         let request = if add {
-            ctx.http.put(url)
+            ctx.http.put(url)?
         } else {
-            ctx.http.delete(url)
+            ctx.http.delete(url)?
         };
         let response = request.bearer_auth(token).send().await.map_err(|error| {
             let detail = format!("Teams reaction failed: {}", error.without_url());
@@ -186,7 +196,7 @@ impl MessageBridge for TeamsApp {
         let url = teams_activity_url(&self.service_url, app_channel, Some(app_message_id))?;
         let response = ctx
             .http
-            .delete(url)
+            .delete(url)?
             .bearer_auth(token)
             .send()
             .await
@@ -215,7 +225,7 @@ impl MessageBridge for TeamsApp {
         let replay = ctx.replay_window(TEAMS_REPLAY_TTL);
         let state = TeamsWebhookState {
             ctx,
-            inbound_jwt: self.inbound_jwt.clone(),
+            app: self,
             replay,
         };
         Ok(Some(
@@ -236,7 +246,7 @@ const TEAMS_REPLAY_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 #[derive(Clone)]
 struct TeamsWebhookState {
     ctx: Arc<MessageContext>,
-    inbound_jwt: Arc<webhook::JwtVerifier>,
+    app: Arc<TeamsApp>,
     /// Durable replay guard keyed on the activity id; a captured, validly
     /// authenticated delivery is accepted at most once inside the window.
     replay: Arc<webhook::ReplayWindow>,
@@ -249,13 +259,18 @@ async fn teams_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response
     };
     let authorization = req.header::<String>("authorization");
     let claims = match state
+        .app
         .inbound_jwt
-        .verify_authorization(authorization.as_deref())
+        .verify_for_channel(authorization.as_deref(), Some("msteams"))
         .await
     {
         Ok(claims) => claims,
         Err(error) => {
-            webhook::unauthorized(res, format!("Teams JWT rejected: {error}"));
+            if error == "JWT channel not endorsed" {
+                res.status_code(StatusCode::FORBIDDEN);
+                return;
+            }
+            webhook::unauthorized(res, "Teams JWT rejected");
             return;
         }
     };
@@ -280,6 +295,25 @@ async fn teams_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response
         );
         return;
     }
+    if !matches!(
+        body["type"].as_str(),
+        Some("message" | "messageUpdate" | "messageReaction")
+    ) {
+        // A tombstone cannot establish who deleted a message.
+        webhook::ok_json(res, json!({"ok":true}));
+        return;
+    }
+    let body = match state.app.verified_activity(&state.ctx, body).await {
+        Ok(body) => body,
+        Err(error) if error.is_retriable() => {
+            webhook::submission_retry(res);
+            return;
+        }
+        Err(_) => {
+            webhook::unauthorized(res, "Teams activity could not be corroborated");
+            return;
+        }
+    };
     match teams_inbound_changes(&body) {
         Err(message) => {
             webhook::bad_request(res, message);
@@ -309,12 +343,21 @@ async fn teams_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response
         Ok(Some(inbound)) => inbound,
         Ok(None) => {
             if let Some((channel, user, message_id, media_kind)) = teams_unsupported_media(&body) {
-                state
-                    .ctx
-                    .report_unsupported_inbound_media(
-                        "teams", channel, user, message_id, media_kind,
-                    )
-                    .await;
+                if webhook::unsupported_media_deduped(
+                    &state.ctx,
+                    &state.replay,
+                    "teams",
+                    channel,
+                    user,
+                    message_id,
+                    media_kind,
+                )
+                .await
+                    == webhook::SubmitResponseBody::Retry
+                {
+                    webhook::submission_retry(res);
+                    return;
+                }
             }
             webhook::ok_json(res, json!({ "ok": true }));
             return;
@@ -327,15 +370,7 @@ async fn teams_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response
     // Replay/dedupe on the stable activity id (contract G-4): the JWT does not
     // bind the body, so a captured request replays verbatim inside the token
     // lifetime without this guard.
-    let replay_key = format!("teams:{}", inbound.app_message_id);
-    let outcome = webhook::submit_deduped(
-        state.ctx.clone(),
-        "teams",
-        &state.replay,
-        replay_key,
-        inbound,
-    )
-    .await;
+    let outcome = webhook::submit_deduped(state.ctx.clone(), "teams", &state.replay, inbound).await;
     webhook::respond_submit(res, outcome);
 }
 
@@ -363,7 +398,7 @@ fn teams_activity_url(
 }
 
 // Connector reaction identifiers are vendor codes, not Unicode shortcodes.
-const TEAMS_REACTIONS: &[(&str, &str)] = &[
+pub(crate) const TEAMS_REACTIONS: &[(&str, &str)] = &[
     ("like", "👍"),
     ("heart", "❤️"),
     ("laugh", "😆"),
@@ -385,10 +420,9 @@ fn teams_inbound_changes(body: &Value) -> std::result::Result<Option<TeamsChange
     match kind {
         "messageUpdate"
             if webhook::str_at(body, "/channelData/eventType") == Some("editMessage") => {}
-        "messageDelete" | "messageReaction" => {}
+        "messageReaction" => {}
         _ => return Ok(None),
     }
-    let id = webhook::non_empty_string_at(body, "/id").ok_or("Teams activity id missing")?;
     let channel = webhook::non_empty_string_at(body, "/conversation/id")
         .ok_or("Teams conversation id missing")?;
     let actor =
@@ -417,28 +451,31 @@ fn teams_inbound_changes(body: &Value) -> std::result::Result<Option<TeamsChange
                     ReactionChange::Remove(emoji)
                 };
                 changes.push((
-                    id.clone(),
+                    format!(
+                        "{}:{}:{}",
+                        field,
+                        code,
+                        webhook::non_empty_string_at(item, "/graphVersion")
+                            .ok_or("Teams verified reaction version missing")?
+                    ),
                     InboundAppChange {
                         app_channel: channel.clone(),
                         app_user: actor.clone(),
                         app_message_id: target.clone(),
-                        source_event_id: Some(id.clone()),
+                        source_event_id: None,
                         change: AppMessageChange::Reaction(reaction),
                     },
                 ));
             }
         }
     } else {
-        // Edit and delete carry the *original* message id. replyToId may name a thread parent.
+        let id = webhook::non_empty_string_at(body, "/id").ok_or("Teams activity id missing")?;
+        // Edits carry the original message id and the verified Graph edit time.
         let timestamp = webhook::non_empty_string_at(body, "/timestamp")
             .ok_or("Teams change timestamp missing")?;
-        let change = if kind == "messageUpdate" {
-            AppMessageChange::Revise(
-                webhook::non_empty_string_at(body, "/text").ok_or("Teams edit text missing")?,
-            )
-        } else {
-            AppMessageChange::Redact(AppDeleteReason::AppRecall)
-        };
+        let change = AppMessageChange::Revise(
+            webhook::non_empty_string_at(body, "/text").ok_or("Teams edit text missing")?,
+        );
         changes.push((
             format!("{kind}:{id}:{timestamp}"),
             InboundAppChange {
@@ -529,17 +566,9 @@ mod tests {
         let edit = teams_inbound_changes(&body).unwrap().unwrap().remove(0).1;
         assert_eq!(edit.app_message_id, "activity-id");
         assert_eq!(edit.change, AppMessageChange::Revise("edited".into()));
-        body["type"] = "messageDelete".into();
-        body["channelData"]["eventType"] = "softDeleteMessage".into();
-        let delete = teams_inbound_changes(&body).unwrap().unwrap().remove(0).1;
-        assert_eq!(delete.app_message_id, "activity-id");
-        assert_eq!(
-            delete.change,
-            AppMessageChange::Redact(AppDeleteReason::AppRecall)
-        );
         body["type"] = "messageReaction".into();
-        body["reactionsRemoved"] = json!([{"type":"like"}]);
-        body["reactionsAdded"] = json!([{"type":"heart"}]);
+        body["reactionsRemoved"] = json!([{"type":"like","graphVersion":"2026-01-01T00:00:01Z"}]);
+        body["reactionsAdded"] = json!([{"type":"heart","graphVersion":"2026-01-01T00:00:02Z"}]);
         let changes = teams_inbound_changes(&body).unwrap().unwrap();
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].1.app_message_id, "parent");

@@ -1000,6 +1000,73 @@ impl ArkretEdge {
         }
     }
 
+    /// Only the governing Station can confirm installation liveness and
+    /// revocation at commit time. Select an effective, precisely bound Service
+    /// grant before authoring. Never infer authority from a Device or Ghost.
+    async fn audit_grant(&self, realm: &RealmId) -> Result<arkret::GrantId> {
+        use arkret_models_kernel::governance::grant_constraint::{
+            CapabilityGrant, CapabilitySubject, GrantConstraintEffect, GrantConstraintKind,
+            GrantConstraintSubkind,
+        };
+        const ACTION: &str = "ak.applet.bridge_error";
+        let route = self.realm_route(realm).await?;
+        let actor = ActorId::service(self.service_actor_id.clone());
+        let scope = ScopeRef::realm(realm.clone());
+        let snapshot = route
+            .client
+            .effective_grants(realm, &actor)
+            .await
+            .map_err(|error| match error {
+                arkret::http_client::Error::Api {
+                    status: 403 | 404, ..
+                } => BridgeError::AuditUnauthorized,
+                other => BridgeError::from(other),
+            })?;
+        let audit_epoch = |grant: &CapabilityGrant| {
+            if grant.realm_id.as_ref() != Some(realm)
+                || !matches!(&grant.subject, CapabilitySubject::Actor(subject) if subject == &actor)
+                || !grant.actions.iter().any(|a| a == ACTION)
+                || !matches!(grant.resources.as_slice(), [resource] if resource.is_exact_scope(&scope))
+            {
+                return None;
+            }
+            let mut authorities = grant
+                .constraints
+                .iter()
+                .filter(|c| c.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority));
+            let binding = authorities.next()?;
+            let epoch = binding.registration_epoch.clone()?;
+            (authorities.next().is_none()
+                && binding.constraint_kind == GrantConstraintKind::AuthorityControl
+                && binding.effect == GrantConstraintEffect::Allow
+                && binding.applet_id.as_ref() == Some(&self.applet_id)
+                && binding.executed_by.as_ref() == Some(&actor)
+                && binding.validate_identifiers().is_ok()
+                && (binding.applies_to_actions.is_empty()
+                    || binding.applies_to_actions.iter().any(|a| a == ACTION)))
+            .then_some(epoch)
+        };
+        let mut candidates: Vec<_> = snapshot
+            .grants
+            .into_iter()
+            .filter_map(|row| {
+                let epoch = audit_epoch(&row.grant)?;
+                Some((row.grant.id, epoch))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id, epoch) in candidates {
+            match crate::installation_grant::verified_source_grant(self, &route, &scope, &id, None)
+                .await
+            {
+                Ok(current) if audit_epoch(&current) == Some(epoch) => return Ok(id),
+                Ok(_) | Err(BridgeError::App(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(BridgeError::AuditUnauthorized)
+    }
+
     /// Emit a `ak.applet.bridge_error` Event so a bridging failure is durable
     /// and auditable rather than silently dropped (applet-integration §14/§16;
     /// Event Draft [`arkret_event_draft::AppletBridgeErrorBuilder`]). The builder is filled with
@@ -1016,16 +1083,15 @@ impl ArkretEdge {
         // write Event MUST carry the top-level `applet_id`; the builder only
         // binds it inside the content, so it rides the intent and the one
         // derived identity covers it.
+        let grant = self.audit_grant(realm_id).await?;
         let intent = builder
             .build(arkret_canonical::Timestamp::now())?
-            .with_applet_id(self.applet_id.clone());
-        let failed = intent
-            .payload()
-            .get("failed_transaction_ref")
-            .ok_or_else(|| {
-                BridgeError::App("bridge error lacks upstream transaction identity".into())
-            })?;
-        let operation_id = serde_json::to_string(&("bridge_error", failed))?;
+            .with_applet_id(self.applet_id.clone())
+            .with_authorization_ref(grant.clone().into());
+        // A transient failure and a terminal outcome for one upstream event
+        // are distinct audits. A transport retry of either is the same write.
+        let operation_id =
+            arkret::canonical::canonical_sha256(&("bridge_error", grant, intent.payload()))?;
         let event = self
             .author_and_sign(realm_id, &operation_id, intent)
             .await?;

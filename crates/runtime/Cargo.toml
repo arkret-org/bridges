@@ -31,7 +31,7 @@ db       = ["dep:diesel", "dep:diesel_migrations", "dep:horme", "dep:diesel-asyn
 sqlite   = ["db", "diesel/sqlite", "horme/sqlite", "dep:libsqlite3-sys"]
 postgres = ["arkret-canonical/postgres", "db", "diesel/postgres", "horme/postgres"]
 web      = ["dep:metrics", "dep:metrics-exporter-prometheus", "dep:salvo"]
-runtime  = ["db", "web"]
+runtime  = ["db", "web", "dep:arkret-egress-reqwest"]
 
 [dependencies]
 emojis = { version = "0.9", optional = true }
@@ -67,6 +67,7 @@ libsqlite3-sys = { workspace = true, features = ["bundled"], optional = true }
 metrics = { workspace = true, optional = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 parking_lot = { workspace = true }
+arkret-egress-reqwest = { workspace = true, optional = true }
 reqwest = { workspace = true }
 redb = "4.2.0"
 rustls = { workspace = true }

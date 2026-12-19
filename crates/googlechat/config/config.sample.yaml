@@ -67,4 +67,4 @@ app:
   inbound_jwt:
     issuer: "chat@system.gserviceaccount.com"
     audience: "CHANGE_ME_GOOGLE_CLOUD_PROJECT_NUMBER"
-    jwks_url: "https://www.googleapis.com/oauth2/v3/certs"
+    jwks_url: "https://www.googleapis.com/service_accounts/v1/jwk/chat@system.gserviceaccount.com"

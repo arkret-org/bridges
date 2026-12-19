@@ -70,9 +70,9 @@ impl FeishuApp {
     /// vendor-reported expiry, then re-fetched via app_id/app_secret.
     async fn access_token(&self, ctx: &Arc<MessageContext>) -> Result<String> {
         self.token_cache
-            .get_or_try_refresh(|| {
+            .get_or_try_refresh(|| async {
                 let url = format!("{FEISHU_BASE}/auth/v3/tenant_access_token/internal");
-                let request = ctx.http.post(&url).json(&json!({
+                let request = ctx.http.post(&url)?.json(&json!({
                     "app_id": self.app_id,
                     "app_secret": self.app_secret,
                 }));
@@ -84,6 +84,7 @@ impl FeishuApp {
                     "/expire",
                     FEISHU_TOKEN_FALLBACK,
                 )
+                .await
             })
             .await
     }
@@ -100,7 +101,10 @@ impl MessageBridge for FeishuApp {
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let token = self.access_token(&ctx).await?;
+        let token = self
+            .access_token(&ctx)
+            .await
+            .map_err(BridgeError::before_send)?;
 
         // app_channel can be plain chat_id or prefixed as `open_id/<id>`,
         // `user_id/<id>`, `union_id/<id>`, or `chat_id/<id>`.
@@ -110,8 +114,9 @@ impl MessageBridge for FeishuApp {
         // For Feishu text messages, content is a "JSON string".
         let content = json!({ "text": text }).to_string();
 
-        let request = ctx.http.post(&url).bearer_auth(&token).json(&json!({
+        let request = ctx.http.post(&url)?.bearer_auth(&token).json(&json!({
             "receive_id": receive_id,
+            "uuid": msg.retry_uuid(&ctx),
             "msg_type": "text",
             "content": content,
         }));
@@ -142,7 +147,7 @@ impl MessageBridge for FeishuApp {
         let token = self.access_token(&ctx).await?;
         let text = msg.rendered_body(SenderRenderStyle::Plain);
         send_json_expect(
-            ctx.http.put(url).bearer_auth(token).json(&json!({
+            ctx.http.put(url)?.bearer_auth(token).json(&json!({
                 "msg_type":"text","content":json!({"text":text}).to_string()
             })),
             "Feishu edit",
@@ -161,7 +166,7 @@ impl MessageBridge for FeishuApp {
         let url = feishu_message_url(app_message_id)?;
         let token = self.access_token(&ctx).await?;
         send_json_expect(
-            ctx.http.delete(url).bearer_auth(token),
+            ctx.http.delete(url)?.bearer_auth(token),
             "Feishu recall",
             feishu_code_ok,
         )
@@ -189,7 +194,7 @@ impl MessageBridge for FeishuApp {
         if add {
             send_json_expect(
                 ctx.http
-                    .post(url)
+                    .post(url)?
                     .bearer_auth(token)
                     .json(&json!({"reaction_type":{"emoji_type":kind}})),
                 "Feishu add reaction",
@@ -205,7 +210,7 @@ impl MessageBridge for FeishuApp {
         loop {
             let mut request = ctx
                 .http
-                .get(&url)
+                .get(&url)?
                 .bearer_auth(&token)
                 .query(&[("reaction_type", kind)]);
             if let Some(next) = &cursor {
@@ -214,7 +219,7 @@ impl MessageBridge for FeishuApp {
             let page = send_json_expect(request, "Feishu list reactions", feishu_code_ok).await?;
             if let Some(id) = own_reaction_id(&page, &self.app_id, kind)? {
                 send_json_expect(
-                    ctx.http.delete(format!("{url}/{id}")).bearer_auth(&token),
+                    ctx.http.delete(format!("{url}/{id}"))?.bearer_auth(&token),
                     "Feishu remove reaction",
                     feishu_code_ok,
                 )
@@ -265,7 +270,7 @@ impl MessageBridge for FeishuApp {
         let verification_token = self.verification_token.clone();
         // Derive the AES-256 key once: key = SHA256(encrypt_key).
         let encrypt_aes_key = webhook::sha256_bytes(encrypt_key.as_bytes());
-        let replay = ctx.replay_window(2 * FEISHU_DELIVERY_MAX_SKEW);
+        let replay = ctx.replay_window(2 * FEISHU_DELIVERY_MAX_SKEW + Duration::from_secs(2));
         Ok(Some(
             salvo::Router::with_path("webhooks/feishu")
                 .hoop(affix_state::inject(FeishuWebhookState {
@@ -354,11 +359,11 @@ struct FeishuWebhookState {
     /// Event-subscription Verification Token (constant-time compared).
     verification_token: String,
     /// Raw Encrypt Key, used for the mandatory `X-Lark-Signature`
-    /// `sha256(timestamp+nonce+encrypt_key+body)` header check on every delivery.
+    /// `sha256(timestamp+nonce+encrypt_key+body)` header check on every business delivery.
     encrypt_key: String,
     /// AES-256 key (`SHA256(encrypt_key)`) for decrypting the callback body.
     encrypt_aes_key: [u8; 32],
-    /// Bounded replay guard keyed on `timestamp:nonce:signature`; a captured
+    /// Bounded replay guard keyed on the authenticated message identity; a captured
     /// (and validly signed) delivery cannot be accepted twice inside the window.
     replay: Arc<webhook::ReplayWindow>,
 }
@@ -386,6 +391,26 @@ fn feishu_decrypt(aes_key: &[u8; 32], encrypt_b64: &str) -> Option<Value> {
     serde_json::from_slice::<Value>(&plain).ok()
 }
 
+fn authenticated_callback(state: &FeishuWebhookState, raw: &[u8]) -> Option<Value> {
+    let envelope: Value = serde_json::from_slice(raw).ok()?;
+    let body = feishu_decrypt(&state.encrypt_aes_key, envelope.get("encrypt")?.as_str()?)?;
+    webhook::constant_time_eq(
+        feishu_callback_token(&body).as_bytes(),
+        state.verification_token.as_bytes(),
+    )
+    .then_some(body)
+}
+
+fn url_challenge(body: &Value) -> Option<&str> {
+    if body["type"] != "url_verification"
+        || body.get("header").is_some()
+        || body.get("event").is_some()
+    {
+        return None;
+    }
+    body["challenge"].as_str().filter(|s| !s.is_empty())
+}
+
 #[handler]
 async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let Some(state) = webhook::require_state::<FeishuWebhookState>(depot, res) else {
@@ -402,10 +427,18 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         return;
     };
 
-    // Fail closed on EVERY delivery: a valid `X-Lark-Signature` over
-    // `timestamp || nonce || encrypt_key || raw_body` is mandatory. Missing,
-    // malformed, or mismatched signatures are rejected before any parsing so a
-    // forged or tampered request never reaches the message pipeline.
+    // Initial URL verification can omit the signature. This branch has
+    // no route to event processing, nor does it consume any delivery ID.
+    if !req.headers().contains_key("x-lark-signature") {
+        if let Some(body) = authenticated_callback(state, &raw)
+            && let Some(challenge) = url_challenge(&body)
+        {
+            webhook::ok_json(res, json!({"challenge":challenge}));
+        } else {
+            webhook::unauthorized(res, "Invalid Feishu verification request");
+        }
+        return;
+    }
     let Some(signature) = req
         .header::<String>("x-lark-signature")
         .filter(|s| !s.trim().is_empty())
@@ -443,48 +476,14 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         webhook::unauthorized(res, "Feishu X-Lark-Signature mismatch");
         return;
     }
-    // Replay guard: a validly signed delivery is accepted at most once inside the
-    // freshness window. Keyed on the signature (which covers timestamp+nonce+body)
-    // so two distinct deliveries are never conflated.
-    let replay_key = format!("{timestamp}:{nonce}:{signature}");
-    match state.replay.check_and_record(replay_key.clone()).await {
-        Ok(webhook::ReplayGuardVerdict::Fresh) => {}
-        Ok(webhook::ReplayGuardVerdict::Replay) => {
-            webhook::unauthorized(res, "Feishu delivery replayed");
-            return;
-        }
-        Err(error) => {
-            webhook::replay_guard_unavailable(res, &error);
-            return;
-        }
-    }
-
-    let Ok(envelope) = serde_json::from_slice::<Value>(&raw) else {
-        webhook::bad_request(res, "invalid Feishu webhook JSON body");
+    let Some(body) = authenticated_callback(state, &raw) else {
+        webhook::unauthorized(res, "Invalid Feishu callback");
         return;
     };
-    // Encrypted mode is mandatory: the body MUST be an `{"encrypt": "..."}`
-    // envelope decryptable under `SHA256(encrypt_key)` (fail closed otherwise).
-    let Some(encrypt_b64) = envelope.get("encrypt").and_then(Value::as_str) else {
-        webhook::unauthorized(res, "Feishu encrypted mode requires an encrypted body");
-        return;
-    };
-    let Some(body) = feishu_decrypt(&state.encrypt_aes_key, encrypt_b64) else {
-        webhook::unauthorized(res, "Feishu callback decryption failed");
-        return;
-    };
-
-    // Authenticate the (now plaintext) callback by its Verification Token.
-    let provided = feishu_callback_token(&body);
-    if !webhook::constant_time_eq(provided.as_bytes(), state.verification_token.as_bytes()) {
-        webhook::unauthorized(res, "Feishu verification token mismatch");
+    if let Some(challenge) = url_challenge(&body) {
+        webhook::ok_json(res, json!({"challenge":challenge}));
         return;
     }
-    if let Some(challenge) = body.get("challenge").and_then(Value::as_str) {
-        webhook::ok_json(res, json!({ "challenge": challenge }));
-        return;
-    }
-
     let event = body.get("event").unwrap_or(&body);
     if let Some(kind @ ("im.message.reaction.created_v1" | "im.message.reaction.deleted_v1")) =
         webhook::str_at(&body, "/header/event_type")
@@ -513,7 +512,6 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 return;
             }
             Err(_) => {
-                state.replay.forget(replay_key).await;
                 webhook::submission_retry(res);
                 return;
             }
@@ -528,9 +526,6 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         let outcome =
             webhook::submit_change_deduped(&state.ctx, "feishu", &state.replay, &delivery, change)
                 .await;
-        if outcome == webhook::SubmitResponseBody::Retry {
-            state.replay.forget(replay_key).await;
-        }
         webhook::respond_submit(res, outcome);
         return;
     }
@@ -556,18 +551,30 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
     };
     let message_type = webhook::str_at(event, "/message/message_type").unwrap_or_default();
     if message_type != "text" {
-        state
-            .ctx
-            .report_unsupported_inbound_media("feishu", channel, user, message_id, message_type)
-            .await;
+        if webhook::unsupported_media_deduped(
+            &state.ctx,
+            &state.replay,
+            "feishu",
+            channel,
+            user,
+            message_id,
+            message_type,
+        )
+        .await
+            == webhook::SubmitResponseBody::Retry
+        {
+            webhook::submission_retry(res);
+            return;
+        }
         webhook::ok_json(res, json!({ "ok": true }));
         return;
     }
     let content_raw = webhook::str_at(event, "/message/content").unwrap_or_default();
     let text = webhook::body_text_from_json_string(content_raw, "text");
-    let outcome = webhook::submit(
+    let outcome = webhook::submit_deduped(
         state.ctx.clone(),
         "feishu",
+        &state.replay,
         InboundAppMessage {
             app_channel: channel,
             app_user: user,
@@ -576,9 +583,6 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         },
     )
     .await;
-    if outcome == webhook::SubmitResponseBody::Retry {
-        state.replay.forget(replay_key).await;
-    }
     webhook::respond_submit(res, outcome);
 }
 
@@ -634,10 +638,7 @@ mod tests {
         let envelope = encrypt(encrypt_key, plaintext);
 
         let decrypted = feishu_decrypt(&aes_key, &envelope).expect("decrypt");
-        assert_eq!(
-            decrypted.get("challenge").and_then(Value::as_str),
-            Some("abc")
-        );
+        assert_eq!(url_challenge(&decrypted), Some("abc"));
         assert_eq!(
             decrypted.get("token").and_then(Value::as_str),
             Some("verif")
@@ -715,48 +716,5 @@ mod tests {
         // Non-numeric / empty timestamps fail closed.
         assert!(!webhook::unix_timestamp_is_fresh("not-a-number", skew));
         assert!(!webhook::unix_timestamp_is_fresh("", skew));
-    }
-
-    #[tokio::test]
-    async fn replay_guard_rejects_second_identical_delivery() {
-        use arkret_bridge_messaging::runtime::db::{
-            DatabaseManager, DbReplayGuardStore, MIGRATIONS,
-        };
-
-        // The handler keys the replay guard on `timestamp:nonce:signature`. A
-        // captured (validly signed) delivery must be accepted at most once.
-        #[cfg(feature = "sqlite")]
-        let database_url = "sqlite://:memory:".to_owned();
-        #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
-        let database_url =
-            std::env::var("BRIDGES_TEST_DATABASE_URL").expect("isolated test database required");
-        let db = Arc::new(
-            DatabaseManager::connect(&arkret_bridge_messaging::runtime::DatabaseConfig {
-                url: database_url,
-                pool_size: 1,
-            })
-            .unwrap(),
-        );
-        db.run_migrations(MIGRATIONS).unwrap();
-        let window = webhook::ReplayWindow::new(
-            Arc::new(DbReplayGuardStore::new(db)),
-            Duration::from_secs(300),
-        );
-        let key = format!(
-            "1700000000:nonce-xyz-{}-{}:deadbeef",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        assert_eq!(
-            window.check_and_record(key.as_str()).await.unwrap(),
-            webhook::ReplayGuardVerdict::Fresh
-        );
-        assert_eq!(
-            window.check_and_record(key.as_str()).await.unwrap(),
-            webhook::ReplayGuardVerdict::Replay
-        );
     }
 }

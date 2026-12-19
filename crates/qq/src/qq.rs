@@ -1,8 +1,8 @@
-//! QQ adapter (OneBot HTTP API / QQ official bot, pure reqwest).
+//! QQ adapter (OneBot v11 HTTP API, pure reqwest).
 //!
 //! - Inbound (QQ -> arkret): OneBot HTTP reports are accepted at `/webhooks/qq`.
-//! - Outbound (arkret → QQ): [`MessageBridge::send_to_app`] uses `ctx.http` to POST to OneBot
-//!   `send_msg` (or the official `/channels/{id}/messages`).
+//! - Outbound (arkret → QQ): [`MessageBridge::send_to_app`] uses the origin-bound gateway to POST to OneBot
+//!   `send_msg`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 pub struct QqApp {
     /// OneBot HTTP API base, e.g. `http://127.0.0.1:5700`.
     onebot_url: String,
+    http: arkret_bridge_messaging::runtime::VendorHttp,
     /// OneBot `access_token` (optional, used as Bearer auth).
     access_token: Option<String>,
     /// OneBot HTTP POST signing secret. Inbound events carry
@@ -33,12 +34,14 @@ impl QqApp {
         onebot_url: impl Into<String>,
         access_token: Option<String>,
         signing_secret: impl Into<String>,
-    ) -> Self {
-        Self {
-            onebot_url: onebot_url.into(),
+    ) -> Result<Self> {
+        let onebot_url = onebot_url.into();
+        Ok(Self {
+            http: arkret_bridge_messaging::runtime::VendorHttp::gateway(&onebot_url)?,
+            onebot_url,
             access_token,
             signing_secret: signing_secret.into(),
-        }
+        })
     }
 }
 
@@ -50,7 +53,7 @@ impl MessageBridge for QqApp {
 
     async fn send_to_app(
         &self,
-        ctx: Arc<MessageContext>,
+        _ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
         let target = qq_target_from_app_channel(&msg.app_channel)?;
@@ -62,15 +65,17 @@ impl MessageBridge for QqApp {
                 "message_type": "group",
                 "group_id": group_id,
                 "message": body,
+                "auto_escape": true,
             }),
             QqTarget::Private(user_id) => json!({
                 "message_type": "private",
                 "user_id": user_id,
                 "message": body,
+                "auto_escape": true,
             }),
         };
 
-        let mut req = ctx.http.post(&url).json(&payload);
+        let mut req = self.http.post(&url)?.json(&payload);
         if let Some(token) = &self.access_token {
             req = req.bearer_auth(token);
         }
@@ -88,7 +93,12 @@ impl MessageBridge for QqApp {
         })
     }
 
-    async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
+    async fn redact_in_app(
+        &self,
+        _ctx: Arc<MessageContext>,
+        channel: &str,
+        id: &str,
+    ) -> Result<()> {
         qq_target_from_app_channel(channel)?;
         let message_id = id
             .parse::<i32>()
@@ -98,7 +108,7 @@ impl MessageBridge for QqApp {
                 BridgeError::App("OneBot requires a signed integer message ID".into())
             })?;
         let url = format!("{}/delete_msg", self.onebot_url.trim_end_matches('/'));
-        let mut request = ctx.http.post(url).json(&json!({"message_id":message_id}));
+        let mut request = self.http.post(url)?.json(&json!({"message_id":message_id}));
         if let Some(token) = &self.access_token {
             request = request.bearer_auth(token);
         }
@@ -111,7 +121,7 @@ impl MessageBridge for QqApp {
         if signing_secret.trim().is_empty() {
             return Err(BridgeError::Config("QQ signing_secret is required".into()));
         }
-        let replay = ctx.replay_window(QQ_REPLAY_TTL);
+        let replay = ctx.replay_window(webhook::SIGNED_EVENT_REPLAY_TTL);
         Ok(Some(
             salvo::Router::with_path("webhooks/qq")
                 .hoop(affix_state::inject(QqWebhookState {
@@ -123,13 +133,6 @@ impl MessageBridge for QqApp {
         ))
     }
 }
-
-/// In-handler bounded replay window for QQ (OneBot). The OneBot signature
-/// (`HMAC-SHA1(signing_secret, raw_body)`) covers the body but carries no
-/// timestamp/nonce, so a captured `(body, signature)` pair would otherwise
-/// verify forever; the bridge contract (G-4) mandates a bounded replay/dedupe
-/// guard keyed on the stable platform message id.
-const QQ_REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QqTarget {
@@ -194,6 +197,14 @@ async fn qq_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
             return;
         }
     };
+    if !body["time"]
+        .as_u64()
+        .map(Duration::from_secs)
+        .is_some_and(webhook::signed_event_is_fresh)
+    {
+        webhook::unauthorized(res, "Invalid OneBot event time");
+        return;
+    }
     if body["post_type"] == "notice"
         && matches!(
             body["notice_type"].as_str(),
@@ -241,17 +252,6 @@ async fn qq_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         webhook::ok_json(res, json!({ "ok": true }));
         return;
     }
-    let text = webhook::first_string_at(&body, &["/raw_message", "/message"]).unwrap_or_default();
-    if text.is_empty() {
-        if let Some((channel, user, message_id, media_kind)) = qq_unsupported_media(&body) {
-            state
-                .ctx
-                .report_unsupported_inbound_media("qq", channel, user, message_id, media_kind)
-                .await;
-        }
-        webhook::ok_json(res, json!({ "ok": true }));
-        return;
-    }
     let Some((channel, user)) = qq_channel_and_user(&body) else {
         webhook::bad_request(res, "QQ user_id or group_id missing or malformed");
         return;
@@ -260,14 +260,31 @@ async fn qq_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         webhook::bad_request(res, "QQ message_id missing");
         return;
     };
-    // Bounded replay/dedupe (BRG-SEC-001 / contract G-4): the OneBot signature
-    // does not bind a timestamp, so a captured event would replay forever.
-    let replay_key = format!("qq:{message_id}");
+    let text = match qq_text(&body) {
+        Ok(text) if !text.is_empty() => text,
+        Ok(_) => {
+            webhook::bad_request(res, "QQ empty message");
+            return;
+        }
+        Err(kind) => {
+            let result = webhook::unsupported_media_deduped(
+                &state.ctx,
+                &state.replay,
+                "qq",
+                channel,
+                user,
+                message_id,
+                kind,
+            )
+            .await;
+            webhook::respond_submit(res, result);
+            return;
+        }
+    };
     let outcome = webhook::submit_deduped(
         state.ctx.clone(),
         "qq",
         &state.replay,
-        replay_key,
         InboundAppMessage {
             app_channel: channel,
             app_user: user,
@@ -292,16 +309,42 @@ fn qq_channel_and_user(body: &Value) -> Option<(String, String)> {
     Some((channel, user))
 }
 
-fn qq_unsupported_media(body: &Value) -> Option<(String, String, String, String)> {
-    let segments = body.get("message").and_then(Value::as_array)?;
-    let media_kind = segments
-        .iter()
-        .filter_map(|segment| segment.get("type").and_then(Value::as_str))
-        .find(|kind| *kind != "text")?
-        .to_owned();
-    let (channel, user) = qq_channel_and_user(body)?;
-    let message_id = body.get("message_id").and_then(json_scalar_id_string)?;
-    Some((channel, user, message_id, media_kind))
+// A non-text segment invalidates the entire text projection. Do not
+// deliver partial captions or embed CQ commands in a signed message.
+fn qq_text(body: &Value) -> std::result::Result<String, String> {
+    let kind = |value: &str| {
+        if !value.is_empty()
+            && value.len() <= 48
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            value.to_owned()
+        } else {
+            "segment".to_owned()
+        }
+    };
+    if let Some(segments) = body["message"].as_array() {
+        let mut text = String::new();
+        for segment in segments {
+            if segment["type"] != "text" {
+                return Err(kind(segment["type"].as_str().unwrap_or_default()));
+            }
+            text.push_str(segment["data"]["text"].as_str().ok_or("invalid_text")?);
+        }
+        return Ok(text);
+    }
+    let raw = body["message"]
+        .as_str()
+        .or_else(|| body["raw_message"].as_str())
+        .ok_or("invalid_message")?;
+    if let Some((_, code)) = raw.split_once("[CQ:") {
+        return Err(kind(code.split([',', ']']).next().unwrap_or_default()));
+    }
+    Ok(raw
+        .replace("&#91;", "[")
+        .replace("&#93;", "]")
+        .replace("&amp;", "&"))
 }
 
 #[cfg(test)]
@@ -352,19 +395,11 @@ mod tests {
     }
 
     #[test]
-    fn qq_unsupported_media_extracts_non_text_segment() {
-        let body = json!({
-            "post_type": "message",
-            "message_id": 42,
-            "group_id": 123,
-            "user_id": 456,
-            "message": [{"type": "image", "data": {"file": "x"}}]
-        });
-        let media = qq_unsupported_media(&body).expect("unsupported media");
-        assert_eq!(media.0, "123");
-        assert_eq!(media.1, "456");
-        assert_eq!(media.2, "42");
-        assert_eq!(media.3, "image");
+    fn qq_text_preserves_literal_cq_and_segment_order() {
+        let raw = json!({"message":"&#91;CQ:literal&#93;&amp;"});
+        assert_eq!(qq_text(&raw).unwrap(), "[CQ:literal]&");
+        let parts = json!({"message":[{"type":"text","data":{"text":"one"}},{"type":"text","data":{"text":" two"}}]});
+        assert_eq!(qq_text(&parts).unwrap(), "one two");
     }
 
     #[test]

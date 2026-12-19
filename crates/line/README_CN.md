@@ -11,6 +11,10 @@ Rust 实现的 **arkret ⇄ LINE** 桥接。基于共享核心
 
 ## 架构
 
+- Push API 使用稳定的 `X-Line-Retry-Key`。24 小时内同键重复受理响应须有 `X-Line-Accepted-Request-Id` 和原 `sentMessages.id` 才可恢复映射。
+
+- 入站验签后逐项核对事件发生时间，允许 7 天内的延迟重投及最多 60 秒未来时差。持久化去重记录覆盖整个接收区间。超时或缺失时间的事件不转发。
+
 - **入站(LINE → arkret)**:Messaging API 通过 webhook(POST,`X-Line-Signature`
   HMAC-SHA256 签名)推送事件,由 `MessageBridge::webhook_router` 暴露的路由接收
   (用 `channel_secret` 校验签名、解析 `events[]`),经 `webhook::submit` →

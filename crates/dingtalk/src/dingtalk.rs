@@ -59,11 +59,11 @@ impl DingTalkApp {
     /// AppKey/AppSecret.
     async fn access_token(&self, ctx: &Arc<MessageContext>) -> Result<String> {
         self.token_cache
-            .get_or_try_refresh(|| {
+            .get_or_try_refresh(|| async {
                 // DingTalk's new API for obtaining an access_token.
                 let request = ctx
                     .http
-                    .post("https://api.dingtalk.com/v1.0/oauth2/accessToken")
+                    .post("https://api.dingtalk.com/v1.0/oauth2/accessToken")?
                     .json(&json!({
                         "appKey": self.app_key,
                         "appSecret": self.app_secret,
@@ -76,6 +76,7 @@ impl DingTalkApp {
                     "/expireIn",
                     DINGTALK_TOKEN_FALLBACK,
                 )
+                .await
             })
             .await
     }
@@ -92,7 +93,10 @@ impl MessageBridge for DingTalkApp {
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let access_token = self.access_token(&ctx).await?;
+        let access_token = self
+            .access_token(&ctx)
+            .await
+            .map_err(BridgeError::before_send)?;
 
         let text = msg.rendered_body(SenderRenderStyle::Plain);
 
@@ -107,7 +111,7 @@ impl MessageBridge for DingTalkApp {
 
         let value = send_json_expect_status(
             ctx.http
-                .post("https://api.dingtalk.com/v1.0/robot/groupMessages/send")
+                .post("https://api.dingtalk.com/v1.0/robot/groupMessages/send")?
                 .header("x-acs-dingtalk-access-token", access_token)
                 .json(&body),
             "DingTalk send",
@@ -136,7 +140,7 @@ impl MessageBridge for DingTalkApp {
         let token = self.access_token(&ctx).await?;
         let response = send_json_expect_status(
             ctx.http
-                .post("https://api.dingtalk.com/v1.0/robot/groupMessages/recall")
+                .post("https://api.dingtalk.com/v1.0/robot/groupMessages/recall")?
                 .header("x-acs-dingtalk-access-token", token)
                 .json(
                     &json!({"robotCode":self.robot_code, "openConversationId":channel,
@@ -163,7 +167,8 @@ impl MessageBridge for DingTalkApp {
         // (|now-ts| <= window), so the acceptance window spans 2*window
         // (past+future). The replay TTL must cover that whole window or a captured
         // body+signature could be replayed in the off-window gap.
-        let replay_window = ctx.replay_window(2 * DINGTALK_BODY_SIGNATURE_WINDOW);
+        let replay_window =
+            ctx.replay_window(2 * DINGTALK_BODY_SIGNATURE_WINDOW + Duration::from_secs(2));
         Ok(Some(
             salvo::Router::with_path("webhooks/dingtalk")
                 .hoop(affix_state::inject(DingTalkWebhookState {
@@ -415,22 +420,6 @@ async fn dingtalk_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         webhook::unauthorized(res, "DingTalk body signature mismatch");
         return;
     }
-    let replay_key = format!("{body_timestamp}\u{1f}{body_signature}");
-    match state
-        .replay_window
-        .check_and_record(replay_key.clone())
-        .await
-    {
-        Ok(webhook::ReplayGuardVerdict::Fresh) => {}
-        Ok(webhook::ReplayGuardVerdict::Replay) => {
-            webhook::unauthorized(res, "DingTalk callback replay");
-            return;
-        }
-        Err(error) => {
-            webhook::replay_guard_unavailable(res, &error);
-            return;
-        }
-    }
     let payload = match dingtalk_inbound_payload(body) {
         Ok(payload) => payload,
         Err(message) => {
@@ -439,7 +428,7 @@ async fn dingtalk_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }
     };
 
-    // The challenge echo now runs only after the body HMAC + replay guards pass.
+    // The challenge is authenticated but does not submit a message.
     if let Some(challenge) = payload.challenge.as_deref() {
         webhook::ok_json(res, json!({ "challenge": challenge }));
         return;
@@ -449,12 +438,21 @@ async fn dingtalk_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         Ok(Some(inbound)) => inbound,
         Ok(None) => {
             if let Some((channel, user, message_id, media_kind)) = payload.unsupported_media_ref() {
-                state
-                    .ctx
-                    .report_unsupported_inbound_media(
-                        "dingtalk", channel, user, message_id, media_kind,
-                    )
-                    .await;
+                if webhook::unsupported_media_deduped(
+                    &state.ctx,
+                    &state.replay_window,
+                    "dingtalk",
+                    channel,
+                    user,
+                    message_id,
+                    media_kind,
+                )
+                .await
+                    == webhook::SubmitResponseBody::Retry
+                {
+                    webhook::submission_retry(res);
+                    return;
+                }
             }
             webhook::ok_json(res, json!({ "ok": true }));
             return;
@@ -464,10 +462,8 @@ async fn dingtalk_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     };
-    let outcome = webhook::submit(state.ctx.clone(), "dingtalk", inbound).await;
-    if outcome == webhook::SubmitResponseBody::Retry {
-        state.replay_window.forget(replay_key).await;
-    }
+    let outcome =
+        webhook::submit_deduped(state.ctx.clone(), "dingtalk", &state.replay_window, inbound).await;
     webhook::respond_submit(res, outcome);
 }
 

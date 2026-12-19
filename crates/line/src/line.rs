@@ -60,11 +60,21 @@ impl MessageBridge for LineApp {
 
         let request = ctx
             .http
-            .post("https://api.line.me/v2/bot/message/push")
+            .post("https://api.line.me/v2/bot/message/push")?
             .bearer_auth(&self.channel_access_token)
+            .header("X-Line-Retry-Key", msg.retry_uuid(&ctx))
             .json(&body);
-        let response =
-            arkret_bridge_messaging::send_json_expect_status(request, "LINE push").await?;
+        let response = arkret_bridge_messaging::send_json_accept_status(
+            request,
+            "LINE push",
+            |status, headers| {
+                status.as_u16() == 409
+                    && headers
+                        .get("x-line-accepted-request-id")
+                        .is_some_and(|id| !id.as_bytes().is_empty())
+            },
+        )
+        .await?;
         // The request tracking header is not a retractable message identity.
         let app_message_id = response
             .pointer("/sentMessages/0/id")
@@ -82,7 +92,7 @@ impl MessageBridge for LineApp {
                 "LINE channel_secret is required".into(),
             ));
         }
-        let replay = ctx.replay_window(LINE_REPLAY_TTL);
+        let replay = ctx.replay_window(webhook::SIGNED_EVENT_REPLAY_TTL);
         Ok(Some(
             salvo::Router::with_path("webhooks/line")
                 .hoop(affix_state::inject(LineWebhookState {
@@ -94,14 +104,6 @@ impl MessageBridge for LineApp {
         ))
     }
 }
-
-/// In-handler bounded replay window for LINE. The LINE signature
-/// (`HMAC-SHA256(channel_secret, raw_body)`) covers the body but carries no
-/// timestamp/nonce, so a captured `(body, signature)` pair would otherwise
-/// verify forever; the bridge contract (G-4) mandates a bounded replay/dedupe
-/// guard keyed on the stable platform message id. The TTL covers LINE's
-/// redelivery window with margin.
-const LINE_REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
 struct LineWebhookState {
@@ -151,6 +153,14 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
         .into_iter()
         .flatten()
     {
+        if !event["timestamp"]
+            .as_u64()
+            .map(Duration::from_millis)
+            .is_some_and(webhook::signed_event_is_fresh)
+        {
+            tracing::warn!("Skipping LINE event outside the signed time window");
+            continue;
+        }
         if let Some(delete) = line_unsend(event) {
             let Some(delivery) = delete.source_event_id.clone() else {
                 webhook::bad_request(res, "LINE unsend webhookEventId missing");
@@ -183,11 +193,6 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
             tracing::warn!("LINE message event missing message id; skipping");
             continue;
         };
-        // Bounded replay/dedupe (BRG-SEC-001 / contract G-4): the LINE signature
-        // does not bind a timestamp, so a captured event would replay forever.
-        // Text submits use the shared dedupe helper; media keeps local handling
-        // because it has a platform-specific fetch step before Arkret submit.
-        let replay_key = format!("line:{message_id}");
         let msg_type = webhook::str_at(event, "/message/type").unwrap_or_default();
 
         if msg_type == "text" {
@@ -198,7 +203,6 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
                 state.ctx.clone(),
                 "line",
                 &state.replay,
-                replay_key,
                 InboundAppMessage {
                     app_channel: channel,
                     app_user: user,
@@ -218,33 +222,25 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
                 tracing::warn!("LINE media event missing content message id; skipping");
                 continue;
             };
-            match state.replay.check_and_record(replay_key.clone()).await {
-                Ok(webhook::ReplayGuardVerdict::Fresh) => {}
-                Ok(webhook::ReplayGuardVerdict::Replay) => {
-                    tracing::debug!(message_id = %message_id, "LINE event replayed; skipping");
-                    continue;
-                }
-                Err(error) => {
-                    tracing::error!(%error, "LINE replay guard storage unavailable");
-                    retry = true;
-                    continue;
-                }
+            if !content_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                tracing::warn!("Invalid LINE media path segment");
+                continue;
             }
             let filename = webhook::string_at(event, "/message/fileName");
-            match forward_line_media(state, &channel, &user, &message_id, &content_id, filename)
-                .await
-            {
-                Ok(_) => {}
-                // The shared media forwarder already ran the inbound failure
-                // audit; only translate retriability here.
-                Err(e) => {
-                    tracing::warn!(error = %e, "LINE media bridging failed");
-                    if e.is_retriable() {
-                        state.replay.forget(replay_key).await;
-                        retry = true;
-                    }
-                }
-            }
+            retry |= webhook::submit_media_deduped(
+                &state.ctx,
+                "line",
+                &state.replay,
+                &channel,
+                &user,
+                &message_id,
+                forward_line_media(state, &channel, &user, &message_id, &content_id, filename),
+            )
+            .await
+                == webhook::SubmitResponseBody::Retry;
         }
     }
     if retry {

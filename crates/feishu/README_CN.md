@@ -10,6 +10,8 @@ Rust 实现的 **arkret ⇄ 飞书(Feishu / Lark)** 桥接。基于共享核心
 
 ## 架构
 
+- 出站以固定 `uuid` 去重，飞书去重时限为一小时。只有返回有效 `message_id` 才能建立映射。
+
 - **入站(飞书 → arkret)**:飞书通过「事件订阅」HTTP 回调推送
   `im.message.receive_v1` 等事件,由 `MessageBridge::webhook_router` 暴露的路由接收
   (含 challenge 与 Verification Token 校验),再经 `webhook::submit` 入站;`run` 为保活循环。
@@ -33,9 +35,9 @@ cargo run -p arkret-bridge-feishu -- --config config.yaml
 - `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
 - `app.app_id` / `app.app_secret`:飞书开放平台应用凭证(用于换取 tenant_access_token)。
 - `app.verification_token`:事件订阅 Verification Token,必填;challenge 与事件投递均会常量时间校验。
-- `app.encrypt_key`:**必填(生产强制)**。启用加密回调模式后,飞书对每次投递附带
-  `X-Lark-Signature`(`sha256(timestamp+nonce+encrypt_key+body)`)。本桥对**每条**投递强制:
-  (1) 验签;(2) 时间戳新鲜度(±300s);(3) 重放窗口去重;(4) 解密 `{"encrypt":...}` 信封。
+- `app.encrypt_key`:**必填(生产强制)**。启用加密回调模式后,首次 `url_verification` 可不带签名头，仅解密并核对 Verification Token 后返回挑战，不进入业务处理。业务投递须附带
+  `X-Lark-Signature`(`sha256(timestamp+nonce+encrypt_key+body)`)。本桥对每条业务投递强制:
+  (1) 验签;(2) 时间戳新鲜度(±300s);(3) 解密 `{"encrypt":...}` 信封并核对 Token;(4) 重放窗口去重。
   明文回调无逐次来源签名,违反 bridge 合约,故 `encrypt_key` 留空时 webhook 路由**不挂载**(fail closed)。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。
 

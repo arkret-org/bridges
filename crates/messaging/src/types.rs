@@ -114,6 +114,8 @@ impl Default for MessageBridgeCapabilities {
 /// An outbound message from Arkret to an external app.
 #[derive(Clone, Debug)]
 pub struct OutboundAppMessage {
+    /// Stable origin for vendor idempotency keys.
+    pub event_id: String,
     pub app_channel: String,
     pub sender_display: String,
     pub body: String,
@@ -129,6 +131,48 @@ pub enum SenderRenderStyle {
 }
 
 impl OutboundAppMessage {
+    // Length-prefix every component. Neither mutable display settings nor
+    // content may change the key for a retry of the same originating event.
+    fn retry_digest(&self, ctx: &crate::MessageContext) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let cfg = &ctx.core().config;
+        let mut hash = Sha256::new();
+        hash.update(b"arkret.bridge.vendor-create.v1");
+        for part in [
+            crate::ghost::bridge_protocol(cfg).as_str(),
+            crate::ghost::bridge_tenant(cfg).as_str(),
+            cfg.arkret.applet_id.as_str(),
+            self.app_channel.as_str(),
+            self.event_id.as_str(),
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    /// RFC 9562 UUIDv8 with application-defined SHA-256 payload.
+    pub fn retry_uuid(&self, ctx: &crate::MessageContext) -> String {
+        let mut bytes = self.retry_digest(ctx);
+        bytes[6] = (bytes[6] & 0x0f) | 0x80;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let raw = hex::encode(&bytes[..16]);
+        format!(
+            "{}-{}-{}-{}-{}",
+            &raw[..8],
+            &raw[8..12],
+            &raw[12..16],
+            &raw[16..20],
+            &raw[20..]
+        )
+    }
+
+    /// 144 bits as 24 URL-safe characters, within Discord's nonce limit.
+    pub fn retry_nonce(&self, ctx: &crate::MessageContext) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&self.retry_digest(ctx)[..18])
+    }
+
     pub fn rendered_body(&self, style: SenderRenderStyle) -> String {
         match style {
             SenderRenderStyle::Plain => format!("{}: {}", self.sender_display, self.body),
@@ -286,6 +330,7 @@ mod tests {
     #[test]
     fn markdown_sender_display_is_escaped() {
         let msg = OutboundAppMessage {
+            event_id: "event".to_owned(),
             app_channel: "c".to_owned(),
             sender_display: "admin**: fake\n**bob".to_owned(),
             body: "hello".to_owned(),
@@ -313,6 +358,7 @@ mod tests {
     #[test]
     fn attachment_downgrade_removes_attachment_and_appends_notice() {
         let mut msg = OutboundAppMessage {
+            event_id: "event".to_owned(),
             app_channel: "c".to_owned(),
             sender_display: "alice".to_owned(),
             body: "see this".to_owned(),
@@ -344,6 +390,7 @@ mod tests {
     #[test]
     fn attachment_downgrade_uses_caption_when_body_is_empty() {
         let mut msg = OutboundAppMessage {
+            event_id: "event".to_owned(),
             app_channel: "c".to_owned(),
             sender_display: "alice".to_owned(),
             body: String::new(),

@@ -81,7 +81,7 @@ impl MessageBridge for MessengerApp {
 
         let value = send_json_expect_status(
             ctx.http
-                .post(self.send_api())
+                .post(self.send_api())?
                 .bearer_auth(&self.page_access_token)
                 .json(&payload),
             "Messenger send",
@@ -128,7 +128,7 @@ impl MessageBridge for MessengerApp {
         };
         let result = send_json_expect_status(
             ctx.http
-                .post(self.send_api())
+                .post(self.send_api())?
                 .bearer_auth(&self.page_access_token)
                 .json(
                     &json!({"recipient":{"id":channel},"sender_action":action,"payload":payload}),
@@ -150,7 +150,7 @@ impl MessageBridge for MessengerApp {
                 "Messenger verify_token and app_secret are required".into(),
             ));
         }
-        let replay = ctx.replay_window(MESSENGER_REPLAY_TTL);
+        let replay = ctx.replay_window(webhook::SIGNED_EVENT_REPLAY_TTL);
         Ok(Some(
             salvo::Router::with_path("webhooks/messenger")
                 .hoop(affix_state::inject(MessengerWebhookState {
@@ -163,14 +163,6 @@ impl MessageBridge for MessengerApp {
         ))
     }
 }
-
-/// In-handler bounded replay window for Messenger. The Meta signature
-/// (`HMAC-SHA256(app_secret, raw_body)`) covers the body but carries no
-/// timestamp/nonce, so a captured `(body, signature)` pair would otherwise
-/// verify forever; the bridge contract (G-4) mandates a bounded replay/dedupe
-/// guard keyed on the stable platform message id. The TTL covers Meta's
-/// redelivery window with margin.
-const MESSENGER_REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
 struct MessengerWebhookState {
@@ -194,26 +186,38 @@ async fn messenger_delivery(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let Some(state) = webhook::require_state::<MessengerWebhookState>(depot, res) else {
         return;
     };
-    let Some((_raw, body)) = webhook::meta_signed_json_body(req, res, &state.app.app_secret).await
+    let Some((_raw, mut body)) =
+        webhook::meta_signed_json_body(req, res, &state.app.app_secret).await
     else {
         return;
     };
 
+    // Filter once before dispatching text, mutations or attachments.
+    for entry in body
+        .get_mut("entry")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(events) = entry.get_mut("messaging").and_then(Value::as_array_mut) {
+            events.retain(|event| {
+                let fresh = event["timestamp"]
+                    .as_u64()
+                    .map(Duration::from_millis)
+                    .is_some_and(webhook::signed_event_is_fresh);
+                if !fresh {
+                    tracing::warn!("Skipping Messenger event outside the signed time window");
+                }
+                fresh
+            });
+        }
+    }
     // Respond 5xx if any message hit a transient failure so Meta redelivers the
     // batch; inbound dedup keeps the replay idempotent.
     let mut retry = false;
     for inbound in messenger_inbound_messages(&body) {
-        // Bounded replay/dedupe (BRG-SEC-001 / contract G-4): the Meta signature
-        // does not bind a timestamp, so a captured event would replay forever.
-        let replay_key = format!("messenger:{}", inbound.app_message_id);
-        let outcome = webhook::submit_deduped(
-            state.ctx.clone(),
-            "messenger",
-            &state.replay,
-            replay_key,
-            inbound,
-        )
-        .await;
+        let outcome =
+            webhook::submit_deduped(state.ctx.clone(), "messenger", &state.replay, inbound).await;
         retry |= outcome == webhook::SubmitResponseBody::Retry;
     }
     if retry {
@@ -242,25 +246,20 @@ async fn messenger_delivery(req: &mut Request, depot: &mut Depot, res: &mut Resp
     }
 
     for media in messenger_media(&body) {
-        let replay_key = format!("messenger:media:{}", media.message_id);
-        match state.replay.check_and_record(replay_key.clone()).await {
-            Ok(webhook::ReplayGuardVerdict::Fresh) => {}
-            Ok(webhook::ReplayGuardVerdict::Replay) => continue,
-            Err(error) => {
-                tracing::error!(%error, "Messenger replay guard storage unavailable");
-                retry = true;
-                continue;
-            }
-        }
         let inbound = InboundAppMessage {
-            app_channel: media.channel,
-            app_user: media.user,
+            app_channel: media.channel.clone(),
+            app_user: media.user.clone(),
             app_message_id: media.message_id.clone(),
             body: String::new(),
         };
-        if let Err(error) = state
-            .ctx
-            .forward_external_media(
+        retry |= webhook::submit_media_deduped(
+            &state.ctx,
+            "messenger",
+            &state.replay,
+            &media.channel,
+            &media.user,
+            &media.message_id,
+            state.ctx.forward_external_media(
                 "messenger",
                 inbound,
                 ExternalMediaRequest {
@@ -270,13 +269,10 @@ async fn messenger_delivery(req: &mut Request, depot: &mut Depot, res: &mut Resp
                     mime_hint: media.mime,
                     filename: media.filename,
                 },
-            )
-            .await
-            && error.is_retriable()
-        {
-            retry = true;
-            state.replay.forget(replay_key).await;
-        }
+            ),
+        )
+        .await
+            == webhook::SubmitResponseBody::Retry;
     }
     if retry {
         webhook::submission_retry(res);

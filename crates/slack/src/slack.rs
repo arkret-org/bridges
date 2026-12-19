@@ -55,7 +55,7 @@ impl SlackApp {
     ) -> Result<()> {
         let response = send_json_expect(
             ctx.http
-                .post(format!("https://slack.com/api/{method}"))
+                .post(format!("https://slack.com/api/{method}"))?
                 .bearer_auth(&self.bot_token)
                 .json(&data),
             method,
@@ -83,16 +83,34 @@ impl SlackApp {
     async fn open_socket_url(&self, ctx: &MessageContext) -> Result<String> {
         let resp = send_json_expect(
             ctx.http
-                .post(APPS_CONNECTIONS_OPEN)
+                .post(APPS_CONNECTIONS_OPEN)?
                 .bearer_auth(&self.app_token),
             "Slack apps.connections.open",
             slack_ok,
         )
         .await?;
-        resp.get("url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| BridgeError::App("Slack apps.connections.open is missing url".into()))
+        let url = resp["url"]
+            .as_str()
+            .ok_or_else(|| BridgeError::App("Missing Slack socket URL".into()))?;
+        let uri = url
+            .parse::<tokio_tungstenite::tungstenite::http::Uri>()
+            .map_err(|_| BridgeError::App("Malformed Slack socket URL".into()))?;
+        if uri.scheme_str() != Some("wss")
+            || uri.authority().is_none_or(|a| a.as_str().contains('@'))
+            || uri.port().is_some_and(|p| p.as_u16() != 443)
+            || !uri.host().is_some_and(|host| {
+                host.ends_with(".slack.com")
+                    && host.split('.').all(|label| {
+                        !label.is_empty()
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
+            })
+        {
+            return Err(BridgeError::App("Untrusted Slack socket URL".into()));
+        }
+        Ok(url.to_owned())
     }
 
     /// Handle a single socket mode envelope. Returns whether the envelope may be
@@ -305,7 +323,7 @@ impl MessageBridge for SlackApp {
             // Reaction notifications carry the bot user ID without a bot_id marker.
             let auth = send_json_expect(
                 ctx.http
-                    .post("https://slack.com/api/auth.test")
+                    .post("https://slack.com/api/auth.test")?
                     .bearer_auth(&self.bot_token),
                 "Slack auth.test",
                 slack_ok,
@@ -463,7 +481,7 @@ impl MessageBridge for SlackApp {
         });
         let resp = send_json_expect(
             ctx.http
-                .post(CHAT_POST_MESSAGE)
+                .post(CHAT_POST_MESSAGE)?
                 .bearer_auth(&self.bot_token)
                 .json(&payload),
             "Slack chat.postMessage",
