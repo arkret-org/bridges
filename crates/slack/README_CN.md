@@ -49,4 +49,4 @@ WebSocket 连接本身——
 请将 `app_token`/`bot_token` 当作机密妥善保管(勿入库、勿落日志);出站错误信息已经过
 URL 脱敏。
 
-契约与共享层约束见仓库根目录 [`_BRIDGE_CONTRACT.md`](../../_BRIDGE_CONTRACT.md)。
+契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

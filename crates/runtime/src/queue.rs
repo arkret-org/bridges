@@ -1,5 +1,4 @@
-//! A task queue serialized per conversation (channel/realm), equivalent to the
-//! Matrix bridge's `ChannelQueue`. It guarantees in-order delivery of messages
+//! A task queue serialized per conversation (channel/realm). It guarantees in-order delivery of messages
 //! within the same channel while different channels run in parallel.
 
 use std::collections::HashMap;

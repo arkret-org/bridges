@@ -1,5 +1,4 @@
-//! The arkret protocol-side edge (replaces the Matrix bridge's
-//! `MatrixAppservice`).
+//! The Arkret protocol-side edge.
 //!
 //! - **Outbound (app -> arkret)**: [`ArkretEdge::service_intent`] builds complete Service producer
 //!   `EventIntent`s; Realm Actor content uses its accepted Device. [`ArkretEdge::author_and_sign`]

@@ -14,8 +14,6 @@ use arkret::{
     Hash, ResolutionCommitment, ResolutionMethodEvidenceBoundary, ResolutionMethodHistoryEvidence,
     project_did_to_core_id,
 };
-#[cfg(feature = "web")]
-use arkret::{AppletManagedActorAuthorRequestBody, AppletManagedActorAuthorResponseBody};
 use arkret_wire::DidUrl;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -1337,95 +1335,6 @@ async fn published_history(req: &mut Request, depot: &mut Depot, res: &mut Respo
     publish_native_resource(req, depot, res, true).await;
 }
 
-#[cfg(feature = "web")]
-#[handler]
-async fn author_managed_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let Ok(state) = depot.get_typed::<ManagerWebState>() else {
-        crate::web::applet_error(
-            res,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            arkret_wire::error_codes::ErrorCode::INTERNAL_ERROR,
-            "managed actor authoring state is unavailable",
-        );
-        return;
-    };
-    state.service.serve(req, res).await;
-}
-
-impl ManagedActorManagerService {
-    /// Serve the canonical author operation after the host selects this exact Applet.
-    #[cfg(feature = "web")]
-    pub async fn serve(&self, req: &mut Request, res: &mut Response) {
-        let body: AppletManagedActorAuthorRequestBody = match req.parse_json().await {
-            Ok(body) => body,
-            Err(error) => {
-                crate::web::applet_error(
-                    res,
-                    StatusCode::BAD_REQUEST,
-                    arkret_wire::error_codes::ErrorCode::JSON_INVALID,
-                    format!("invalid managed actor author request: {error}"),
-                );
-                return;
-            }
-        };
-        match self.author(&body.authoring_request).await {
-            Ok(create_event) => {
-                res.render(Json(AppletManagedActorAuthorResponseBody { create_event }))
-            }
-            Err(error) => {
-                let (status, code) = match &error {
-                    BridgeError::App(message) if message.contains("expired") => (
-                        StatusCode::GONE,
-                        arkret_wire::error_codes::ErrorCode::AUTHORING_REQUEST_EXPIRED,
-                    ),
-                    BridgeError::App(message)
-                        if message.contains("proof is invalid")
-                            || message.contains("in the future") =>
-                    {
-                        (
-                            StatusCode::UNAUTHORIZED,
-                            arkret_wire::error_codes::ErrorCode::SIGNATURE_INVALID,
-                        )
-                    }
-                    BridgeError::App(message)
-                        if message.contains("outside the request registration epoch")
-                            || message.contains("previous governor")
-                            || message.contains("do not match this Applet service") =>
-                    {
-                        (
-                            StatusCode::FORBIDDEN,
-                            arkret_wire::error_codes::ErrorCode::APPLET_REGISTRATION_UNAUTHORIZED,
-                        )
-                    }
-                    BridgeError::App(message)
-                        if message.contains("conflict") || message.contains("different frozen") =>
-                    {
-                        (
-                            StatusCode::CONFLICT,
-                            arkret_wire::error_codes::ErrorCode::DUPLICATE_CONFLICT,
-                        )
-                    }
-                    BridgeError::App(_) | BridgeError::Arkret(_) => (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        arkret_wire::error_codes::ErrorCode::SCHEMA_VIOLATION,
-                    ),
-                    BridgeError::Config(_) | BridgeError::Database(_) | BridgeError::Runtime(_) => {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            arkret_wire::error_codes::ErrorCode::INTERNAL_ERROR,
-                        )
-                    }
-                    _ => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        arkret_wire::error_codes::ErrorCode::INTERNAL_ERROR,
-                    ),
-                };
-                crate::web::applet_error(res, status, code, error.to_string());
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod ghost_bundle_tests {
     use std::collections::BTreeMap;
@@ -1920,40 +1829,6 @@ mod ghost_bundle_tests {
                 .await
                 .unwrap()
                 .is_none()
-        );
-    }
-
-    #[cfg(feature = "web")]
-    #[tokio::test]
-    async fn author_route_renders_registered_problem_details_envelope() {
-        use salvo::test::{ResponseExt, TestClient};
-
-        let router = Router::with_path("_arkret/edge/applets/managed-actors/author")
-            .post(author_managed_actor);
-        let service = salvo::Service::new(router);
-        let mut missing_state =
-            TestClient::post("http://127.0.0.1/_arkret/edge/applets/managed-actors/author")
-                .json(&json!({}))
-                .send(&service)
-                .await;
-        assert_eq!(
-            missing_state.status_code,
-            Some(StatusCode::INTERNAL_SERVER_ERROR)
-        );
-        let content_type = missing_state
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        assert!(
-            content_type.contains("application/problem+json"),
-            "{content_type}"
-        );
-        let body: Value = missing_state.take_json().await.unwrap();
-        assert_eq!(
-            body["type"],
-            json!("https://arkret.org/problems/internal_error")
         );
     }
 }

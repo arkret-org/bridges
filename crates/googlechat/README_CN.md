@@ -52,4 +52,4 @@ cargo run -p arkret-bridge-googlechat -- --config config.yaml
 
 - Pub/Sub 订阅模式可作后续可选增强。
 
-契约与共享层约束见仓库根目录 [`_BRIDGE_CONTRACT.md`](../../_BRIDGE_CONTRACT.md)。
+契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

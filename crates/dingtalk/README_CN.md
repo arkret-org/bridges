@@ -43,4 +43,4 @@ cargo run -p arkret-bridge-dingtalk -- --config config.yaml
 - 入站 webhook 已接入(`webhook_router`);明文 outgoing-robot body 未被钉钉签名覆盖,因此未配置
   body HMAC 时非 challenge 投递会 fail closed。Stream 长连(wss)模式可作为后续可选增强。
 
-契约与共享层约束见仓库根目录 [`_BRIDGE_CONTRACT.md`](../../_BRIDGE_CONTRACT.md)。
+契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

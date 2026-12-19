@@ -51,4 +51,4 @@ cargo run -p arkret-bridge-teams -- --config config.yaml
 - `service_url` 实际值随会话由 Bot Framework 下发,出站前应以入站 Activity 携带的
   serviceUrl 为准;当前实现要求显式配置。
 
-契约与共享层约束见仓库根目录 [`_BRIDGE_CONTRACT.md`](../../_BRIDGE_CONTRACT.md)。
+契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

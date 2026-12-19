@@ -37,4 +37,4 @@ cargo run -p arkret-bridge-messenger -- --config config.yaml
 
 - Messenger webhook(验证握手 + `messages` 事件解析)已接入(`webhook_router`)。
 
-契约与共享层约束见仓库根目录 [`_BRIDGE_CONTRACT.md`](../../_BRIDGE_CONTRACT.md)。
+契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

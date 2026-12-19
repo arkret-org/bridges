@@ -29,9 +29,7 @@ cbc = { workspace = true }
 clap = { workspace = true }
 diesel = { workspace = true }
 diesel_migrations = { workspace = true }
-ed25519-dalek = { workspace = true }
 futures = { workspace = true }
-getrandom = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 jsonwebtoken = { workspace = true }

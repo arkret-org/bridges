@@ -40,13 +40,13 @@ pub struct MessageStore {
 impl MessageStore {
     pub fn new(db: Arc<DatabaseManager>) -> Result<Self> {
         db.run_migrations(MIGRATIONS)?;
-        // Previously installed initial migrations are not replayed by Diesel.
+        // Fail at startup if the runtime cannot query its outbound delivery table.
         db.block_on(async {
             let mut conn = db.queries();
             schema::outbound_intents::table.limit(0)
                 .load::<(String, String, i64)>(&mut conn).await
                 .map_err(|error| BridgeError::Database(format!(
-                    "cannot access outbound_intents ({error}). Check permissions and schema. For an existing database apply only the outbound delivery section in the matching messaging migrations/<backend>/00000000000000_initial/up.sql"
+                    "cannot access outbound_intents ({error}). Check database permissions and the schema for this deployment"
                 )))?;
             Ok::<(), BridgeError>(())
         })?;

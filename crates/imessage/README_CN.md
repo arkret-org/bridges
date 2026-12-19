@@ -40,4 +40,4 @@ cargo run -p arkret-bridge-imessage -- --config config.yaml
 - `send_to_app` 的 endpoint 与字段按实际网关(BlueBubbles / AirMessage)确认。
 - 入站网关 webhook 回调已接入(`webhook_router`,必需 timestamp+body HMAC)。
 
-契约与共享层约束见仓库根目录 [`_BRIDGE_CONTRACT.md`](../../_BRIDGE_CONTRACT.md)。
+契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

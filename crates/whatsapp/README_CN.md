@@ -45,4 +45,4 @@ cargo run -p arkret-bridge-whatsapp -- --config config.yaml
   解析 URL → Bearer 下载 → `upload_blob` → `submit_media_message`。出站二进制(需先上传 media)
   暂未实现。
 
-契约与共享层约束见仓库根目录 [`_BRIDGE_CONTRACT.md`](../../_BRIDGE_CONTRACT.md)。
+契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

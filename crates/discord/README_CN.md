@@ -28,4 +28,4 @@ cargo run -p arkret-bridge-discord -- --config config.yaml
 - `app.bot_token`:Discord bot token。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。
 
-契约与共享层约束见仓库根目录 [`_BRIDGE_CONTRACT.md`](../../_BRIDGE_CONTRACT.md)。
+契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。
