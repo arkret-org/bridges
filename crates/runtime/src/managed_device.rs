@@ -269,7 +269,7 @@ impl ManagedDeviceRuntime {
         let generation: arkret::DeviceGenerationState =
             serde_json::from_value(row(&generation_selector)?.1.clone())?;
         if manager.service_id != *self.edge.service_actor_id()
-            || generation.current_device_generation_ref == 0
+            || generation.current_device_generation == 0
         {
             return Err(invalid("Applet is no longer this Realm actor's manager"));
         }
@@ -282,7 +282,7 @@ impl ManagedDeviceRuntime {
             reference: reference.clone(),
             control,
             revision: revision.clone(),
-            generation: generation.current_device_generation_ref,
+            generation: generation.current_device_generation,
         })
     }
 
@@ -493,7 +493,7 @@ impl ManagedDeviceRuntime {
             || p.device_key_algorithm.as_str() != "Ed25519"
             || p.recovery_session_id.is_some()
             || p.pairing_challenge_transcript_digest.is_some()
-            || p.authorized_generation_ref == 0
+            || p.authorized_device_generation == 0
             || p.expected_control_commit_id.is_none()
             || p.expected_device_commit_id != Some(None)
             || p.applet_id.as_ref().map(|id| id.as_str()) != Some(self.edge.applet_id())
@@ -659,7 +659,7 @@ impl ManagedDeviceRuntime {
             not_before: plan.not_before,
             expires_at: Some(plan.expires_at),
             authorization_binding_kind: DeviceAuthorizationBindingKind::RealmManagedDelegation,
-            authorized_generation_ref: control.generation,
+            authorized_device_generation: control.generation,
             expected_control_commit_id: Some(control.revision.commit_id.clone()),
             expected_device_commit_id: Some(None),
             device_signature: SignatureMaterial::NonEmptyString(nonempty("AA")?),
@@ -765,7 +765,7 @@ impl ManagedDeviceRuntime {
         }
         let control = self.control_state(&plan.actor_id).await?;
         let auth_payload = payload(&record)?;
-        if control.generation != auth_payload.authorized_generation_ref {
+        if control.generation != auth_payload.authorized_device_generation {
             return Err(invalid("managed Device generation has been retired"));
         }
         if record.outcome.is_none() {

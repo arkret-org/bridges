@@ -247,7 +247,11 @@ impl ManagedDeviceRuntime {
             operation.push_str(&canonical_sha256(binding)?);
         }
         let mut constraints = parent.constraints.clone();
-        for (original, c) in parent.constraints.iter().zip(&mut constraints) {
+        for (original, c) in parent
+            .constraints
+            .iter()
+            .zip(constraints.as_option_mut().into_iter().flatten())
+        {
             if c.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority) {
                 c.executed_by = Some(device.actor_id.clone());
                 if let Some(binding) = binding {

@@ -998,9 +998,9 @@ impl ManagedActorAuthoringService {
             expected_manager_commit_id: manager_revision.commit_id.clone(),
             expected_control_commit_id: control_ref.commit_id.clone(),
             expected_device_generation_commit_id: generation_revision.commit_id.clone(),
-            expected_generation: generation.current_device_generation_ref,
+            expected_generation: generation.current_device_generation,
             new_generation: generation
-                .current_device_generation_ref
+                .current_device_generation
                 .checked_add(1)
                 .ok_or_else(|| invalid("device generation exhausted"))?,
             new_service_id: plan.new_service_id.clone(),

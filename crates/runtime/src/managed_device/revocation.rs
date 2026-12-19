@@ -123,7 +123,7 @@ impl Revocation {
                     proposal_ref,
                     device_id,
                     authorization_ref,
-                    authorized_generation_ref,
+                    authorized_device_generation,
                     state,
                     ..
                 },
@@ -139,7 +139,7 @@ impl Revocation {
             || proposal_ref != &reference(&self.event, proposal)
             || device_id != &authorization.device_id
             || authorization_ref != &reference(&self.authorization, &self.authorization_commit)
-            || *authorized_generation_ref != authorization.authorized_generation_ref
+            || *authorized_device_generation != authorization.authorized_device_generation
         {
             return Err(invalid(
                 "revoke result binds another request or authorization",
@@ -164,7 +164,7 @@ impl ManagedDeviceRuntime {
                 RealmActorRequestStatus::DeviceRevoke {
                     authorization_ref,
                     device_id,
-                    authorized_generation_ref,
+                    authorized_device_generation,
                     state: RealmActorDeviceRevocationState::Accepted,
                     decided_at: Some(_),
                     ..
@@ -180,7 +180,7 @@ impl ManagedDeviceRuntime {
             || authorization_ref
                 != &reference(&retired.authorization, &retired.authorization_commit)
             || device_id != &authorization.device_id
-            || *authorized_generation_ref != authorization.authorized_generation_ref
+            || *authorized_device_generation != authorization.authorized_device_generation
         {
             return Err(invalid(
                 "retired Device tombstone binds another authorization",

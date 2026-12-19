@@ -111,7 +111,8 @@ impl AppletResolver for MessageResolver {
                 instance_id: self.instance_id.clone(),
                 display_name: self.instance_id.clone(),
                 external_ref: None,
-            }],
+            }]
+            .into(),
         })
     }
 

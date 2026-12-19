@@ -524,9 +524,9 @@ fn prepare(
         expected_owner_status_commit_id: owner_revision.commit_id.clone(),
         expected_governance_status_commit_id: governance_revision.commit_id.clone(),
         expected_device_generation_commit_id: generation_revision.commit_id.clone(),
-        expected_generation: generation.current_device_generation_ref,
+        expected_generation: generation.current_device_generation,
         new_generation: generation
-            .current_device_generation_ref
+            .current_device_generation
             .checked_add(1)
             .ok_or_else(|| invalid("device generation exhausted"))?,
         replaces_recovery_ref: replaces.cloned(),
