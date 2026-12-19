@@ -43,6 +43,87 @@ struct ContentIntent<P> {
     author: ActorId,
 }
 
+fn ghost_publication_slot(
+    gateway: &ActorId,
+    author: &ActorId,
+    scope: &ScopeRef,
+    kind: arkret::EventKind,
+    external: &serde_json::Value,
+    delivery_id: &str,
+    payload: &serde_json::Value,
+) -> Result<String> {
+    if delivery_id.is_empty() {
+        return Err(invalid("missing local delivery coordinate"));
+    }
+    let (target, key) = match kind {
+        arkret::EventKind::ReactionAdd | arkret::EventKind::ReactionRemove => (
+            payload.get("target_ref"),
+            Some(
+                payload
+                    .get("key")
+                    .ok_or_else(|| invalid("reaction key missing"))?,
+            ),
+        ),
+        arkret::EventKind::MessageRevise | arkret::EventKind::MessageRedact => {
+            (payload.get("message_id"), None)
+        }
+        arkret::EventKind::MessageCreate => (external.get("event_id"), None),
+        _ => return Err(invalid("unsupported Ghost publication")),
+    };
+    let target = target
+        .filter(|id| !id.is_null())
+        .ok_or_else(|| invalid("missing Ghost publication target"))?;
+    let digest = canonical_sha256(&(
+        gateway,
+        author,
+        scope,
+        kind,
+        external,
+        delivery_id,
+        target,
+        key,
+    ))?;
+    Ok(format!("ghost-content/{digest}"))
+}
+
+#[test]
+fn ghost_batch_partitions_targets_and_reaction_steps_without_signed_action_ids() {
+    use arkret::EventKind::*;
+    let id = |seed| arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256, [seed; 32]);
+    let realm = arkret::RealmId::from_event_id(&id(1));
+    let actor = ActorId::ghost(arkret_wire::RealmGhostId::from_creation(
+        realm.clone(),
+        &id(2),
+    ));
+    let scope = ScopeRef::realm(realm);
+    let origin = serde_json::json!({"protocol":"test","instance_id":"tenant","location_id":"room"});
+    let slot = |kind, target: &str, emoji: &str, delivery: &str| {
+        ghost_publication_slot(
+            &actor,
+            &actor,
+            &scope,
+            kind,
+            &origin,
+            delivery,
+            &serde_json::json!({"target_ref":target,"message_id":target,"key":emoji}),
+        )
+        .unwrap()
+    };
+    assert_ne!(
+        slot(MessageRevise, "A", "", "edit1"),
+        slot(MessageRevise, "A", "", "edit2")
+    );
+    assert_ne!(
+        slot(MessageRedact, "A", "", "batch"),
+        slot(MessageRedact, "B", "", "batch")
+    );
+    let add = slot(ReactionAdd, "A", "new", "batch");
+    assert_ne!(add, slot(ReactionAdd, "B", "new", "batch"));
+    assert_ne!(add, slot(ReactionAdd, "A", "old", "batch"));
+    assert_ne!(add, slot(ReactionRemove, "A", "new", "batch"));
+    assert_eq!(add, slot(ReactionAdd, "A", "new", "batch"));
+}
+
 /// Candidate selection for the registered finite terminal-child profile.
 /// Its accepted parent has one exact Realm resource. This does not
 /// establish the immutable installation source association or business allow;
@@ -839,39 +920,15 @@ impl ManagedDeviceRuntime {
         // The signed event_id is optional. Delivery still needs the platform
         // identity and exact sender so two messages cannot share a reservation.
         let operation = if let Some((_, delivery_id)) = ghost {
-            if delivery_id.is_empty()
-                || external_map
-                    .get("event_id")
-                    .is_some_and(|id| id.as_str() != Some(delivery_id))
-            {
-                return Err(invalid(
-                    "delivery identity differs from signed external provenance",
-                ));
-            }
-            // One delivery may add or remove several distinct emoji.
-            if matches!(
+            ghost_publication_slot(
+                actor,
+                &author,
+                scope,
                 K::KIND,
-                arkret::EventKind::ReactionAdd | arkret::EventKind::ReactionRemove
-            ) {
-                let key = serde_json::to_value(&content)?["key"].clone();
-                format!(
-                    "ghost-reaction/{}",
-                    canonical_sha256(&(
-                        actor,
-                        &author,
-                        scope,
-                        K::KIND,
-                        &external,
-                        delivery_id,
-                        key
-                    ))?
-                )
-            } else {
-                format!(
-                    "ghost-content/{}",
-                    canonical_sha256(&(actor, &author, scope, K::KIND, &external, delivery_id))?
-                )
-            }
+                &external,
+                delivery_id,
+                &serde_json::to_value(&content)?,
+            )?
         } else {
             format!(
                 "content/{}",
@@ -988,11 +1045,7 @@ impl ManagedDeviceRuntime {
                         (!reaction).then_some(&author),
                         &message.event_id(),
                         &external_map,
-                        if reaction {
-                            crate::managed_device::PortalAccess::Read
-                        } else {
-                            crate::managed_device::PortalAccess::Write
-                        },
+                        crate::managed_device::PortalAccess::Write,
                     )
                     .await?
                 }

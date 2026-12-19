@@ -5,7 +5,7 @@ use arkret_bridge_runtime::DatabaseConfig;
 
 use super::*;
 
-fn sqlite_store(name: &str) -> Result<MessageStore> {
+pub(super) fn sqlite_store(name: &str) -> Result<MessageStore> {
     let mut path = std::env::temp_dir();
     path.push(format!(
         "arkret-bridge-messaging-{name}-{}-{}.sqlite",

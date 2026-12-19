@@ -91,7 +91,6 @@ impl ManagedDeviceRuntime {
         let authorization = payload(&record)?;
         let expires_at = authorization
             .expires_at
-            .flatten()
             .ok_or_else(|| invalid("native reader has no original finite Device window"))?;
         let metadata = AppletManagedDeviceMetadata {
             actor_id: device.actor_id.clone(),

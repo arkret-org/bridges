@@ -492,7 +492,7 @@ fn teams_inbound_changes(body: &Value) -> std::result::Result<Option<TeamsChange
             mentioned_users: Vec::new(),
         };
         changes.push((
-            format!("{kind}:{id}:{timestamp}"),
+            format!("revision/{timestamp}"),
             InboundAppChange {
                 app_channel: channel,
                 app_user: actor,

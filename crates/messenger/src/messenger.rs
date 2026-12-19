@@ -289,7 +289,11 @@ fn messenger_change(entry: &Value, event: &Value) -> Option<(String, InboundAppC
     } else {
         return None;
     };
-    let delivery = json!([page, user, target, kind, coordinate]).to_string();
+    let delivery = if kind == "edit" {
+        format!("revision-number/{coordinate}")
+    } else {
+        json!([page, user, target, kind, coordinate]).to_string()
+    };
     Some((
         delivery,
         InboundAppChange {

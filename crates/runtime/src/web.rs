@@ -895,6 +895,12 @@ async fn applet_location(req: &mut Request, depot: &mut Depot, res: &mut Respons
     match result {
         Ok(Some((alias, view))) => render_portal(req, res, state, Ok(view), &alias, true).await,
         Ok(None) => applet_error(res, StatusCode::NOT_FOUND, "not_found", "portal not found"),
+        Err(BridgeError::Rejected(_)) => applet_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            "param_invalid",
+            "ambiguous location; specify instance_id",
+        ),
         Err(_) => internal_error(res, "portal lookup unavailable"),
     }
 }
@@ -923,7 +929,11 @@ fn location_query(req: &Request) -> Option<LocationQuery> {
         }
     }
     let query: LocationQuery = serde_json::from_value(serde_json::Value::Object(fields)).ok()?;
-    arkret_wire::valid_ghost_protocol(&query.protocol).then_some(query)
+    let valid = |id: &str| arkret_wire::validate_bounded_non_typed_identifier(id, 256).is_ok();
+    (arkret_wire::valid_ghost_protocol(&query.protocol)
+        && valid(&query.external_id)
+        && query.instance_id.as_deref().is_none_or(valid))
+    .then_some(query)
 }
 
 fn applet_state<'a>(depot: &'a Depot, res: &mut Response) -> Option<&'a AppletWebState> {

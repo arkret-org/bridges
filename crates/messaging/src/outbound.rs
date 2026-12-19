@@ -129,7 +129,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
             else {
                 return Ok(());
             };
-            let location = portal_location_ref(&self.ctx.core().config, &channel);
+            let location = portal_location_ref(&self.ctx.core().config, &channel)?;
             self.ctx
                 .managed_devices
                 .find_portal_strand(
@@ -247,7 +247,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
             .find(|row| row.portal_strand_id.as_deref() == Some(strand))
             .map(|row| row.app_channel_id.clone());
         if let Some(channel) = &selected {
-            let location = portal_location_ref(&self.ctx.core().config, channel);
+            let location = portal_location_ref(&self.ctx.core().config, channel)?;
             self.ctx
                 .managed_devices
                 .find_portal_strand(
@@ -266,7 +266,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
                 .filter(|row| row.portal_strand_id.is_none())
             {
                 let channel = row.app_channel_id;
-                let location = portal_location_ref(&self.ctx.core().config, &channel);
+                let location = portal_location_ref(&self.ctx.core().config, &channel)?;
                 let Some(found) = self
                     .ctx
                     .managed_devices

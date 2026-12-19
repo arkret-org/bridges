@@ -295,7 +295,7 @@ impl EventHandler for Handler {
         if author.bot || body.is_empty() || old.as_ref().is_some_and(|m| m.content == body) {
             return;
         }
-        let delivery = format!("discord:edit:{}:{edited}", event.id);
+        let delivery = format!("revision/{edited}");
         let change = InboundAppChange {
             app_channel: event.channel_id.to_string(),
             app_user: author.id.to_string(),

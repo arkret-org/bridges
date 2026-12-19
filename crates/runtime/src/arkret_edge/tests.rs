@@ -275,7 +275,7 @@ fn message_intent(edge: &ArkretEdge, realm: &RealmId, text: &str) -> EventIntent
         arkret::MessageCreatePayload::with_content(
             arkret::StrandId::new("ak:strand:AT3ARBdH1FM6GjXK9ulTx-YMvQOXys39dlUzZV6KyID9")
                 .unwrap(),
-            "main",
+            "discussion",
             arkret::ContentBlock::text(text),
         ),
     )
@@ -610,7 +610,7 @@ async fn service_signer_never_consumes_another_actor_authority_or_replays_it() {
     let realm = RealmId::new("ak:realm:ATv-vc4S1M4y2UKNOZKUnGUsh_44w_q2QJ5JjDBYjZw5").unwrap();
     let payload = arkret::MessageCreatePayload::with_content(
         arkret::StrandId::new("ak:strand:AT3ARBdH1FM6GjXK9ulTx-YMvQOXys39dlUzZV6KyID9").unwrap(),
-        "main",
+        "discussion",
         arkret::ContentBlock::text("forged proxy"),
     );
     let grant = "ak:grant:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";

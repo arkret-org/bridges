@@ -109,7 +109,7 @@ impl MessageContext {
                         .ok_or_else(|| BridgeError::App("portal Realm binding changed".into()))?;
                     let alias = row.portal_alias;
                     let bound = row.portal_strand_id.as_deref();
-                    let location = portal_location_ref(&config, &app_channel);
+                    let location = portal_location_ref(&config, &app_channel)?;
                     let realm = RealmId::new(realm_id.clone())?;
                     // §10.1 step 2: look for an existing portal strand.
                     let strand_id = match devices
@@ -348,10 +348,37 @@ impl MessageContext {
             || change
                 .source_event_id
                 .as_deref()
-                .is_some_and(|id| id != delivery_id)
+                .is_some_and(|id| id.is_empty() || id == change.app_message_id)
         {
             return Err(BridgeError::App("missing external change identity".into()));
         }
+        let revision = if change.source_event_id.is_none()
+            && matches!(change.change, AppMessageChange::Revise { .. })
+        {
+            let value = delivery_id
+                .strip_prefix("revision/")
+                .and_then(|raw| raw.parse::<arkret_canonical::Timestamp>().ok())
+                .map(|time| time.as_nanosecond())
+                .or_else(|| {
+                    delivery_id
+                        .strip_prefix("revision-number/")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(i128::from)
+                })
+                .or_else(|| {
+                    delivery_id
+                        .strip_prefix("revision-seconds/")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|v| i128::from(v) * 1_000_000_000)
+                });
+            if value.is_none() {
+                tracing::warn!("paused external edit without a stable action identity or revision");
+                return Err(BridgeError::App("unverifiable external edit order".into()));
+            }
+            value
+        } else {
+            None
+        };
         let external_target_event_id = change.app_message_id.clone();
         if external_target_event_id.is_empty() {
             return Err(BridgeError::App(
@@ -445,16 +472,35 @@ impl MessageContext {
                                 participant_authority_digest: None,
                                 audience_revision: None,
                             };
-                            managed_devices
-                                .submit_ghost_revision(
-                                    &gateway_actor,
-                                    &ghost,
-                                    &scope,
-                                    payload,
-                                    origin,
-                                    delivery_id,
-                                )
-                                .await?
+                            if let Some(revision) = revision {
+                                let Some(id) = managed_devices
+                                    .submit_versioned_ghost_revision(
+                                        &gateway_actor,
+                                        &ghost,
+                                        &scope,
+                                        payload,
+                                        origin,
+                                        revision,
+                                    )
+                                    .await?
+                                else {
+                                    return Ok(AppChangeOutcome::Ignored {
+                                        reason_code: "app_change_already_current",
+                                    });
+                                };
+                                id
+                            } else {
+                                managed_devices
+                                    .submit_ghost_revision(
+                                        &gateway_actor,
+                                        &ghost,
+                                        &scope,
+                                        payload,
+                                        origin,
+                                        delivery_id,
+                                    )
+                                    .await?
+                            }
                         }
                         AppMessageChange::SetReaction(desired) => {
                             let Some(id) = managed_devices

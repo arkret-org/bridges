@@ -83,9 +83,20 @@ impl BridgeError {
     }
 }
 
+fn arkret_failure(message: String, hint: arkret_wire::problem_details::RetryHint) -> BridgeError {
+    use arkret_wire::problem_details::RetryHint;
+    match hint {
+        RetryHint::MalformedOrOverflow => BridgeError::Rejected(message),
+        RetryHint::FloorMs(ms) => {
+            BridgeError::RateLimited(Some(std::time::Duration::from_millis(ms)))
+        }
+        RetryHint::Absent => BridgeError::Arkret(message),
+    }
+}
+
 impl From<arkret::Error> for BridgeError {
     fn from(e: arkret::Error) -> Self {
-        BridgeError::Arkret(e.to_string())
+        arkret_failure(e.to_string(), e.retry_hint())
     }
 }
 
@@ -97,7 +108,7 @@ impl From<arkret_event_draft::EventDraftError> for BridgeError {
 
 impl From<arkret::http_client::Error> for BridgeError {
     fn from(e: arkret::http_client::Error) -> Self {
-        BridgeError::Arkret(e.to_string())
+        arkret_failure(e.to_string(), e.retry_hint())
     }
 }
 
@@ -223,6 +234,19 @@ fn telegram_token_terminator(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::redact_sensitive_url_values;
+
+    #[test]
+    fn malformed_arkret_retry_hint_stays_terminal_before_send() {
+        use arkret_wire::problem_details::RetryHint;
+        assert!(
+            !super::arkret_failure("bad hint".into(), RetryHint::MalformedOrOverflow)
+                .before_send()
+                .is_retriable()
+        );
+        assert!(
+            matches!(super::arkret_failure("wait".into(), RetryHint::FloorMs(4200)), super::BridgeError::RateLimited(Some(delay)) if delay.as_millis() == 4200)
+        );
+    }
 
     #[test]
     fn redacts_sensitive_query_values() {

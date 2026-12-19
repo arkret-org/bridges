@@ -49,6 +49,7 @@ const RECORD_PREFIXES: &[&str] = &[
     "managed-owner-status/v1/",
     "managed-publication/v1/",
     "managed-reaction-selection/v1/",
+    "managed-edit-watermark/v1/",
     "managed-retired-device/v1/",
 ];
 

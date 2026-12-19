@@ -86,27 +86,33 @@ pub async fn send_json_accept_status(
 
 /// Preserve transient delivery failures for the next worker attempt.
 pub fn vendor_response_error(response: &reqwest::Response, detail: String) -> BridgeError {
-    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        let now = std::time::SystemTime::now();
-        let hint = response
+    // External vendors have their own body contracts. Honor only an explicit
+    // Retry-After here, without treating vendor JSON as an Arkret Problem.
+    if matches!(response.status().as_u16(), 429 | 503)
+        && response
             .headers()
-            .get_all(reqwest::header::RETRY_AFTER)
-            .iter()
-            .filter_map(|header| {
-                let value = header.to_str().ok()?.trim();
-                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-                    value
-                        .parse::<u64>()
-                        .ok()
-                        .map(std::time::Duration::from_secs)
-                } else {
-                    httpdate::parse_http_date(value)
-                        .ok()
-                        .map(|at| at.duration_since(now).unwrap_or_default())
-                }
-            })
-            .max();
-        return BridgeError::RateLimited(hint);
+            .contains_key(reqwest::header::RETRY_AFTER)
+    {
+        use arkret_wire::problem_details::RetryHint;
+        let hint = RetryHint::from_http(
+            response.status().as_u16(),
+            response
+                .headers()
+                .get_all(reqwest::header::RETRY_AFTER)
+                .iter()
+                .map(|line| line.as_bytes()),
+            None,
+            arkret_canonical::Timestamp::now(),
+        );
+        match hint {
+            RetryHint::MalformedOrOverflow => {
+                return BridgeError::Rejected("invalid Retry-After".into());
+            }
+            RetryHint::FloorMs(ms) => {
+                return BridgeError::RateLimited(Some(std::time::Duration::from_millis(ms)));
+            }
+            RetryHint::Absent => {}
+        }
     }
     vendor_http_error(response.status().as_u16(), detail)
 }

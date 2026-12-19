@@ -8,11 +8,13 @@ use arkret_bridge_runtime::{BridgeError, PreparedGhost, Result};
 use arkret_models_applet::{AppletBridgeErrorClass, GhostExternalTuple};
 use arkret_wire::{GhostActorId, RealmGhostId};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
+use crate::runtime;
 use crate::store::MessageStore;
 use crate::types::{InboundAppChange, InboundAppMessage};
-use crate::{EXTERNAL_REF_SCHEMA, runtime};
 
 pub(crate) fn external_id_object_ref_digest(value: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -324,14 +326,12 @@ fn business_origin_is_closed_and_channel_scoped() {
 }
 
 /// The external location reference identifying one app channel, in the §10.1
-/// match vocabulary (`protocol` / `network_id` / `location_id`).
-pub(crate) fn portal_location_ref(config: &runtime::Config, app_channel: &str) -> Value {
-    json!({
-        "schema": EXTERNAL_REF_SCHEMA,
-        "protocol": bridge_protocol(config),
-        "network_id": bridge_tenant(config),
-        "location_id": app_channel,
-    })
+/// match vocabulary (`protocol` / `instance_id` / `location_id`).
+pub(crate) fn portal_location_ref(config: &runtime::Config, app_channel: &str) -> Result<Value> {
+    Ok(serde_json::to_value(MessageChannel::configured(
+        config,
+        app_channel,
+    )?)?)
 }
 
 #[cfg(test)]

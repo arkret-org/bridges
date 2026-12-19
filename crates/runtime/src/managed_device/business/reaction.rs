@@ -211,9 +211,6 @@ impl ManagedDeviceRuntime {
         if scope.as_realm_scope() != Some(realm)
             || &self.gateway_for_realm(realm).await? != gateway
             || delivery_id.is_empty()
-            || origin
-                .get("event_id")
-                .is_some_and(|id| id.as_str() != Some(delivery_id))
         {
             return Err(BridgeError::App("invalid reaction delivery binding".into()));
         }
@@ -226,7 +223,7 @@ impl ManagedDeviceRuntime {
         };
         let key = format!(
             "managed-reaction-selection/v1/{}",
-            canonical_sha256(&(gateway, &actor, scope, origin, delivery_id, slot))?
+            canonical_sha256(&(gateway, &actor, scope, origin, delivery_id, message, slot))?
         );
         let digest = canonical_sha256(&(message, desired))?;
         for _ in 0..8 {

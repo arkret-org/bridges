@@ -716,6 +716,45 @@ pub struct BridgeAppletHandler {
 }
 
 #[cfg(feature = "web")]
+fn unique_location<'a, T>(
+    instances: impl Iterator<Item = &'a str>,
+    requested: Option<&str>,
+    mut resolve: impl FnMut(&str) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let mut found = None;
+    for id in instances.filter(|id| requested.is_none_or(|wanted| *id == wanted)) {
+        if let Some(row) = resolve(id)?
+            && found.replace(row).is_some()
+        {
+            return Err(BridgeError::Rejected(
+                "ambiguous location; specify instance_id".into(),
+            ));
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(all(test, feature = "web"))]
+#[test]
+fn ambiguous_location_requires_instance() {
+    let query = |instance| {
+        unique_location(["a", "b"].into_iter(), instance, |id| {
+            Ok(Some(id.to_owned()))
+        })
+    };
+    assert!(matches!(query(None), Err(BridgeError::Rejected(_))));
+    assert_eq!(query(Some("b")).unwrap().as_deref(), Some("b"));
+    assert!(query(Some("c")).unwrap().is_none());
+    assert_eq!(
+        unique_location(["a", "b"].into_iter(), None, |id| Ok(
+            (id == "b").then_some(1)
+        ))
+        .unwrap(),
+        Some(1)
+    );
+}
+
+#[cfg(feature = "web")]
 impl BridgeAppletHandler {
     pub(crate) fn resolve_location(
         &self,
@@ -726,7 +765,17 @@ impl BridgeAppletHandler {
         let Some(resolver) = &self.resolver else {
             return Ok(None);
         };
-        resolver.resolve_location(protocol, instance, external)
+        let Some(metadata) = resolver.resolve_protocol(protocol) else {
+            return Ok(None);
+        };
+        unique_location(
+            metadata
+                .instances
+                .iter()
+                .map(|entry| entry.instance_id.as_str()),
+            instance,
+            |id| resolver.resolve_location(protocol, Some(id), external),
+        )
     }
 
     /// Build the signed management receiver from the actual Service key and

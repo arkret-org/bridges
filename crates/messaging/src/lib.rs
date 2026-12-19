@@ -123,12 +123,6 @@ fn messaging_bridge_config(config: &runtime::Config) -> Result<MessagingBridgeCo
     })
 }
 
-// Not a `ak.`-prefixed id: the `ak.` namespace is reserved for spec-registered
-// protocol objects/operations/schemas. This is a bridge-private (applet-side)
-// provenance schema id, so it uses a reverse-domain product prefix to avoid
-// colliding with any future spec-defined messaging external_ref schema.
-pub(crate) const EXTERNAL_REF_SCHEMA: &str = "org.arkret.bridge.external_ref.messaging.v1";
-
 pub fn json_scalar_id_string(value: &Value) -> Option<String> {
     if let Some(s) = value.as_str() {
         (!s.is_empty()).then(|| s.to_owned())
@@ -252,7 +246,7 @@ impl MessageContext {
     /// `ak.profile.applet_bridge.v1` "bridge error event visibility" test item).
     ///
     /// Per §16 the bridge MUST NOT inline unauthorized external plaintext: the
-    /// payload binds only the external `protocol`/`network_id`/`location_id` and
+    /// payload binds only the external `protocol`/`instance_id`/`location_id` and
     /// the external event id (used as `failed_transaction_ref`) — never the
     /// message body. When the app channel has no realm mapping yet (provisioning
     /// or mapping gap) there is no realm to bind the error to, so emission is
@@ -299,7 +293,7 @@ impl MessageContext {
         // `failed_transaction_ref` points at the source external event, never the
         // body. external_ref carries only network coordinates (no plaintext).
         let failed_ref = external_id_object_ref_digest(&msg.app_message_id);
-        let external_ref = portal_location_ref(&self.inner.config, &msg.app_channel);
+        let external_ref = portal_location_ref(&self.inner.config, &msg.app_channel)?;
         let builder = AppletBridgeErrorBuilder::new(
             realm.clone(),
             AppletId::new(edge.applet_id().to_owned())?,
@@ -405,7 +399,7 @@ impl MessageContext {
     ) -> Result<()> {
         let edge = &self.inner.edge;
         let realm = RealmId::new(realm_id.to_owned())?;
-        let external_ref = portal_location_ref(&self.inner.config, app_channel);
+        let external_ref = portal_location_ref(&self.inner.config, app_channel)?;
         let builder = AppletBridgeErrorBuilder::new(
             realm.clone(),
             AppletId::new(edge.applet_id().to_owned())?,

@@ -499,7 +499,7 @@ impl ManagedDeviceRuntime {
             || p.applet_id.as_ref().map(|id| id.as_str()) != Some(self.edge.applet_id())
             || canonical_json_bytes(scopes)? != canonical_json_bytes(&record.plan.scopes)?
             || p.not_before != record.plan.not_before
-            || p.expires_at != Some(Some(record.plan.expires_at))
+            || p.expires_at != Some(record.plan.expires_at)
             || record.authorization.scope_ref
                 != (ScopeRef::RealmControl {
                     realm_id: record.creation_commit.require_realm_id()?.clone(),
@@ -657,7 +657,7 @@ impl ManagedDeviceRuntime {
                 plan.scopes.clone(),
             )),
             not_before: plan.not_before,
-            expires_at: Some(Some(plan.expires_at)),
+            expires_at: Some(plan.expires_at),
             authorization_binding_kind: DeviceAuthorizationBindingKind::RealmManagedDelegation,
             authorized_generation_ref: control.generation,
             expected_control_commit_id: Some(control.revision.commit_id.clone()),

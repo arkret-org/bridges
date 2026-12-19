@@ -4,6 +4,55 @@ use arkret_wire::GhostActorId;
 
 use super::*;
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditWatermark {
+    revision: String,
+    input_digest: String,
+    accepted: bool,
+}
+
+impl crate::managed_actor_authoring::DeviceValue for EditWatermark {
+    const PREFIX: &'static str = "managed-edit-watermark/v1/";
+}
+
+impl EditWatermark {
+    fn may_submit(&self, revision: i128, digest: &str) -> Result<bool> {
+        let previous = self
+            .revision
+            .parse::<i128>()
+            .map_err(|_| invalid("invalid external revision"))?;
+        if previous == revision && self.input_digest != digest {
+            return Err(invalid("external edit revision has conflicting content"));
+        }
+        if previous >= revision {
+            return Ok(previous == revision && !self.accepted);
+        }
+        if !self.accepted {
+            return Err(BridgeError::Database(
+                "previous external edit is still pending".into(),
+            ));
+        }
+        Ok(true)
+    }
+}
+
+#[test]
+fn external_edits_never_cross_an_unfinished_or_newer_revision() {
+    let mut mark = EditWatermark {
+        revision: "100".into(),
+        input_digest: "one".into(),
+        accepted: false,
+    };
+    assert!(mark.may_submit(100, "one").unwrap());
+    assert!(mark.may_submit(100, "two").is_err());
+    assert!(mark.may_submit(101, "two").is_err());
+    mark.accepted = true;
+    assert!(!mark.may_submit(99, "older").unwrap());
+    assert!(!mark.may_submit(100, "one").unwrap());
+    assert!(mark.may_submit(101, "two").unwrap());
+}
+
 pub(super) fn gateway_binding(
     external: &serde_json::Map<String, serde_json::Value>,
     strand_id: arkret::StrandId,
@@ -182,6 +231,69 @@ impl ManagedDeviceRuntime {
         .await
     }
 
+    /// Serialize unnumbered edits by the platform revision, never the arrival order.
+    pub async fn submit_versioned_ghost_revision<E: Serialize>(
+        &self,
+        gateway: &ActorId,
+        ghost: &GhostActorId,
+        scope: &ScopeRef,
+        payload: MessageRevisePayload,
+        external: E,
+        revision: i128,
+    ) -> Result<Option<String>> {
+        Self::validate_message(scope, payload.content.as_ref())?;
+        let origin = serde_json::to_value(external)?;
+        if origin.get("event_id").is_some() || revision <= 0 {
+            return Err(invalid("invalid unnumbered external edit"));
+        }
+        let key = format!(
+            "managed-edit-watermark/v1/{}",
+            canonical_sha256(&(gateway, ghost, scope, &origin, &payload.message_id))?
+        );
+        let digest = canonical_sha256(&payload)?;
+        let coordinate = format!("revision/{revision}");
+        for _ in 0..8 {
+            let previous = self.read(&key).await?;
+            if let Some(raw) = previous.as_ref() {
+                let current: EditWatermark = self.store.open(&key, raw)?;
+                if !current.may_submit(revision, &digest)? {
+                    return Ok(None);
+                }
+            }
+            let mut next = EditWatermark {
+                revision: revision.to_string(),
+                input_digest: digest.clone(),
+                accepted: false,
+            };
+            let reservation = self.store.seal(&key, &next)?;
+            if !self.cas(&key, previous, reservation.clone()).await? {
+                continue;
+            }
+            let result = self
+                .submit_content::<event_spec::MessageRevise, _>(
+                    gateway,
+                    scope,
+                    payload,
+                    origin,
+                    Some((ghost, &coordinate)),
+                )
+                .await?;
+            next.accepted = true;
+            if !self
+                .cas(&key, Some(reservation), self.store.seal(&key, &next)?)
+                .await?
+            {
+                return Err(BridgeError::Database(
+                    "external edit reservation changed".into(),
+                ));
+            }
+            return Ok(Some(result));
+        }
+        Err(BridgeError::Database(
+            "external edit reservation contended".into(),
+        ))
+    }
+
     pub async fn submit_ghost_revision<E: Serialize>(
         &self,
         gateway: &ActorId,
@@ -243,7 +355,7 @@ impl ManagedDeviceRuntime {
         let binding = gateway_binding(external, create.strand_id.clone())?;
         let location = serde_json::json!({
             "protocol": binding.protocol,
-            "network_id": binding.instance_id,
+            "instance_id": binding.instance_id,
             "location_id": binding.location_id,
         });
         self.find_portal_strand(

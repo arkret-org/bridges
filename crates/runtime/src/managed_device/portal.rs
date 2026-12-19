@@ -53,16 +53,10 @@ impl ManagedDeviceRuntime {
         bound: Option<&str>,
         access: PortalAccess,
     ) -> Result<Option<StrandId>> {
-        for key in ["protocol", "network_id", "location_id"] {
-            if !location
-                .get(key)
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-            {
-                return Err(invalid(
-                    "portal location must contain all three nonempty identifiers",
-                ));
-            }
+        if !valid_location(location) {
+            return Err(invalid(
+                "portal location requires exactly protocol, instance_id and location_id",
+            ));
         }
         let device = self.device_for_actor(actor).await?;
         let scope = &device.effective_scope;
@@ -123,13 +117,14 @@ impl ManagedDeviceRuntime {
                     "portal create differs from its admitted projection",
                 ));
             }
-            if full.event.external_ref.as_ref().is_some_and(|external| {
-                ["protocol", "network_id", "location_id"]
-                    .iter()
-                    .all(|key| external.get(*key) == location.get(*key))
-            }) && earliest
+            if full
+                .event
+                .external_ref
                 .as_ref()
-                .is_none_or(|(position, ..)| full.commit.stream_position < *position)
+                .is_some_and(|external| location_matches(external, location))
+                && earliest
+                    .as_ref()
+                    .is_none_or(|(position, ..)| full.commit.stream_position < *position)
             {
                 earliest = Some((full.commit.stream_position, strand_id.clone(), value));
             }
@@ -147,17 +142,109 @@ impl ManagedDeviceRuntime {
         };
         // Check the earliest binding after selection. A frozen discussion
         // cannot redirect traffic to a duplicate or cause a fresh create.
-        let track = strand
-            .pointer("/tracks/discussion")
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid("portal Strand has no discussion track"))?;
-        if access == PortalAccess::Write
-            && track
-                .get("enabled")
-                .is_some_and(|value| value != &Value::Bool(true))
-        {
-            return Err(invalid("portal discussion track is disabled"));
-        }
+        require_portal_access(strand, access)?;
         Ok(Some(id))
+    }
+}
+
+fn location_matches(
+    external: &std::collections::BTreeMap<String, Value>,
+    location: &Value,
+) -> bool {
+    external.len() == 3
+        && ["protocol", "instance_id", "location_id"]
+            .iter()
+            .all(|key| external.get(*key) == location.get(*key))
+}
+
+fn valid_location(location: &Value) -> bool {
+    location.as_object().is_some_and(|map| map.len() == 3)
+        && location["protocol"]
+            .as_str()
+            .is_some_and(arkret_wire::valid_ghost_protocol)
+        && ["instance_id", "location_id"].iter().all(|key| {
+            location[*key]
+                .as_str()
+                .is_some_and(|s| arkret_wire::validate_bounded_non_typed_identifier(s, 256).is_ok())
+        })
+}
+
+fn require_portal_access(strand: &Value, access: PortalAccess) -> Result<()> {
+    if access == PortalAccess::Read {
+        return Ok(());
+    }
+    if strand["state"] != "active" {
+        return Err(BridgeError::Rejected("strand_not_active".into()));
+    }
+    if !strand
+        .pointer("/tracks/discussion")
+        .and_then(Value::as_object)
+        .is_some_and(|track| track.get("enabled").is_none_or(|v| v == true))
+    {
+        return Err(BridgeError::Rejected("discussion_track_disabled".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    #[test]
+    fn signed_portal_roundtrip_requires_exact_instance_and_location() {
+        let location = json!({"protocol":"teams","instance_id":"A","location_id":"C"});
+        assert!(valid_location(&location));
+        let signed = serde_json::from_value(location.clone()).unwrap();
+        assert!(location_matches(&signed, &location));
+        for key in ["instance_id", "location_id"] {
+            let mut different = location.clone();
+            different[key] = json!("other");
+            assert!(!location_matches(&signed, &different));
+        }
+        let mut extra = location;
+        extra["external_id"] = json!("C");
+        assert!(!valid_location(&extra));
+    }
+    #[test]
+    fn portal_rejects_unregistered_message_tracks() {
+        use arkret_models_collaboration::events_payloads::MessageCreatePayload;
+        let mut payload = json!({
+            "strand_id":"ak:strand:AbrgMKK4KXMpRsGsFrsEQEsjo207metUd4zt8yjzB-UH",
+            "track_name":"discussion",
+            "content":{"kind":"ak.content.text","body":"valid track"}
+        });
+        assert!(serde_json::from_value::<MessageCreatePayload>(payload.clone()).is_ok());
+        for name in ["synthesis", "primary", "external-topic"] {
+            payload["track_name"] = json!(name);
+            assert!(serde_json::from_value::<MessageCreatePayload>(payload.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn portal_discussion_freeze_preserves_history() {
+        for (strand, reason) in [
+            (
+                json!({"state":"active","tracks":{"synthesis":{}}}),
+                "discussion_track_disabled",
+            ),
+            (
+                json!({"state":"active","tracks":{"discussion":{"enabled":false}}}),
+                "discussion_track_disabled",
+            ),
+            (json!({"state":"archived","tracks":{}}), "strand_not_active"),
+        ] {
+            assert!(require_portal_access(&strand, PortalAccess::Read).is_ok());
+            assert!(
+                matches!(require_portal_access(&strand, PortalAccess::Write), Err(BridgeError::Rejected(e)) if e == reason)
+            );
+        }
+        assert!(
+            require_portal_access(
+                &json!({"state":"active","tracks":{"discussion":{}}}),
+                PortalAccess::Write
+            )
+            .is_ok()
+        );
     }
 }

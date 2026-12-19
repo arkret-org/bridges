@@ -8,6 +8,7 @@ pub(crate) struct MessageResolver {
     instance_id: String,
     rate_limit: String,
     native_attachments: bool,
+    gateway_realms: Vec<String>,
 }
 
 impl MessageResolver {
@@ -31,6 +32,13 @@ impl MessageResolver {
             instance_id: crate::ghost::bridge_tenant(config),
             rate_limit,
             native_attachments,
+            gateway_realms: config
+                .arkret
+                .managed_actor_authoring
+                .gateway_actors
+                .iter()
+                .map(|gateway| gateway.realm_id.to_string())
+                .collect(),
         }
     }
 }
@@ -108,6 +116,24 @@ impl AppletResolver for MessageResolver {
     }
 
     fn resolve_realm(&self, realm_id_or_alias: &str) -> Option<ResolvedRealm> {
+        if arkret::RealmId::new(realm_id_or_alias).is_ok() {
+            let mut channels = self.store.channels_for_realm(realm_id_or_alias).ok()?;
+            return match channels.len() {
+                0 if !self
+                    .gateway_realms
+                    .iter()
+                    .any(|realm| realm == realm_id_or_alias) =>
+                {
+                    None
+                }
+                1 => channels.pop().map(|row| self.portal_view(row)),
+                _ => Some(ResolvedRealm {
+                    realm_id: realm_id_or_alias.into(),
+                    title: None,
+                    external_ref: None,
+                }),
+            };
+        }
         let row = self
             .store
             .channel_by_realm_or_alias(realm_id_or_alias)
@@ -125,12 +151,16 @@ impl AppletResolver for MessageResolver {
         if protocol != self.protocol || instance.is_some_and(|id| id != self.instance_id) {
             return Ok(None);
         }
-        Ok(self.store.portal_for_channel(external)?.and_then(|row| {
-            let alias = row.portal_alias.clone().filter(|name| !name.is_empty())?;
-            Some(crate::runtime::ResolvedLocation {
+        Ok(self.store.portal_for_channel(external)?.map(|row| {
+            let alias = row
+                .portal_alias
+                .clone()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| row.arkret_realm_id.clone());
+            crate::runtime::ResolvedLocation {
                 alias,
                 portal: self.portal_view(row),
-            })
+            }
         }))
     }
 }
@@ -147,6 +177,58 @@ impl MessageResolver {
                 display_name: None,
                 url: None,
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portal_realm_returns_only_unique_coordinates() {
+        let store = Arc::new(super::super::tests::sqlite_store("portal-resolution").unwrap());
+        let realm = arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
+            arkret::DigestSuite::Sha256,
+            [33; 32],
+        ))
+        .to_string();
+        let resolver = MessageResolver {
+            store: store.clone(),
+            protocol: "teams".into(),
+            instance_id: "tenant".into(),
+            rate_limit: String::new(),
+            native_attachments: false,
+            gateway_realms: vec![realm.clone()],
+        };
+        assert!(
+            resolver
+                .resolve_realm(&realm)
+                .unwrap()
+                .external_ref
+                .is_none()
+        );
+        for (channel, alias) in [("A", "first"), ("B", "second")] {
+            store
+                .upsert_channel_realm(channel, &realm, Some(alias))
+                .unwrap();
+            let view = resolver.resolve_realm(alias).unwrap();
+            let origin = view.external_ref.unwrap();
+            assert_eq!(origin.external_id, channel);
+            assert_eq!(origin.instance_id.as_deref(), Some("tenant"));
+            let location = resolver
+                .resolve_location("teams", Some("tenant"), channel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(location.portal.external_ref.unwrap(), origin);
+            assert!(
+                resolver
+                    .resolve_location("teams", Some("other"), channel)
+                    .unwrap()
+                    .is_none()
+            );
+            let by_id = resolver.resolve_realm(&realm).unwrap();
+            assert_eq!(by_id.external_ref.is_some(), channel == "A");
         }
     }
 }

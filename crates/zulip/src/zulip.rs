@@ -271,7 +271,12 @@ impl MessageBridge for ZulipApp {
                                     break;
                                 }
                             };
-                            let delivery = format!("{queue_id}:{id}");
+                            let delivery = match (&change, ev["edit_timestamp"].as_u64()) {
+                                (AppMessageChange::Revise { .. }, Some(version)) => {
+                                    format!("revision-seconds/{version}")
+                                }
+                                _ => format!("{queue_id}:{id}"),
+                            };
                             let mutation = InboundAppChange {
                                 app_channel: channel.clone(),
                                 app_user: actor.clone(),
