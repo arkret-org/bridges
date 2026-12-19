@@ -54,7 +54,7 @@ fn subject() -> RealmActorId {
             arkret::DigestSuite::Sha256,
             [41; 32],
         )),
-        arkret::DidCoreId::new("ak:did_core:web:manager-custody.invalid").unwrap(),
+        arkret::DidCoreId::new("ak:did_core:webvh:zmanagercustody").unwrap(),
     ).unwrap()
 }
 

@@ -519,7 +519,7 @@ mod tests {
                 arkret::DigestSuite::Sha256,
                 [byte; 32],
             )),
-            arkret::DidCoreId::new("ak:did_core:web:archive.invalid").unwrap(),
+            arkret::DidCoreId::new("ak:did_core:webvh:zarchive").unwrap(),
         ).unwrap()
     }
 
