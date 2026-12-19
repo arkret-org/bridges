@@ -66,7 +66,7 @@ metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 parking_lot = "0.12"
 quick-xml = { version = "0.42", features = ["serialize"] }
 rand_chacha = "0.10"
-reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls-no-provider", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls-no-provider", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 salvo = { version = "=2.0.0-rc.3", default-features = false, features = ["fix-http1-request-uri", "server", "server-handle", "http1", "http2", "rfc9457", "affix-state", "rate-limiter"] }
 serde = { version = "1.0", features = ["derive"] }

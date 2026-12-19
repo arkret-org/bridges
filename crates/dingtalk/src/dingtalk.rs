@@ -127,6 +127,30 @@ impl MessageBridge for DingTalkApp {
         Ok(AppMessageRef { app_message_id })
     }
 
+    async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
+        if channel.is_empty() || id.is_empty() {
+            return Err(BridgeError::App(
+                "DingTalk recall lacks a conversation or process key".into(),
+            ));
+        }
+        let token = self.access_token(&ctx).await?;
+        let response = send_json_expect_status(
+            ctx.http
+                .post("https://api.dingtalk.com/v1.0/robot/groupMessages/recall")
+                .header("x-acs-dingtalk-access-token", token)
+                .json(
+                    &json!({"robotCode":self.robot_code, "openConversationId":channel,
+                    "processQueryKeys":[id]}),
+                ),
+            "DingTalk group recall",
+        )
+        .await?;
+        if response.get("code").is_some() || response.get("success") == Some(&Value::Bool(false)) {
+            return Err(BridgeError::App("DingTalk rejected group recall".into()));
+        }
+        Ok(())
+    }
+
     fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         let app_secret = self.app_secret.clone();
         let body_hmac_secret = self.webhook_body_hmac_secret.clone();

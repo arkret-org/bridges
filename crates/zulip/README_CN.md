@@ -6,11 +6,11 @@ REST 接口。
 
 ## 架构
 
+- **消息变更** 订阅 `update_message` 和 `reaction`，按当前频道和话题核对目标。支持出站编辑、删除与标准表态。`delete_message` 也可能由失去访问权触发，不能据此代签撤回。
 - **入站(Zulip → arkret)**:`run` 先 `POST /api/v1/register` 建 event queue,再循环
   `GET /api/v1/events`(长轮询)拉取 `message` 事件 → `MessageContext::submit_app_message`
   → 核心构造并签名 `ak.message.create` 事件 → `events_submit` 提交到 arkret。
-- **出站(arkret → Zulip)**:arkret server 经 applet 端点
-  `POST /_arkret/edge/applet/transactions` 推送事件 → 核心入站队列 → `send_to_app`
+- **出站(arkret → Zulip)**:受管网关设备读取并验证原生事件，新消息调用 `send_to_app`，
   用 `ctx.http` `POST {site}/api/v1/messages`(HTTP basic auth:bot_email + api_key)发送。
 - **映射**:频道↔realm、消息↔event、用户↔actor 存于 diesel 数据库(默认 sqlite)。
 

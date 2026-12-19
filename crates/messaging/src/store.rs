@@ -328,10 +328,45 @@ impl MessageStore {
         })
     }
 
-    /// Resolve the target event for an app-side delete/recall. Delete webhooks
-    /// often identify the deleted message and deleter, not the original sender,
-    /// so this lookup intentionally does not participate in create-message
-    /// deduplication.
+    /// Some platforms omit the channel on changes to a globally identified
+    /// message. Never choose between multiple mappings, even across Realms.
+    pub(crate) async fn channel_for_app_message(
+        self: Arc<Self>,
+        protocol: String,
+        instance: String,
+        target: String,
+    ) -> Result<Option<String>> {
+        run_blocking(move || {
+            self.db
+                .block_on(self.unique_target_channel(&protocol, &instance, &target))
+        })
+        .await
+    }
+
+    async fn unique_target_channel(
+        &self,
+        protocol: &str,
+        instance: &str,
+        target: &str,
+    ) -> Result<Option<String>> {
+        use schema::message_mappings::dsl;
+        let mut conn = self.db.queries();
+        let mut channels = dsl::message_mappings
+            .filter(dsl::protocol.eq(protocol))
+            .filter(dsl::instance_id.eq(instance))
+            .filter(dsl::app_message_id.eq(target))
+            .limit(2)
+            .select(dsl::app_channel_id)
+            .load::<String>(&mut conn)
+            .await?;
+        Ok(if channels.len() == 1 {
+            channels.pop()
+        } else {
+            None
+        })
+    }
+
+    /// Changes identify the acting user, who need not be the original sender.
     pub fn event_for_channel_message_target(
         &self,
         app_channel: &MessageChannel,
@@ -722,6 +757,11 @@ mod tests {
             .unwrap();
         assert_eq!(mapping.app_channel_id, "123456");
         assert_eq!(mapping.app_message_id, "9876");
+        let target_channel = store
+            .db
+            .block_on(store.unique_target_channel("discord", "workspace", "9876"))
+            .unwrap();
+        assert_eq!(target_channel.as_deref(), Some("123456"));
         assert!(
             store
                 .app_message_for_event(&other, realm, event)

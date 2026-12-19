@@ -14,6 +14,7 @@ use std::sync::Arc;
 use arkret_bridge_messaging::runtime::{
     BridgeError, Result, bridge_retry_delay, redact_sensitive_url_values,
 };
+use arkret_bridge_messaging::{AppMessageChange, InboundAppChange, ReactionChange, ReactionEmoji};
 use arkret_bridge_messaging::{
     AppMessageRef, ExternalMediaRequest, InboundAppMessage, InboundMediaAuthorization,
     MessageBridge, MessageContext, OutboundAppMessage, SenderRenderStyle, send_json_expect,
@@ -77,16 +78,65 @@ impl ZulipApp {
         }
     }
 
-    /// Registers an event queue, returning `(queue_id, last_event_id)`.
-    async fn register(&self, ctx: &Arc<MessageContext>) -> Result<(String, i64)> {
+    fn message_url(&self, id: &str) -> Result<String> {
+        let number = id
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0 && value.to_string() == id)
+            .ok_or_else(|| BridgeError::App("Invalid Zulip message ID".into()))?;
+        Ok(format!("{}/api/v1/messages/{number}", self.site))
+    }
+
+    // Stream messages can move after the original mapping was recorded.
+    async fn current_url(&self, ctx: &MessageContext, channel: &str, id: &str) -> Result<String> {
+        let url = self.message_url(id)?;
+        if !channel.starts_with("pm/") {
+            let body = send_json_expect(
+                ctx.http
+                    .get(&url)
+                    .basic_auth(&self.bot_email, Some(&self.api_key)),
+                "Zulip current message",
+                zulip_result_ok,
+            )
+            .await?;
+            let message = &body["message"];
+            if message["type"] != "stream"
+                || message["stream_id"].as_u64().is_none()
+                || message["subject"].as_str().is_none()
+                || message["id"].as_u64().map(|v| v.to_string()).as_deref() != Some(id)
+                || zulip_app_channel(message) != channel
+            {
+                return Err(BridgeError::App(
+                    "Zulip target outside mapped channel".into(),
+                ));
+            }
+        }
+        Ok(url)
+    }
+
+    /// Bind the queue to its authenticated bot so mutation echoes cannot loop.
+    async fn register(&self, ctx: &Arc<MessageContext>) -> Result<(String, i64, u64)> {
         let url = format!("{}/api/v1/register", self.site);
-        // Subscribe only to message events.
+        let me = send_json_expect(
+            ctx.http
+                .get(format!("{}/api/v1/users/me", self.site))
+                .basic_auth(&self.bot_email, Some(&self.api_key)),
+            "Zulip bot identity",
+            zulip_result_ok,
+        )
+        .await?;
+        let bot_id = me["user_id"]
+            .as_u64()
+            .ok_or_else(|| BridgeError::App("Zulip bot identity missing".into()))?;
         let resp = ctx
             .http
             .post(&url)
             .basic_auth(&self.bot_email, Some(&self.api_key))
             .form(&[
-                ("event_types", "[\"message\"]"),
+                (
+                    "event_types",
+                    "[\"message\",\"update_message\",\"reaction\"]",
+                ),
                 ("apply_markdown", "false"),
             ])
             .send()
@@ -119,7 +169,7 @@ impl ZulipApp {
             .get("last_event_id")
             .and_then(|v| v.as_i64())
             .unwrap_or(-1);
-        Ok((queue_id, last_event_id))
+        Ok((queue_id, last_event_id, bot_id))
     }
 }
 
@@ -133,7 +183,7 @@ impl MessageBridge for ZulipApp {
         let events_url = format!("{}/api/v1/events", self.site);
         let mut register_attempt: u32 = 0;
         loop {
-            let (queue_id, mut last_event_id) = match self.register(&ctx).await {
+            let (queue_id, mut last_event_id, bot_id) = match self.register(&ctx).await {
                 Ok(queue) => queue,
                 Err(e) => {
                     let delay = bridge_retry_delay(register_attempt);
@@ -224,6 +274,46 @@ impl MessageBridge for ZulipApp {
                 for ev in events {
                     let event_id = ev.get("id").and_then(|v| v.as_i64());
                     if ev.get("type").and_then(|v| v.as_str()) != Some("message") {
+                        if let (Some(id), Some((target, actor, change))) =
+                            (event_id, zulip_change(ev, bot_id))
+                        {
+                            let channel = match ctx.channel_for_app_message(&target).await {
+                                Ok(Some(channel)) => channel,
+                                Ok(None) => {
+                                    last_event_id = last_event_id.max(id);
+                                    continue;
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error,"Zulip target lookup unavailable");
+                                    retry_poll = true;
+                                    break;
+                                }
+                            };
+                            let delivery = format!("{queue_id}:{id}");
+                            let mutation = InboundAppChange {
+                                app_channel: channel.clone(),
+                                app_user: actor.clone(),
+                                app_message_id: target.clone(),
+                                source_event_id: None,
+                                change,
+                            };
+                            let result = match self.current_url(&ctx, &channel, &target).await {
+                                Ok(_) => ctx.submit_app_change_delivery(mutation, &delivery).await,
+                                Err(error) => Err(error),
+                            };
+                            if let Err(error) = result {
+                                let source = InboundAppMessage {
+                                    app_channel: channel,
+                                    app_user: actor,
+                                    app_message_id: delivery,
+                                    body: String::new(),
+                                };
+                                if ctx.report_inbound_failure("zulip", &source, &error).await {
+                                    retry_poll = true;
+                                    break;
+                                }
+                            }
+                        }
                         if let Some(id) = event_id {
                             last_event_id = last_event_id.max(id);
                         }
@@ -241,7 +331,9 @@ impl MessageBridge for ZulipApp {
                         .get("sender_email")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
-                    if sender_email.eq_ignore_ascii_case(&self.bot_email) {
+                    if message["sender_id"].as_u64() == Some(bot_id)
+                        || sender_email.eq_ignore_ascii_case(&self.bot_email)
+                    {
                         if let Some(id) = event_id {
                             last_event_id = last_event_id.max(id);
                         }
@@ -332,6 +424,77 @@ impl MessageBridge for ZulipApp {
         }
     }
 
+    async fn revise_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        id: &str,
+        msg: OutboundAppMessage,
+    ) -> Result<()> {
+        let url = self.current_url(&ctx, &msg.app_channel, id).await?;
+        send_json_expect(
+            ctx.http
+                .patch(url)
+                .basic_auth(&self.bot_email, Some(&self.api_key))
+                .form(&[(
+                    "content",
+                    msg.rendered_body(SenderRenderStyle::MarkdownBold),
+                )]),
+            "Zulip edit",
+            zulip_result_ok,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
+        send_json_expect(
+            ctx.http
+                .delete(self.current_url(&ctx, channel, id).await?)
+                .basic_auth(&self.bot_email, Some(&self.api_key)),
+            "Zulip delete",
+            zulip_result_ok,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn react_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        channel: &str,
+        id: &str,
+        change: ReactionChange,
+    ) -> Result<()> {
+        let url = format!("{}/reactions", self.current_url(&ctx, channel, id).await?);
+        let (request, emoji) = match change {
+            ReactionChange::Add(e) => (ctx.http.post(url), e),
+            ReactionChange::Remove(e) => (ctx.http.delete(url), e),
+        };
+        let name = emoji
+            .shortcode_name()
+            .ok_or_else(|| BridgeError::App("No standard Zulip emoji name".into()))?;
+        let code = emoji
+            .as_str()
+            .chars()
+            .filter(|c| *c != '\u{fe0f}')
+            .map(|c| format!("{:04x}", c as u32))
+            .collect::<Vec<_>>()
+            .join("-");
+        send_json_expect(
+            request
+                .basic_auth(&self.bot_email, Some(&self.api_key))
+                .form(&[
+                    ("emoji_name", name),
+                    ("emoji_code", code.as_str()),
+                    ("reaction_type", "unicode_emoji"),
+                ]),
+            "Zulip reaction",
+            zulip_result_ok,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn send_to_app(
         &self,
         ctx: Arc<MessageContext>,
@@ -370,6 +533,45 @@ impl MessageBridge for ZulipApp {
             .unwrap_or_default();
         Ok(AppMessageRef { app_message_id: id })
     }
+}
+
+// A delete_message event can mean lost visibility. Only process events
+// carrying an actual actor and a definite content or reaction change.
+fn zulip_change(event: &Value, bot: u64) -> Option<(String, String, AppMessageChange)> {
+    let user = event["user_id"].as_u64()?;
+    let target = event["message_id"].as_u64()?;
+    if user == bot || user == 0 || target == 0 {
+        return None;
+    }
+    let change = match event["type"].as_str()? {
+        "update_message"
+            if event["rendering_only"] != true
+                && event.get("orig_content").is_some()
+                && event.get("orig_subject").is_none()
+                && event.get("new_stream_id").is_none() =>
+        {
+            let text = event["content"].as_str()?;
+            if text.is_empty() {
+                return None;
+            }
+            AppMessageChange::Revise(text.to_owned())
+        }
+        "reaction" if event["reaction_type"] == "unicode_emoji" => {
+            let text = event["emoji_code"]
+                .as_str()?
+                .split('-')
+                .map(|part| char::from_u32(u32::from_str_radix(part, 16).ok()?))
+                .collect::<Option<String>>()?;
+            let emoji = ReactionEmoji::unicode(&text)?;
+            AppMessageChange::Reaction(match event["op"].as_str()? {
+                "add" => ReactionChange::Add(emoji),
+                "remove" => ReactionChange::Remove(emoji),
+                _ => return None,
+            })
+        }
+        _ => return None,
+    };
+    Some((target.to_string(), user.to_string(), change))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

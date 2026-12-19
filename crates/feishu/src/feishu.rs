@@ -10,8 +10,9 @@ use std::time::Duration;
 use arkret_bridge_messaging::runtime::cache::TokenCache;
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
-    AppMessageRef, InboundAppMessage, MessageBridge, MessageContext, OutboundAppMessage,
-    SenderRenderStyle, VendorTokenCheck, fetch_vendor_token, send_json_expect, webhook,
+    AppMessageChange, AppMessageRef, InboundAppChange, InboundAppMessage, MessageBridge,
+    MessageContext, OutboundAppMessage, ReactionChange, ReactionEmoji, SenderRenderStyle,
+    VendorTokenCheck, fetch_vendor_token, send_json_expect, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
@@ -121,9 +122,123 @@ impl MessageBridge for FeishuApp {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_owned();
+        if !feishu_resource_id(&message_id) {
+            return Err(BridgeError::App(
+                "Feishu send returned no valid message id".into(),
+            ));
+        }
         Ok(AppMessageRef {
             app_message_id: message_id,
         })
+    }
+
+    async fn revise_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        app_message_id: &str,
+        msg: OutboundAppMessage,
+    ) -> Result<()> {
+        let url = feishu_message_url(app_message_id)?;
+        let token = self.access_token(&ctx).await?;
+        let text = msg.rendered_body(SenderRenderStyle::Plain);
+        send_json_expect(
+            ctx.http.put(url).bearer_auth(token).json(&json!({
+                "msg_type":"text","content":json!({"text":text}).to_string()
+            })),
+            "Feishu edit",
+            feishu_code_ok,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn redact_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        _app_channel: &str,
+        app_message_id: &str,
+    ) -> Result<()> {
+        let url = feishu_message_url(app_message_id)?;
+        let token = self.access_token(&ctx).await?;
+        send_json_expect(
+            ctx.http.delete(url).bearer_auth(token),
+            "Feishu recall",
+            feishu_code_ok,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn react_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        _app_channel: &str,
+        app_message_id: &str,
+        change: ReactionChange,
+    ) -> Result<()> {
+        let (add, emoji) = match change {
+            ReactionChange::Add(e) => (true, e),
+            ReactionChange::Remove(e) => (false, e),
+        };
+        let &(kind, _) = FEISHU_REACTIONS
+            .iter()
+            .find(|(_, v)| *v == emoji.as_str())
+            .ok_or_else(|| BridgeError::App("unsupported Feishu reaction".into()))?;
+        let url = format!("{}/reactions", feishu_message_url(app_message_id)?);
+        let token = self.access_token(&ctx).await?;
+        if add {
+            send_json_expect(
+                ctx.http
+                    .post(url)
+                    .bearer_auth(token)
+                    .json(&json!({"reaction_type":{"emoji_type":kind}})),
+                "Feishu add reaction",
+                feishu_code_ok,
+            )
+            .await?;
+            return Ok(());
+        }
+        // Feishu deletes by resource id. Resolve the bot's own reaction, including
+        // after restarts, without trusting a user's matching emoji.
+        let mut cursor = None::<String>;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let mut request = ctx
+                .http
+                .get(&url)
+                .bearer_auth(&token)
+                .query(&[("reaction_type", kind)]);
+            if let Some(next) = &cursor {
+                request = request.query(&[("page_token", next)]);
+            }
+            let page = send_json_expect(request, "Feishu list reactions", feishu_code_ok).await?;
+            if let Some(id) = own_reaction_id(&page, &self.app_id, kind)? {
+                send_json_expect(
+                    ctx.http.delete(format!("{url}/{id}")).bearer_auth(&token),
+                    "Feishu remove reaction",
+                    feishu_code_ok,
+                )
+                .await?;
+                return Ok(());
+            }
+            match page.pointer("/data/has_more").and_then(Value::as_bool) {
+                Some(false) => return Ok(()),
+                Some(true) => {
+                    cursor = webhook::non_empty_string_at(&page, "/data/page_token")
+                        .filter(|next| seen.insert(next.clone()));
+                    if cursor.is_none() {
+                        return Err(BridgeError::App(
+                            "invalid Feishu reaction pagination".into(),
+                        ));
+                    }
+                }
+                None => {
+                    return Err(BridgeError::App(
+                        "missing Feishu reaction pagination".into(),
+                    ));
+                }
+            }
+        }
     }
 
     fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
@@ -168,6 +283,60 @@ impl MessageBridge for FeishuApp {
                 .post(feishu_delivery),
         ))
     }
+}
+
+const FEISHU_REACTIONS: &[(&str, &str)] = &[
+    ("THUMBSUP", "👍"),
+    ("OK", "👌"),
+    ("SMILE", "🙂"),
+    ("LAUGH", "😆"),
+];
+
+fn feishu_resource_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn feishu_message_url(id: &str) -> Result<String> {
+    if !feishu_resource_id(id) {
+        return Err(BridgeError::App("invalid Feishu message id".into()));
+    }
+    Ok(format!("{FEISHU_BASE}/im/v1/messages/{id}"))
+}
+
+fn own_reaction_id<'a>(page: &'a Value, app: &str, kind: &str) -> Result<Option<&'a str>> {
+    let items = page
+        .pointer("/data/items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| BridgeError::App("invalid Feishu reactions page".into()))?;
+    for item in items {
+        if webhook::str_at(item, "/operator/operator_type") == Some("app")
+            && webhook::str_at(item, "/operator/operator_id") == Some(app)
+            && webhook::str_at(item, "/reaction_type/emoji_type") == Some(kind)
+        {
+            let id = webhook::str_at(item, "/reaction_id")
+                .filter(|id| feishu_resource_id(id))
+                .ok_or_else(|| BridgeError::App("invalid Feishu reaction id".into()))?;
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn feishu_reaction(event: &Value, add: bool) -> Option<ReactionChange> {
+    if webhook::str_at(event, "/operator_type") != Some("user") {
+        return None;
+    }
+    let kind = webhook::str_at(event, "/reaction_type/emoji_type")?;
+    let (_, symbol) = FEISHU_REACTIONS.iter().find(|(name, _)| *name == kind)?;
+    let emoji = ReactionEmoji::unicode(symbol)?;
+    Some(if add {
+        ReactionChange::Add(emoji)
+    } else {
+        ReactionChange::Remove(emoji)
+    })
 }
 
 fn receive_id_parts(channel: &str) -> (&str, &str) {
@@ -317,7 +486,57 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
     }
 
     let event = body.get("event").unwrap_or(&body);
-    if event.get("message").is_none() {
+    if let Some(kind @ ("im.message.reaction.created_v1" | "im.message.reaction.deleted_v1")) =
+        webhook::str_at(&body, "/header/event_type")
+    {
+        let Some(reaction) = feishu_reaction(event, kind == "im.message.reaction.created_v1")
+        else {
+            webhook::ok_json(res, json!({"ok":true}));
+            return;
+        };
+        let (Some(delivery), Some(target), Some(actor)) = (
+            webhook::non_empty_string_at(&body, "/header/event_id"),
+            webhook::non_empty_string_at(event, "/message_id"),
+            webhook::first_non_empty_string_at(
+                event,
+                &["/user_id/open_id", "/user_id/user_id", "/user_id/union_id"],
+            ),
+        ) else {
+            webhook::bad_request(res, "missing Feishu reaction identity");
+            return;
+        };
+        let channel = match state.ctx.channel_for_app_message(&target).await {
+            Ok(Some(channel)) => channel,
+            Ok(None) => {
+                // No uniquely mapped local destination. Never infer one from the actor.
+                webhook::ok_json(res, json!({"ok":true}));
+                return;
+            }
+            Err(_) => {
+                state.replay.forget(replay_key).await;
+                webhook::submission_retry(res);
+                return;
+            }
+        };
+        let change = InboundAppChange {
+            app_channel: channel,
+            app_user: actor,
+            app_message_id: target,
+            source_event_id: Some(delivery.clone()),
+            change: AppMessageChange::Reaction(reaction),
+        };
+        let outcome =
+            webhook::submit_change_deduped(&state.ctx, "feishu", &state.replay, &delivery, change)
+                .await;
+        if outcome == webhook::SubmitResponseBody::Retry {
+            state.replay.forget(replay_key).await;
+        }
+        webhook::respond_submit(res, outcome);
+        return;
+    }
+    if webhook::str_at(&body, "/header/event_type") != Some("im.message.receive_v1")
+        || webhook::str_at(event, "/sender/sender_type") != Some("user")
+    {
         webhook::ok_json(res, json!({ "ok": true }));
         return;
     }
@@ -366,6 +585,25 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feishu_reactions_match_the_user_event_and_bot_resource_separately() {
+        let mut item = json!({"operator_type":"user","reaction_type":{"emoji_type":"THUMBSUP"}});
+        assert_eq!(
+            feishu_reaction(&item, true),
+            Some(ReactionChange::Add(ReactionEmoji::unicode("👍").unwrap()))
+        );
+        item["operator_type"] = "app".into();
+        assert_eq!(feishu_reaction(&item, false), None);
+        let list = json!({"data":{"items":[
+            {"operator":{"operator_type":"user","operator_id":"user"},"reaction_type":{"emoji_type":"THUMBSUP"},"reaction_id":"user-entry"},
+            {"operator":{"operator_type":"app","operator_id":"bot"},"reaction_type":{"emoji_type":"THUMBSUP"},"reaction_id":"bot-entry"}
+        ]}});
+        assert_eq!(
+            own_reaction_id(&list, "bot", "THUMBSUP").unwrap(),
+            Some("bot-entry")
+        );
+    }
 
     /// Encrypt a plaintext JSON string the way Feishu does: AES-256-CBC under
     /// `SHA256(encrypt_key)`, with a 16-byte IV prepended to the ciphertext, the

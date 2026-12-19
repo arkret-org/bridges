@@ -6,6 +6,8 @@ use arkret_models_collaboration::events_payloads::{
 };
 
 use super::*;
+mod reactions;
+pub(super) use reactions::ActiveReaction;
 
 /// A local decrypted view, never a rewritten or newly signed protocol Event.
 #[derive(Clone, Serialize, Deserialize)]
@@ -13,6 +15,8 @@ use super::*;
 pub struct NativeContent {
     original: arkret::CommittedEventFullView,
     message: Option<MessageCreatePayload>,
+    revised_body: Option<String>,
+    reaction: Option<reactions::Projection>,
     attachments: Vec<NativeAttachment>,
     pub(super) attachments_opened: bool,
 }
@@ -32,6 +36,10 @@ impl NativeContent {
 
     pub fn message(&self) -> Option<&MessageCreatePayload> {
         self.message.as_ref()
+    }
+
+    pub fn revised_body(&self) -> Option<&str> {
+        self.revised_body.as_deref()
     }
 
     pub fn attachment_bytes(&self, reference: &str) -> Option<&[u8]> {
@@ -112,90 +120,161 @@ impl NativeContent {
         accepted: &arkret::CommittedEventFullView,
         group: &mut ArkretMlsGroup,
         root_context: &arkret_models_crypto::ContentRootContext,
+        reactions: &mut Vec<ActiveReaction>,
     ) -> Result<Option<Self>> {
+        use arkret::EventKind;
         let event = &original.event;
-        let message = if event.kind == arkret::EventKind::MessageCreate {
-            let mut message = event.as_message_create()?;
-            if message.content.is_some() || message.metadata.is_some() {
-                return Err(invalid(
-                    "activated MLS stream contains plaintext message data",
-                ));
-            }
+        let mut message = None;
+        let mut revised_body = None;
+        let mut reaction = None;
+        let is_reaction = matches!(
+            event.kind,
+            EventKind::ReactionAdd | EventKind::ReactionRemove
+        );
+        let window = if is_reaction {
+            Some(u64::try_from(event.created_at.as_millisecond()).map_err(invalid)? / 3_600_000)
+        } else {
+            None
+        };
+        let mut open = |envelope: &arkret::EncryptedEnvelope,
+                        content_type: &str|
+         -> Result<Vec<u8>> {
             let producer = group.original_content_endpoint(event).map_err(invalid)?;
             let sender = String::from_utf8(arkret::mls_basic_credential_identity(
                 event.actual_signer(),
             )?)
             .map_err(|e| invalid(e.to_string()))?;
-            let mut open =
-                |envelope: &arkret::EncryptedEnvelope, content_type: &str| -> Result<Vec<u8>> {
-                    if envelope.content_type != content_type
-                        || envelope.encryption_context.epoch() != group.epoch()
-                        || envelope.encryption_context.group_state_ref() != &accepted.event.event_id
-                    {
-                        return Err(invalid("message differs from its exact accepted MLS base"));
-                    }
-                    let header = envelope.reconstruct_pre_encryption_header(
-                        arkret::EncryptedPayloadScheme::EpochContentAead,
-                        event.scope_ref.clone(),
-                        event.kind.as_str(),
-                        &sender,
-                        None,
-                        arkret_models_crypto::EventContentMaterial::from_original(
-                            event,
-                            envelope,
-                            root_context.clone(),
-                            producer.clone(),
-                        )?,
-                    )?;
-                    let payload = arkret::mls::encrypted_envelope_to_payload_with_verified_header(
-                        envelope, header,
-                    )
+            if envelope.content_type != content_type
+                || envelope.encryption_context.epoch() != group.epoch()
+                || envelope.encryption_context.group_state_ref() != &accepted.event.event_id
+            {
+                return Err(invalid("message differs from its exact accepted MLS base"));
+            }
+            let header = envelope.reconstruct_pre_encryption_header(
+                arkret::EncryptedPayloadScheme::EpochContentAead,
+                event.scope_ref.clone(),
+                event.kind.as_str(),
+                &sender,
+                window,
+                arkret_models_crypto::EventContentMaterial::from_original(
+                    event,
+                    envelope,
+                    root_context.clone(),
+                    producer,
+                )?,
+            )?;
+            let payload =
+                arkret::mls::encrypted_envelope_to_payload_with_verified_header(envelope, header)
                     .map_err(|e| invalid(e.to_string()))?;
-                    group
-                        .decrypt_payload(&payload)
-                        .map_err(|e| invalid(e.to_string()))
-                };
-            let encrypted = message
-                .encrypted_content
-                .take()
-                .ok_or_else(|| invalid("activated MLS message has no encrypted content"))?;
-            let content_bytes = open(&encrypted, MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE)?;
-            let metadata_bytes = message
-                .encrypted_metadata
-                .take()
-                .map(|encrypted| open(&encrypted, MESSAGE_METADATA_MLS_CONTENT_TYPE))
+            group
+                .decrypt_payload(&payload)
+                .map_err(|e| invalid(e.to_string()))
+        };
+
+        if is_reaction {
+            let envelope = match event.kind {
+                EventKind::ReactionAdd => event.as_reaction_add()?.encrypted_payload,
+                _ => event.as_reaction_remove()?.encrypted_payload,
+            };
+            let bytes = envelope
+                .as_ref()
+                .map(|v| open(v, "application/json"))
                 .transpose()?;
-            // Authenticate every envelope before classifying plaintext. The
-            // caller persists this receive ratchet even when application data
-            // is rejected; cryptographic failures still return an error.
-            let decoded = (|| -> Result<MessageCreatePayload> {
-                message.content = Some(serde_json::from_slice(&content_bytes)?);
-                let content = message.content.as_ref().expect("just decoded").to_value()?;
-                arkret_models_collaboration::events_payloads::validate_content_block(&content)
-                    .map_err(|error| invalid(error.to_string()))?;
-                arkret_models_collaboration::events_payloads::validate_mentions_in_realm(
-                    &content,
-                    &event.require_realm_id()?,
+            let Ok(projection) = reactions::project(event, bytes.as_deref(), group, reactions)
+            else {
+                // An accepted replacement supersedes the prior source even
+                // when its plaintext is unsuitable for external delivery.
+                if event.kind == EventKind::ReactionAdd {
+                    let add = event.as_reaction_add()?;
+                    reactions.retain(|entry| {
+                        !entry.replaced_by(&event.actor_id, &add.target_ref, &add.key)
+                    });
+                }
+                return Ok(None);
+            };
+            reaction = Some(projection);
+        } else if matches!(
+            event.kind,
+            EventKind::MessageCreate | EventKind::MessageRevise
+        ) {
+            let (plaintext, encrypted, metadata) = if event.kind == EventKind::MessageCreate {
+                let mut payload = event.as_message_create()?;
+                let data = (
+                    payload.content.is_some() || payload.metadata.is_some(),
+                    payload.encrypted_content.take(),
+                    payload.encrypted_metadata.take(),
+                );
+                message = Some(payload);
+                data
+            } else {
+                let payload = event.as_message_revise()?;
+                (
+                    payload.content.is_some() || payload.metadata.is_some(),
+                    payload.encrypted_content,
+                    payload.encrypted_metadata,
                 )
-                .map_err(|error| invalid(error.to_string()))?;
-                message.metadata = metadata_bytes
+            };
+            if plaintext {
+                return Err(invalid(
+                    "activated MLS stream contains plaintext message data",
+                ));
+            }
+            let content_bytes = encrypted
+                .as_ref()
+                .map(|v| open(v, MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE))
+                .transpose()?;
+            let metadata_bytes = metadata
+                .as_ref()
+                .map(|v| open(v, MESSAGE_METADATA_MLS_CONTENT_TYPE))
+                .transpose()?;
+            // Consume every authenticated envelope before classifying the decoded view.
+            let decoded = (|| -> Result<()> {
+                let metadata = metadata_bytes
                     .as_deref()
                     .map(serde_json::from_slice)
                     .transpose()?;
-                Ok(message)
+                if let Some(message) = &mut message {
+                    message.metadata = metadata;
+                }
+                let Some(bytes) = content_bytes else {
+                    return if message.is_none() {
+                        Ok(())
+                    } else {
+                        Err(invalid("message content absent"))
+                    };
+                };
+                let block: arkret::ContentBlock = serde_json::from_slice(&bytes)?;
+                let value = block.to_value()?;
+                arkret_models_collaboration::events_payloads::validate_content_block(&value)
+                    .map_err(invalid)?;
+                arkret_models_collaboration::events_payloads::validate_mentions_in_realm(
+                    &value,
+                    &event.require_realm_id()?,
+                )
+                .map_err(invalid)?;
+                if let Some(message) = &mut message {
+                    message.content = Some(block);
+                } else if block.kind == arkret::ContentBlockKind::Text {
+                    revised_body = Some(block.body);
+                } else {
+                    return Err(invalid("adapter cannot replace media in a text edit"));
+                }
+                Ok(())
             })();
-            let Ok(message) = decoded else {
+            if decoded.is_err() {
                 return Ok(None);
-            };
-            Some(message)
-        } else if event.kind == arkret::EventKind::MessageRedact {
-            None
+            }
+        } else if event.kind == EventKind::MessageRedact {
+            let target = event.as_message_redact()?.message_id;
+            reactions.retain(|entry| entry.target != target.as_str());
         } else {
             return Err(invalid("native message delivery has another Event kind"));
-        };
+        }
         Ok(Some(Self {
             original: original.clone(),
             message,
+            revised_body,
+            reaction,
             attachments: Vec::new(),
             attachments_opened: false,
         }))
@@ -257,6 +336,55 @@ impl NativeContentRecipient {
     /// Local cancellation is synchronous, including cloned leases and late IO.
     pub fn check_incarnation(&self) -> Result<()> {
         self.client.check_context().map_err(Into::into)
+    }
+
+    /// Only the selected adapter delta can request disclosure of a cached
+    /// add. An exact removal does not grant historical read permission.
+    pub async fn reaction_change(
+        &self,
+        content: &NativeContent,
+        single: bool,
+    ) -> Result<Option<ReactionChange>> {
+        self.check_content(content)?;
+        let Some(projection) = content.reaction.as_ref() else {
+            return Ok(None);
+        };
+        let Some(change) = projection.change(single) else {
+            return Ok(None);
+        };
+        if let Some(id) = projection.source(change) {
+            let unavailable = || BridgeError::App("reaction source is no longer disclosed".into());
+            let response = match self.client.committed_event_get(id).await {
+                Err(arkret::http_client::Error::Api {
+                    status: 403 | 404 | 410,
+                    ..
+                }) => return Err(unavailable()),
+                result => result?,
+            };
+            let source = garth::own_station_results::consume_own_station_device_event(
+                &self.client,
+                id,
+                response,
+            )
+            .await
+            .map_err(invalid)?;
+            let arkret_wire::CommittedEventView::Full(full) = source.view().map_err(invalid)?
+            else {
+                return Err(unavailable());
+            };
+            if &full.event.event_id != id
+                || full.event.kind != arkret::EventKind::ReactionAdd
+                || full.event.scope_ref != self.scope
+                || full.event.as_reaction_add()?.target_ref
+                    != self.original.event.as_reaction_remove()?.target_ref
+            {
+                return Err(invalid(
+                    "reaction delivery source differs from its original",
+                ));
+            }
+        }
+        self.check_incarnation()?;
+        Ok(Some(change))
     }
 
     pub async fn validate_current(&self) -> Result<()> {

@@ -152,28 +152,19 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
         .flatten()
     {
         if let Some(delete) = line_unsend(event) {
-            let replay_key = format!(
-                "line:unsend:{}",
-                delete
-                    .source_event_id
-                    .as_deref()
-                    .unwrap_or(&delete.app_message_id)
-            );
-            match state.replay.check_and_record(replay_key.clone()).await {
-                Ok(webhook::ReplayGuardVerdict::Fresh) => {}
-                Ok(webhook::ReplayGuardVerdict::Replay) => continue,
-                Err(error) => {
-                    tracing::error!(%error, "LINE replay guard storage unavailable");
-                    retry = true;
-                    continue;
-                }
-            }
-            if let Err(error) = state.ctx.submit_app_change(delete).await
-                && error.is_retriable()
-            {
-                state.replay.forget(replay_key).await;
-                retry = true;
-            }
+            let Some(delivery) = delete.source_event_id.clone() else {
+                webhook::bad_request(res, "LINE unsend webhookEventId missing");
+                return;
+            };
+            let outcome = webhook::submit_change_deduped(
+                &state.ctx,
+                "line",
+                &state.replay,
+                &delivery,
+                delete,
+            )
+            .await;
+            retry |= outcome == webhook::SubmitResponseBody::Retry;
             continue;
         }
         if webhook::str_at(event, "/type") != Some("message") {
@@ -184,10 +175,11 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
             &["/source/groupId", "/source/roomId", "/source/userId"],
         )
         .unwrap_or_default();
-        let user = webhook::string_at(event, "/source/userId").unwrap_or_else(|| channel.clone());
-        let Some(message_id) =
-            webhook::first_non_empty_string_at(event, &["/message/id", "/webhookEventId"])
-        else {
+        let Some(user) = webhook::non_empty_string_at(event, "/source/userId") else {
+            tracing::warn!("LINE message has no attributable sender");
+            continue;
+        };
+        let Some(message_id) = webhook::non_empty_string_at(event, "/message/id") else {
             tracing::warn!("LINE message event missing message id; skipping");
             continue;
         };

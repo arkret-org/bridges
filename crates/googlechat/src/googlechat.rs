@@ -10,7 +10,8 @@ use arkret_bridge_messaging::runtime::cache::TokenCache;
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppMessageRef, InboundAppMessage, MessageBridge, MessageContext, OutboundAppMessage,
-    SenderRenderStyle, VendorTokenCheck, fetch_vendor_token, send_json_expect_status, webhook,
+    ReactionChange, SenderRenderStyle, VendorTokenCheck, fetch_vendor_token,
+    send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
@@ -46,6 +47,24 @@ fn default_token_uri() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_lookup_binds_app_reactions_to_the_mapped_message() {
+        let message = "spaces/team/messages/a.b";
+        assert_eq!(
+            google_message_url("spaces/team", message).unwrap(),
+            format!("{CHAT_API_BASE}/{message}")
+        );
+        let page = json!({"reactions":[{
+            "emoji":{"unicode":"👍"}, "user":{"type":"BOT"}, "name":"spaces/team/messages/a.b/reactions/x"
+        }]});
+        assert_eq!(
+            google_reaction_name(&page, message, "👍").unwrap(),
+            Some("spaces/team/messages/a.b/reactions/x")
+        );
+        assert!(google_message_url("spaces/other", message).is_err());
+        assert!(google_reaction_name(&page, "spaces/team/messages/c.d", "👍").is_err());
+    }
 
     #[test]
     fn default_token_uri_is_google_oauth_token_endpoint() {
@@ -138,17 +157,8 @@ impl MessageBridge for GoogleChatApp {
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        // app_channel is the space resource name, like `spaces/AAAAAAAAAAA`.
-        let space = msg
-            .app_channel
-            .strip_prefix("spaces/")
-            .filter(|id| {
-                !matches!(*id, "" | "." | "..")
-                    && !id.contains(['/', '\\', '?', '#', '%'])
-                    && !id.chars().any(char::is_control)
-            })
-            .ok_or_else(|| BridgeError::App("invalid Google Chat space resource name".into()))?;
-        let url = format!("{CHAT_API_BASE}/spaces/{space}/messages");
+        let space = google_space(&msg.app_channel)?;
+        let url = format!("{CHAT_API_BASE}/{space}/messages");
         let body = msg.rendered_body(SenderRenderStyle::Plain);
         let payload = json!({ "text": body });
 
@@ -160,14 +170,88 @@ impl MessageBridge for GoogleChatApp {
         .await?;
 
         // The message resource name returned on success looks like spaces/AAA/messages/BBB.CCC.
-        let message_id = value
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let name = webhook::str_at(&value, "/name").unwrap_or_default();
+        google_message_url(space, name)?;
         Ok(AppMessageRef {
-            app_message_id: message_id,
+            app_message_id: name.to_owned(),
         })
+    }
+
+    async fn revise_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        app_message_id: &str,
+        msg: OutboundAppMessage,
+    ) -> Result<()> {
+        let url = google_message_url(&msg.app_channel, app_message_id)?;
+        let token = self.bearer_token(&ctx).await?;
+        send_json_expect_status(
+            ctx.http
+                .patch(url)
+                .query(&[("updateMask", "text")])
+                .bearer_auth(token)
+                .json(&json!({"text":msg.rendered_body(SenderRenderStyle::Plain)})),
+            "Google Chat edit",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn redact_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        app_channel: &str,
+        app_message_id: &str,
+    ) -> Result<()> {
+        let url = google_message_url(app_channel, app_message_id)?;
+        let token = self.bearer_token(&ctx).await?;
+        google_delete(&ctx, &url, &token).await
+    }
+
+    async fn react_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        app_channel: &str,
+        app_message_id: &str,
+        change: ReactionChange,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/reactions",
+            google_message_url(app_channel, app_message_id)?
+        );
+        let token = self.bearer_token(&ctx).await?;
+        let (add, emoji) = match change {
+            ReactionChange::Add(e) => (true, e.as_str()),
+            ReactionChange::Remove(e) => (false, e.as_str()),
+        };
+        // A reaction is its own resource. Only select the calling app's exact emoji.
+        let filter = format!(r#"emoji.unicode = "{emoji}" AND user.name = "users/app""#);
+        let page = send_json_expect_status(
+            ctx.http
+                .get(&url)
+                .bearer_auth(&token)
+                .query(&[("filter", filter)]),
+            "Google Chat list own reactions",
+        )
+        .await?;
+        let existing = google_reaction_name(&page, app_message_id, emoji)?;
+        match (add, existing) {
+            (true, None) => {
+                send_json_expect_status(
+                    ctx.http
+                        .post(url)
+                        .bearer_auth(token)
+                        .json(&json!({"emoji":{"unicode":emoji}})),
+                    "Google Chat add reaction",
+                )
+                .await?;
+                Ok(())
+            }
+            (false, Some(name)) => {
+                google_delete(&ctx, &format!("{CHAT_API_BASE}/{name}"), &token).await
+            }
+            _ => Ok(()),
+        }
     }
 
     fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
@@ -182,6 +266,88 @@ impl MessageBridge for GoogleChatApp {
                 .post(googlechat_delivery),
         ))
     }
+}
+
+fn resource_segment(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+}
+
+fn google_space(channel: &str) -> Result<&str> {
+    channel
+        .strip_prefix("spaces/")
+        .is_some_and(resource_segment)
+        .then_some(channel)
+        .ok_or_else(|| BridgeError::App("invalid Google Chat space resource name".into()))
+}
+
+fn google_message_url(channel: &str, name: &str) -> Result<String> {
+    let space = google_space(channel)?;
+    if !name
+        .strip_prefix(&format!("{space}/messages/"))
+        .is_some_and(resource_segment)
+    {
+        return Err(BridgeError::App(
+            "Google Chat message does not belong to the mapped space".into(),
+        ));
+    }
+    Ok(format!("{CHAT_API_BASE}/{name}"))
+}
+
+fn google_reaction_name<'a>(
+    page: &'a Value,
+    message: &str,
+    emoji: &str,
+) -> Result<Option<&'a str>> {
+    let invalid = || BridgeError::App("ambiguous Google Chat app reaction".into());
+    if !page.is_object() || webhook::non_empty_string_at(page, "/nextPageToken").is_some() {
+        return Err(invalid());
+    }
+    let Some(items) = page.get("reactions") else {
+        return Ok(None);
+    };
+    let items = items.as_array().ok_or_else(invalid)?;
+    match items.as_slice() {
+        [] => Ok(None),
+        [item]
+            if webhook::str_at(item, "/emoji/unicode") == Some(emoji)
+                && webhook::str_at(item, "/user/type") == Some("BOT") =>
+        {
+            let name = webhook::str_at(item, "/name").ok_or_else(invalid)?;
+            if !name
+                .strip_prefix(&format!("{message}/reactions/"))
+                .is_some_and(resource_segment)
+            {
+                return Err(invalid());
+            }
+            Ok(Some(name))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+async fn google_delete(ctx: &MessageContext, url: &str, token: &str) -> Result<()> {
+    let response = ctx
+        .http
+        .delete(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|error| {
+            BridgeError::Runtime(format!(
+                "Google Chat delete failed: {}",
+                error.without_url()
+            ))
+        })?;
+    if response.status().is_success() || response.status().as_u16() == 404 {
+        return Ok(());
+    }
+    Err(arkret_bridge_messaging::vendor_http_error(
+        response.status().as_u16(),
+        format!("Google Chat delete failed: {}", response.status()),
+    ))
 }
 
 /// Replay/dedupe TTL keyed on the Chat `message.name` (contract G-4, extended
@@ -241,14 +407,23 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
         webhook::ok_json(res, json!({ "ok": true }));
         return;
     };
-    let channel = webhook::first_string_at(message, &["/space/name", "/thread/name"])
+    let channel = webhook::string_at(message, "/space/name")
         .or_else(|| webhook::string_at(&body, "/space/name"))
         .unwrap_or_default();
-    let user = webhook::first_string_at(&body, &["/user/name", "/sender/name"]).unwrap_or_default();
+    let Some(user) =
+        webhook::first_non_empty_string_at(&body, &["/user/name", "/message/sender/name"])
+    else {
+        webhook::bad_request(res, "Google Chat sender missing");
+        return;
+    };
     let Some(message_id) = webhook::non_empty_string_at(message, "/name") else {
         webhook::bad_request(res, "Google Chat message name missing");
         return;
     };
+    if google_message_url(&channel, &message_id).is_err() {
+        webhook::bad_request(res, "Google Chat message space mismatch");
+        return;
+    }
     // Replay/dedupe on the stable message resource name (contract G-4): the
     // JWT does not bind the body, so a captured request replays verbatim
     // inside the token lifetime without this guard.

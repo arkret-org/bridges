@@ -23,6 +23,8 @@ pub(super) struct ScopeStream {
     pending: BTreeMap<u64, CommittedEventView>,
     #[serde(default)]
     delivery: Option<NativeContent>,
+    #[serde(default)]
+    reactions: Vec<super::content::ActiveReaction>,
     // A bounded private diagnostic, containing ciphertext and signed originals
     // only. It is committed with the receive ratchet, never sent to a sink.
     last_rejected_content: Option<arkret::CommittedEventFullView>,
@@ -74,7 +76,13 @@ fn validate_state(saved: &ScopeStream, scope: &ScopeRef) -> Result<()> {
     if let Some(rejected) = &saved.last_rejected_content {
         let rejected_head = head(&CommittedEventView::Full(rejected.clone()));
         if rejected.event.scope_ref != *scope
-            || rejected.event.kind != EventKind::MessageCreate
+            || !matches!(
+                rejected.event.kind,
+                EventKind::MessageCreate
+                    | EventKind::MessageRevise
+                    | EventKind::ReactionAdd
+                    | EventKind::ReactionRemove
+            )
             || rejected_head.stream_ref != saved.processed_through.stream_ref
             || rejected_head.stream_position > saved.processed_through.stream_position
             || (rejected_head.stream_position == saved.processed_through.stream_position
@@ -357,6 +365,7 @@ impl ManagedDeviceRuntime {
         let mut accepted = actual_base;
         let mut advanced = false;
         let mut delivery = None;
+        let mut reactions = saved.map(|s| s.reactions.clone()).unwrap_or_default();
         let mut last_rejected_content = saved.and_then(|saved| saved.last_rejected_content.clone());
         let mut recovered = Vec::new();
         while let Some((position, row)) = pending.first_key_value() {
@@ -404,7 +413,11 @@ impl ManagedDeviceRuntime {
             if full.event.kind != EventKind::MlsCommit {
                 if matches!(
                     full.event.kind,
-                    EventKind::MessageCreate | EventKind::MessageRedact
+                    EventKind::MessageCreate
+                        | EventKind::MessageRedact
+                        | EventKind::MessageRevise
+                        | EventKind::ReactionAdd
+                        | EventKind::ReactionRemove
                 ) && !self.is_local_publication(&full.event).await?
                 {
                     let genesis = self
@@ -413,7 +426,13 @@ impl ManagedDeviceRuntime {
                     let context = self
                         .content_root_context(device, reader, &accepted, &group, &genesis)
                         .await?;
-                    delivery = NativeContent::decrypt(&full, &accepted, &mut group, &context)?;
+                    delivery = NativeContent::decrypt(
+                        &full,
+                        &accepted,
+                        &mut group,
+                        &context,
+                        &mut reactions,
+                    )?;
                     self.retain_original_content_roots(device, &full, &context, &group)
                         .await?;
                     self.retain_attachment_checkpoint(device, &accepted, &group)
@@ -494,6 +513,7 @@ impl ManagedDeviceRuntime {
             current,
             pending,
             delivery,
+            reactions,
             last_rejected_content,
         };
         validate_state(&next, &device.effective_scope)?;

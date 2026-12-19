@@ -47,6 +47,38 @@ impl SlackApp {
         }
     }
 
+    async fn mutation(
+        &self,
+        ctx: &MessageContext,
+        method: &'static str,
+        data: Value,
+    ) -> Result<()> {
+        let response = send_json_expect(
+            ctx.http
+                .post(format!("https://slack.com/api/{method}"))
+                .bearer_auth(&self.bot_token)
+                .json(&data),
+            method,
+            |body| {
+                slack_ok(body)
+                    || matches!(
+                        (method, body["error"].as_str()),
+                        ("reactions.add", Some("already_reacted"))
+                            | ("reactions.remove", Some("no_reaction"))
+                    )
+            },
+        )
+        .await?;
+        if matches!(method, "chat.update" | "chat.delete")
+            && (response["ts"] != data["ts"] || response["channel"] != data["channel"])
+        {
+            return Err(BridgeError::App(
+                "Slack mutation receipt has another target".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Call `apps.connections.open` to obtain a one-time socket mode wss URL.
     async fn open_socket_url(&self, ctx: &MessageContext) -> Result<String> {
         let resp = send_json_expect(
@@ -66,13 +98,21 @@ impl SlackApp {
     /// Handle a single socket mode envelope. Returns whether the envelope may be
     /// acked back to Slack. Retriable submit failures deliberately withhold the
     /// ack so Slack redelivers the envelope instead of silently dropping it.
-    async fn handle_envelope(&self, ctx: &Arc<MessageContext>, envelope: &Value) -> bool {
+    async fn handle_envelope(
+        &self,
+        ctx: &Arc<MessageContext>,
+        envelope: &Value,
+        bot_user: &str,
+    ) -> bool {
         if envelope["type"] != "events_api" {
             return true;
         }
         let event = envelope.pointer("/payload/event");
         let Some(event) = event else { return true };
         if let Some(change) = slack_change(&envelope["payload"]) {
+            if change.app_user == bot_user {
+                return true;
+            }
             return webhook::submit_change(ctx, "slack", change).await
                 != webhook::SubmitResponseBody::Retry;
         }
@@ -262,6 +302,26 @@ impl MessageBridge for SlackApp {
         // proves that the newly connected socket is healthy.
         let mut reconnect_attempt = 0_u32;
         loop {
+            // Reaction notifications carry the bot user ID without a bot_id marker.
+            let auth = send_json_expect(
+                ctx.http
+                    .post("https://slack.com/api/auth.test")
+                    .bearer_auth(&self.bot_token),
+                "Slack auth.test",
+                slack_ok,
+            )
+            .await;
+            let Some(bot_user) = auth
+                .as_ref()
+                .ok()
+                .and_then(|v| v["user_id"].as_str())
+                .filter(|id| !id.is_empty())
+            else {
+                tracing::warn!("Slack bot identity unavailable");
+                tokio::time::sleep(bridge_retry_delay(reconnect_attempt)).await;
+                reconnect_attempt = reconnect_attempt.saturating_add(1);
+                continue;
+            };
             let url = match self.open_socket_url(&ctx).await {
                 Ok(u) => u,
                 Err(e) => {
@@ -329,7 +389,7 @@ impl MessageBridge for SlackApp {
                 // failures we withhold the ack, letting Slack redeliver.
                 let should_ack =
                     if envelope.get("type").and_then(Value::as_str) == Some("events_api") {
-                        self.handle_envelope(&ctx, &envelope).await
+                        self.handle_envelope(&ctx, &envelope, bot_user).await
                     } else {
                         true
                     };
@@ -351,6 +411,44 @@ impl MessageBridge for SlackApp {
             tokio::time::sleep(bridge_retry_delay(reconnect_attempt)).await;
             reconnect_attempt = reconnect_attempt.saturating_add(1);
         }
+    }
+
+    async fn revise_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        id: &str,
+        msg: OutboundAppMessage,
+    ) -> Result<()> {
+        self.mutation(&ctx, "chat.update", json!({
+            "channel":msg.app_channel, "ts":id, "text":msg.rendered_body(SenderRenderStyle::SingleAsterisk),
+        })).await
+    }
+
+    async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
+        self.mutation(&ctx, "chat.delete", json!({"channel":channel,"ts":id}))
+            .await
+    }
+
+    async fn react_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        channel: &str,
+        id: &str,
+        change: ReactionChange,
+    ) -> Result<()> {
+        let (method, emoji) = match change {
+            ReactionChange::Add(emoji) => ("reactions.add", emoji),
+            ReactionChange::Remove(emoji) => ("reactions.remove", emoji),
+        };
+        let name = emoji
+            .shortcode_name()
+            .ok_or_else(|| BridgeError::App("no Slack shortcode for reaction".into()))?;
+        self.mutation(
+            &ctx,
+            method,
+            json!({"channel":channel,"timestamp":id,"name":name}),
+        )
+        .await
     }
 
     async fn send_to_app(

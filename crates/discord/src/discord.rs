@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
-    AppMessageRef, ExternalMediaRequest, InboundAppMessage, MessageBridge,
-    MessageBridgeCapabilities, MessageContext, OutboundAppMessage, SenderRenderStyle,
+    AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange, InboundAppMessage,
+    MessageBridge, MessageBridgeCapabilities, MessageContext, OutboundAppMessage, ReactionChange,
+    SenderRenderStyle,
 };
 use async_trait::async_trait;
 use serenity::all::{
-    ChannelId, CreateAttachment, CreateMessage, GatewayIntents, Http, Message, MessageId,
+    ChannelId, CreateAttachment, CreateMessage, EditMessage, GatewayIntents, Http, Message,
+    MessageId, MessageUpdateEvent,
 };
 use serenity::client::{Context as SerenityContext, EventHandler};
 
@@ -50,12 +52,12 @@ impl MessageBridge for DiscordApp {
         let mut client = serenity::Client::builder(&self.token, intents)
             .event_handler(Handler { ctx })
             .await
-            .map_err(|e| BridgeError::App(format!("failed to build serenity client: {e}")))?;
+            .map_err(|e| discord_error("Serenity client setup", e))?;
 
         client
             .start()
             .await
-            .map_err(|e| BridgeError::App(format!("serenity client failed: {e}")))
+            .map_err(|e| discord_error("serenity client", e))
     }
 
     async fn send_to_app(
@@ -77,7 +79,7 @@ impl MessageBridge for DiscordApp {
             let sent = channel
                 .send_message(self.http.as_ref(), message)
                 .await
-                .map_err(|e| BridgeError::App(format!("Discord file send failed: {e}")))?;
+                .map_err(|e| discord_error("Discord file send", e))?;
             return Ok(AppMessageRef {
                 app_message_id: sent.id.to_string(),
             });
@@ -86,10 +88,59 @@ impl MessageBridge for DiscordApp {
         let sent = channel
             .say(self.http.as_ref(), body)
             .await
-            .map_err(|e| BridgeError::App(format!("Discord send failed: {e}")))?;
+            .map_err(|e| discord_error("Discord send", e))?;
         Ok(AppMessageRef {
             app_message_id: sent.id.to_string(),
         })
+    }
+
+    async fn revise_in_app(
+        &self,
+        _ctx: Arc<MessageContext>,
+        app_message_id: &str,
+        msg: OutboundAppMessage,
+    ) -> Result<()> {
+        let channel = parse_discord_channel_id(&msg.app_channel)?;
+        let message = parse_discord_message_id(app_message_id)?;
+        let edit = EditMessage::new().content(msg.rendered_body(SenderRenderStyle::MarkdownBold));
+        channel
+            .edit_message(self.http.as_ref(), message, edit)
+            .await
+            .map_err(|e| discord_error("Discord edit", e))?;
+        Ok(())
+    }
+
+    async fn react_in_app(
+        &self,
+        _ctx: Arc<MessageContext>,
+        app_channel: &str,
+        app_message_id: &str,
+        change: ReactionChange,
+    ) -> Result<()> {
+        let channel = parse_discord_channel_id(app_channel)?;
+        let message = parse_discord_message_id(app_message_id)?;
+        match change {
+            ReactionChange::Add(emoji) => {
+                channel
+                    .create_reaction(
+                        self.http.as_ref(),
+                        message,
+                        serenity::all::ReactionType::Unicode(emoji.as_str().to_owned()),
+                    )
+                    .await
+            }
+            ReactionChange::Remove(emoji) => {
+                channel
+                    .delete_reaction(
+                        self.http.as_ref(),
+                        message,
+                        None,
+                        serenity::all::ReactionType::Unicode(emoji.as_str().to_owned()),
+                    )
+                    .await
+            }
+        }
+        .map_err(|e| discord_error("Discord reaction", e))
     }
 
     async fn redact_in_app(
@@ -100,23 +151,71 @@ impl MessageBridge for DiscordApp {
     ) -> Result<()> {
         let channel = parse_discord_channel_id(app_channel)?;
         let message = parse_discord_message_id(app_message_id)?;
-        channel
-            .delete_message(self.http.as_ref(), message)
-            .await
-            .map_err(|e| BridgeError::App(format!("Discord delete failed: {e}")))
+        match channel.delete_message(self.http.as_ref(), message).await {
+            Err(serenity::Error::Http(error))
+                if error
+                    .status_code()
+                    .is_some_and(|status| status.as_u16() == 404) =>
+            {
+                Ok(())
+            }
+            result => result.map_err(|e| discord_error("Discord delete", e)),
+        }
+    }
+}
+
+fn discord_error(operation: &str, error: serenity::Error) -> BridgeError {
+    use serenity::gateway::GatewayError;
+    use serenity::http::HttpError;
+    match error {
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response)) => {
+            arkret_bridge_messaging::vendor_http_error(
+                response.status_code.as_u16(),
+                format!(
+                    "{operation} failed: HTTP {}, Discord code {}",
+                    response.status_code, response.error.code
+                ),
+            )
+        }
+        serenity::Error::Http(HttpError::Request(error)) => {
+            let status = error.status();
+            let local = error.is_builder() || error.is_redirect();
+            let detail = format!("{operation} failed: {}", error.without_url());
+            if let Some(status) = status {
+                arkret_bridge_messaging::vendor_http_error(status.as_u16(), detail)
+            } else if local {
+                BridgeError::App(detail)
+            } else {
+                BridgeError::Runtime(detail)
+            }
+        }
+        serenity::Error::Io(_)
+        | serenity::Error::Tungstenite(_)
+        | serenity::Error::Gateway(
+            GatewayError::Closed(_)
+            | GatewayError::HeartbeatFailed
+            | GatewayError::ReconnectFailure
+            | GatewayError::ExpectedHello,
+        )
+        | serenity::Error::Http(HttpError::RateLimitI64F64 | HttpError::RateLimitUtf8) => {
+            BridgeError::Runtime(format!("{operation} transport or rate-limit failure"))
+        }
+        other => BridgeError::App(format!("{operation} failed: {other}")),
     }
 }
 
 fn parse_discord_channel_id(channel: &str) -> Result<ChannelId> {
     let channel_raw: u64 = channel
-        .parse()
+        .parse::<std::num::NonZeroU64>()
+        .map(std::num::NonZeroU64::get)
         .map_err(|_| BridgeError::App(format!("invalid Discord channel id: {channel}")))?;
     Ok(ChannelId::new(channel_raw))
 }
 
 fn parse_discord_message_id(message: &str) -> Result<MessageId> {
     let message_raw: u64 = message
-        .parse()
+        .parse::<std::num::NonZeroU64>()
+        .map(std::num::NonZeroU64::get)
         .map_err(|_| BridgeError::App(format!("invalid Discord message id: {message}")))?;
     Ok(MessageId::new(message_raw))
 }
@@ -128,6 +227,56 @@ struct Handler {
 
 #[async_trait]
 impl EventHandler for Handler {
+    async fn message_update(
+        &self,
+        _c: SerenityContext,
+        old: Option<Message>,
+        new: Option<Message>,
+        event: MessageUpdateEvent,
+    ) {
+        // Gateway updates also cover embeds, pins and other non-content fields.
+        let (Some(body), Some(edited)) = (event.content, event.edited_timestamp) else {
+            return;
+        };
+        let Some(author) = event
+            .author
+            .as_ref()
+            .or_else(|| new.as_ref().map(|m| &m.author))
+            .or_else(|| old.as_ref().map(|m| &m.author))
+        else {
+            return;
+        };
+        if author.bot || body.is_empty() || old.as_ref().is_some_and(|m| m.content == body) {
+            return;
+        }
+        let delivery = format!("discord:edit:{}:{edited}", event.id);
+        let change = InboundAppChange {
+            app_channel: event.channel_id.to_string(),
+            app_user: author.id.to_string(),
+            app_message_id: event.id.to_string(),
+            source_event_id: None,
+            change: AppMessageChange::Revise(body),
+        };
+        if let Err(error) = self
+            .ctx
+            .submit_app_change_delivery(change.clone(), &delivery)
+            .await
+        {
+            self.ctx
+                .report_inbound_failure(
+                    "discord",
+                    &InboundAppMessage {
+                        app_channel: change.app_channel,
+                        app_user: change.app_user,
+                        app_message_id: change.app_message_id,
+                        body: String::new(),
+                    },
+                    &error,
+                )
+                .await;
+        }
+    }
+
     async fn message(&self, _c: SerenityContext, m: Message) {
         if m.author.bot {
             return;
@@ -195,6 +344,15 @@ impl Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discord_transport_failures_can_be_retried() {
+        let failure = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert!(discord_error("Discord send", serenity::Error::Io(failure)).is_retriable());
+        let denied =
+            serenity::Error::Gateway(serenity::gateway::GatewayError::InvalidAuthentication);
+        assert!(!discord_error("Gateway", denied).is_retriable());
+    }
 
     #[test]
     fn discord_channel_id_parser_accepts_numeric_ids() {

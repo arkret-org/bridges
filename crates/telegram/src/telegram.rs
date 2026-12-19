@@ -16,7 +16,7 @@ use arkret_bridge_messaging::{
 use async_trait::async_trait;
 use teloxide_core::prelude::*;
 use teloxide_core::types::{
-    AllowedUpdate, ChatId, FileId, InputFile, Message, ReactionType, Update, UpdateKind,
+    AllowedUpdate, ChatId, FileId, InputFile, Message, MessageId, ReactionType, Update, UpdateKind,
 };
 
 /// Telegram bridge adapter.
@@ -96,6 +96,61 @@ impl MessageBridge for TelegramApp {
         }
     }
 
+    fn single_reaction_per_message(&self) -> bool {
+        true
+    }
+
+    async fn revise_in_app(
+        &self,
+        _ctx: Arc<MessageContext>,
+        id: &str,
+        msg: OutboundAppMessage,
+    ) -> Result<()> {
+        self.bot
+            .edit_message_text(
+                parse_telegram_chat_id(&msg.app_channel)?,
+                telegram_message_id(id)?,
+                msg.rendered_body(SenderRenderStyle::Plain),
+            )
+            .await
+            .map_err(telegram_error)?;
+        Ok(())
+    }
+
+    async fn redact_in_app(
+        &self,
+        _ctx: Arc<MessageContext>,
+        channel: &str,
+        id: &str,
+    ) -> Result<()> {
+        self.bot
+            .delete_message(parse_telegram_chat_id(channel)?, telegram_message_id(id)?)
+            .await
+            .map_err(telegram_error)?;
+        Ok(())
+    }
+
+    async fn react_in_app(
+        &self,
+        _ctx: Arc<MessageContext>,
+        channel: &str,
+        id: &str,
+        change: ReactionChange,
+    ) -> Result<()> {
+        let reactions = match change {
+            ReactionChange::Add(emoji) => vec![ReactionType::Emoji {
+                emoji: emoji.as_str().to_owned(),
+            }],
+            ReactionChange::Remove(_) => Vec::new(),
+        };
+        self.bot
+            .set_message_reaction(parse_telegram_chat_id(channel)?, telegram_message_id(id)?)
+            .reaction(reactions)
+            .await
+            .map_err(telegram_error)?;
+        Ok(())
+    }
+
     async fn send_to_app(
         &self,
         _ctx: Arc<MessageContext>,
@@ -139,6 +194,24 @@ impl MessageBridge for TelegramApp {
     }
 }
 
+fn telegram_error(error: teloxide_core::RequestError) -> BridgeError {
+    let detail = redact_sensitive_url_values(error.to_string());
+    match error {
+        teloxide_core::RequestError::Network(_) | teloxide_core::RequestError::RetryAfter(_) => {
+            BridgeError::Runtime(detail)
+        }
+        _ => BridgeError::App(detail),
+    }
+}
+
+fn telegram_message_id(raw: &str) -> Result<MessageId> {
+    raw.parse::<i32>()
+        .ok()
+        .filter(|id| *id > 0 && id.to_string() == raw)
+        .map(MessageId)
+        .ok_or_else(|| BridgeError::App("invalid Telegram message ID".into()))
+}
+
 async fn process_message(
     bot: &Bot,
     ctx: &Arc<MessageContext>,
@@ -152,15 +225,15 @@ async fn process_message(
     // these, but a group with privacy off (or multiple bots) can
     // surface them. The authoritative loop guard remains in the
     // shared layer (`on_native_content`).
-    if msg.from.as_ref().map(|user| user.is_bot).unwrap_or(false) {
-        return webhook::SubmitResponseBody::Accepted;
-    }
-    let channel = msg.chat.id.0.to_string();
-    let user = msg
+    let Some(sender) = msg
         .from
         .as_ref()
-        .map(|user| user.id.0.to_string())
-        .unwrap_or_default();
+        .filter(|u| !u.is_bot && msg.sender_chat.is_none())
+    else {
+        return webhook::SubmitResponseBody::Accepted;
+    };
+    let channel = msg.chat.id.0.to_string();
+    let user = sender.id.0.to_string();
 
     if let Some(text) = msg.text() {
         let inbound = InboundAppMessage {

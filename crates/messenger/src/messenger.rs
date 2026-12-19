@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
+use arkret_bridge_messaging::{AppMessageChange, InboundAppChange, ReactionChange, ReactionEmoji};
 use arkret_bridge_messaging::{
     AppMessageRef, ExternalMediaRequest, InboundAppMessage, MessageBridge, MessageContext,
     OutboundAppMessage, SenderRenderStyle, send_json_expect_status, webhook,
@@ -98,6 +99,51 @@ impl MessageBridge for MessengerApp {
         })
     }
 
+    fn single_reaction_per_message(&self) -> bool {
+        true
+    }
+
+    async fn react_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        channel: &str,
+        id: &str,
+        change: ReactionChange,
+    ) -> Result<()> {
+        let (action, payload) = match change {
+            ReactionChange::Add(emoji) => {
+                let name = match emoji.as_str() {
+                    "❤️" => "love",
+                    "👍" => "like",
+                    "👎" => "dislike",
+                    "😆" => "haha",
+                    "😮" => "wow",
+                    "😢" => "sad",
+                    "😡" => "angry",
+                    _ => return Err(BridgeError::App("Unsupported Messenger reaction".into())),
+                };
+                ("react", json!({"message_id":id, "reaction":name}))
+            }
+            ReactionChange::Remove(_) => ("unreact", json!({"message_id":id})),
+        };
+        let result = send_json_expect_status(
+            ctx.http
+                .post(self.send_api())
+                .bearer_auth(&self.page_access_token)
+                .json(
+                    &json!({"recipient":{"id":channel},"sender_action":action,"payload":payload}),
+                ),
+            "Messenger reaction",
+        )
+        .await?;
+        if result["recipient_id"] != channel {
+            return Err(BridgeError::App(
+                "Messenger did not confirm the target recipient".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         if self.verify_token.trim().is_empty() || self.app_secret.trim().is_empty() {
             return Err(BridgeError::Config(
@@ -170,6 +216,31 @@ async fn messenger_delivery(req: &mut Request, depot: &mut Depot, res: &mut Resp
         .await;
         retry |= outcome == webhook::SubmitResponseBody::Retry;
     }
+    if retry {
+        webhook::submission_retry(res);
+        return;
+    }
+    for entry in body["entry"].as_array().into_iter().flatten() {
+        for event in entry["messaging"].as_array().into_iter().flatten() {
+            let Some((delivery, change)) = messenger_change(entry, event) else {
+                continue;
+            };
+            if webhook::submit_change_deduped(
+                &state.ctx,
+                "messenger",
+                &state.replay,
+                &delivery,
+                change,
+            )
+            .await
+                == webhook::SubmitResponseBody::Retry
+            {
+                webhook::submission_retry(res);
+                return;
+            }
+        }
+    }
+
     for media in messenger_media(&body) {
         let replay_key = format!("messenger:media:{}", media.message_id);
         match state.replay.check_and_record(replay_key.clone()).await {
@@ -214,6 +285,57 @@ async fn messenger_delivery(req: &mut Request, depot: &mut Depot, res: &mut Resp
     }
 }
 
+fn messenger_change(entry: &Value, event: &Value) -> Option<(String, InboundAppChange)> {
+    let page = webhook::non_empty_string_at(entry, "/id")?;
+    let user = webhook::non_empty_string_at(event, "/sender/id")?;
+    if user == page
+        || event.pointer("/recipient/id")?.as_str()? != page
+        || event.pointer("/message/is_echo") == Some(&Value::Bool(true))
+    {
+        return None;
+    }
+    let (target, kind, coordinate, change) = if let Some(edit) = event.get("message_edit") {
+        (
+            webhook::non_empty_string_at(edit, "/mid")?,
+            "edit",
+            edit["num_edit"].as_u64()?,
+            AppMessageChange::Revise(webhook::non_empty_string_at(edit, "/text")?),
+        )
+    } else if let Some(reaction) = event.get("reaction") {
+        let emoji = match reaction["action"].as_str()? {
+            "react" => Some(ReactionEmoji::unicode(reaction["emoji"].as_str()?)?),
+            "unreact" => None,
+            _ => return None,
+        };
+        (
+            webhook::non_empty_string_at(reaction, "/mid")?,
+            reaction["action"].as_str()?,
+            event["timestamp"].as_u64()?,
+            AppMessageChange::SetReaction(emoji),
+        )
+    } else if event.pointer("/message/is_deleted") == Some(&Value::Bool(true)) {
+        (
+            webhook::non_empty_string_at(event, "/message/mid")?,
+            "unsend",
+            event["timestamp"].as_u64()?,
+            AppMessageChange::Redact(arkret_bridge_messaging::AppDeleteReason::UserDeleted),
+        )
+    } else {
+        return None;
+    };
+    let delivery = json!([page, user, target, kind, coordinate]).to_string();
+    Some((
+        delivery,
+        InboundAppChange {
+            app_channel: user.clone(),
+            app_user: user,
+            app_message_id: target,
+            source_event_id: None,
+            change,
+        },
+    ))
+}
+
 fn messenger_inbound_messages(body: &Value) -> Vec<InboundAppMessage> {
     let mut out = Vec::new();
     for entry in body
@@ -228,10 +350,11 @@ fn messenger_inbound_messages(body: &Value) -> Vec<InboundAppMessage> {
             .into_iter()
             .flatten()
         {
-            if event
-                .pointer("/message/is_echo")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+            if event.pointer("/message/is_deleted") == Some(&Value::Bool(true))
+                || event
+                    .pointer("/message/is_echo")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
             {
                 continue;
             }
@@ -278,10 +401,11 @@ fn messenger_media(body: &Value) -> Vec<MessengerMedia> {
             .into_iter()
             .flatten()
         {
-            if event
-                .pointer("/message/is_echo")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+            if event.pointer("/message/is_deleted") == Some(&Value::Bool(true))
+                || event
+                    .pointer("/message/is_echo")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
             {
                 continue;
             }

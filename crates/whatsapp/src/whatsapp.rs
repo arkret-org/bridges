@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
+use arkret_bridge_messaging::{AppMessageChange, InboundAppChange, ReactionChange, ReactionEmoji};
 use arkret_bridge_messaging::{
     AppMessageRef, ExternalMediaRequest, InboundAppMessage, MessageBridge, MessageContext,
     OutboundAppMessage, SenderRenderStyle, send_json_expect_status, webhook,
@@ -123,6 +124,38 @@ impl MessageBridge for WhatsAppApp {
         Ok(AppMessageRef { app_message_id })
     }
 
+    fn single_reaction_per_message(&self) -> bool {
+        true
+    }
+
+    async fn react_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        channel: &str,
+        id: &str,
+        change: ReactionChange,
+    ) -> Result<()> {
+        let emoji = match change {
+            ReactionChange::Add(emoji) => emoji.as_str(),
+            ReactionChange::Remove(_) => "",
+        };
+        let url = format!(
+            "https://graph.facebook.com/{}/{}/messages",
+            self.graph_api_version, self.phone_number_id
+        );
+        let result = send_json_expect_status(
+            ctx.http.post(url).bearer_auth(&self.access_token).json(
+                &serde_json::json!({"messaging_product":"whatsapp","to":channel,
+                    "type":"reaction","reaction":{"message_id":id,"emoji":emoji}}),
+            ),
+            "WhatsApp reaction",
+        )
+        .await?;
+        webhook::non_empty_string_at(&result, "/messages/0/id")
+            .ok_or_else(|| BridgeError::App("WhatsApp did not acknowledge the reaction".into()))?;
+        Ok(())
+    }
+
     fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         if self.verify_token.trim().is_empty() || self.app_secret.trim().is_empty() {
             return Err(BridgeError::Config(
@@ -211,6 +244,51 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
                 // media keeps local handling because it resolves Graph media
                 // before Arkret submit.
                 let replay_key = format!("whatsapp:{message_id}");
+
+                if message["type"] == "reaction" {
+                    if from.is_empty()
+                        || value
+                            .pointer("/metadata/phone_number_id")
+                            .and_then(Value::as_str)
+                            != Some(state.app.phone_number_id.as_str())
+                    {
+                        continue;
+                    }
+                    let Some(target) =
+                        webhook::non_empty_string_at(message, "/reaction/message_id")
+                    else {
+                        continue;
+                    };
+                    let emoji = match webhook::str_at(message, "/reaction/emoji") {
+                        Some("") => None,
+                        Some(raw) => {
+                            let Some(emoji) = ReactionEmoji::unicode(raw) else {
+                                continue;
+                            };
+                            Some(emoji)
+                        }
+                        None => continue,
+                    };
+                    let outcome = webhook::submit_change_deduped(
+                        &state.ctx,
+                        "whatsapp",
+                        &state.replay,
+                        &message_id,
+                        InboundAppChange {
+                            app_channel: from.clone(),
+                            app_user: from,
+                            app_message_id: target,
+                            source_event_id: Some(message_id.clone()),
+                            change: AppMessageChange::SetReaction(emoji),
+                        },
+                    )
+                    .await;
+                    if outcome == webhook::SubmitResponseBody::Retry {
+                        webhook::submission_retry(res);
+                        return;
+                    }
+                    continue;
+                }
 
                 if let Some(text) = webhook::str_at(message, "/text/body") {
                     let outcome = webhook::submit_deduped(

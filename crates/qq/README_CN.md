@@ -6,12 +6,12 @@ HTTP API(go-cqhttp / NapCat / Lagrange 等)或 **QQ 官方机器人**。
 
 ## 架构
 
+- **消息变更** OneBot v11 接收好友撤回和本人群撤回，按原消息编号调用 `delete_msg`。群管理员代撤不作为作者本人操作。
 - **入站(QQ → arkret)**:QQ 侧消息经 OneBot webhook 上报到达,由
   `MessageBridge::webhook_router` 暴露的路由先校验 `X-Signature`,再经 `webhook::submit` →
   `MessageContext::submit_app_message` 构造并签名 `ak.message.create` 事件 →
   `events_submit` 提交到 arkret;`run` 为保活循环。
-- **出站(arkret → QQ)**:arkret server 经 applet 端点
-  `POST /_arkret/edge/applet/transactions` 推送事件 → 核心入站队列 → `send_to_app`
+- **出站(arkret → QQ)**:受管网关设备读取并验证原生事件，新消息调用 `send_to_app`，
   用 `ctx.http` POST OneBot `send_msg`(或官方 `/channels/{id}/messages`)发到 QQ。
 - **映射**:频道↔realm、消息↔event、用户↔actor 存于 diesel 数据库(默认 sqlite)。
 

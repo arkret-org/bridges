@@ -4,6 +4,10 @@ Rust 实现的 **arkret ⇄ 飞书(Feishu / Lark)** 桥接。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧**仅使用**
 [`reqwest`](https://crates.io/crates/reqwest)(不引入飞书 SDK)。
 
+## 消息变更
+
+出站可编辑文本、撤回消息及增删本应用自己的[表情回复](https://open.larksuite.com/document/server-docs/im-v1/message-reaction/overview-of-message-reaction-resources)。请订阅 `im.message.reaction.created_v1` 和 `im.message.reaction.deleted_v1`。只有用户发起、消息能映射到唯一会话的表态才会入站。当前仅转换 `THUMBSUP`、`OK`、`SMILE`、`LAUGH`。飞书撤回事件缺少操作人，不能据此让原作者代签。
+
 ## 架构
 
 - **入站(飞书 → arkret)**:飞书通过「事件订阅」HTTP 回调推送

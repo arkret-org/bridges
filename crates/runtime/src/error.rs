@@ -107,7 +107,14 @@ impl From<horme::Error> for BridgeError {
 
 pub fn redact_sensitive_url_values(input: impl AsRef<str>) -> String {
     let mut value = input.as_ref().to_owned();
-    for key in ["access_token", "secret", "corpsecret", "appsecret", "guid"] {
+    for key in [
+        "access_token",
+        "secret",
+        "corpsecret",
+        "appsecret",
+        "password",
+        "guid",
+    ] {
         redact_query_value(&mut value, key);
     }
     redact_telegram_bot_token(&mut value);

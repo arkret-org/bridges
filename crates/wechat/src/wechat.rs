@@ -23,9 +23,9 @@ use salvo::affix_state;
 use salvo::prelude::*;
 use serde_json::{Value, json};
 
-/// WeChat API success flag: top-level `errcode == 0` (absent treated as 0).
+/// WeChat API success flag: top-level `errcode == 0`.
 fn wechat_errcode_ok(body: &Value) -> bool {
-    body.get("errcode").and_then(Value::as_i64).unwrap_or(0) == 0
+    body["errcode"].as_i64() == Some(0)
 }
 
 const WECHAT_OFFICIAL_BASE: &str = "https://api.weixin.qq.com/cgi-bin";
@@ -127,7 +127,7 @@ impl WechatApp {
                 fetch_vendor_token(
                     ctx.http.get(&url),
                     "WeChat token",
-                    VendorTokenCheck::JsonBody(wechat_errcode_ok),
+                    VendorTokenCheck::JsonBody(|body| body.get("errcode").is_none() || wechat_errcode_ok(body)),
                     "/access_token",
                     "/expires_in",
                     WECHAT_TOKEN_FALLBACK,
@@ -187,6 +187,25 @@ impl MessageBridge for WechatApp {
         Ok(AppMessageRef {
             app_message_id: message_id,
         })
+    }
+
+    async fn redact_in_app(&self, ctx: Arc<MessageContext>, _: &str, id: &str) -> Result<()> {
+        if !matches!(self.mode(), WechatMode::Work) || id.is_empty() {
+            return Err(BridgeError::App(
+                "Recall requires a WeCom application message ID".into(),
+            ));
+        }
+        let token = self.access_token(&ctx).await?;
+        send_json_expect(
+            ctx.http
+                .post(format!("{WECHAT_WORK_BASE}/message/recall"))
+                .query(&[("access_token", token)])
+                .json(&json!({"msgid": id})),
+            "WeCom recall",
+            wechat_errcode_ok,
+        )
+        .await?;
+        Ok(())
     }
 
     fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {

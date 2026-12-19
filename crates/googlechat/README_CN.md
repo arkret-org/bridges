@@ -4,6 +4,10 @@ Rust 实现的 **arkret ⇄ Google Chat** 桥接。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧仅用
 [`reqwest`](https://crates.io/crates/reqwest),不引入专有 SDK。对接 **Google Chat REST API**。
 
+## 消息变更
+
+出站支持编辑和删除本应用的消息。使用 [Chat 表态查询](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages.reactions/list)按 `users/app` 和 Unicode 表情精确定位本应用的表态。应用需要 `chat.bot` 授权并有权访问目标消息。当前挂载的[互动事件](https://developers.google.com/workspace/chat/api/reference/rest/v1/Event)入口没有订阅 Workspace Events 的消息变更通知。
+
 ## 架构
 
 - **入站(Google Chat → arkret)**:Google Chat 的 HTTP webhook 事件由

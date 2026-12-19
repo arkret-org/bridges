@@ -6,6 +6,7 @@ Rust 实现的 **arkret ⇄ 微信(企业微信 / 公众号)** 桥接。基于�
 
 ## 架构
 
+- **消息变更** 企业微信可凭应用消息的 `msgid` 撤回。公众号客服消息没有对应撤回路径。
 - **入站** 公众号与企业微信都必须配置 43 字符的 `app.encoding_aes_key`。桥接服务先验证回调的 `msg_signature`，再解密消息并核对接收方。企业微信还需设置 `agent_id`。
 - **出站** 受管设备读取消息后调用 `send_to_app`，
   用 `ctx.http` 先用 corp_id/corp_secret(或 app_id/app_secret)换 `access_token`,

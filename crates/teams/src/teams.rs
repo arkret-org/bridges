@@ -1,7 +1,7 @@
 //! Microsoft Teams adapter (Bot Framework).
 //!
-//! - Outbound (arkret → Teams): message creation and deletion use the Bot Framework Connector
-//!   activity endpoints after fetching an AAD client-credentials access token.
+//! - Outbound (arkret → Teams): message creation, edits, reactions and deletion use the Bot
+//!   Framework Connector activity endpoints after fetching an AAD client-credentials access token.
 //! - Inbound (Teams → arkret): the Bot Framework POSTs an Activity to the bot's `/api/messages` via
 //!   an HTTPS webhook.
 
@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arkret_bridge_messaging::runtime::cache::TokenCache;
-use arkret_bridge_messaging::runtime::{BridgeError, Result, redact_sensitive_url_values};
+use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppDeleteReason, AppMessageChange, AppMessageRef, InboundAppChange, InboundAppMessage,
-    MessageBridge, MessageContext, OutboundAppMessage, SenderRenderStyle, VendorTokenCheck,
-    fetch_vendor_token, send_json_expect_status, webhook,
+    MessageBridge, MessageContext, OutboundAppMessage, ReactionChange, ReactionEmoji,
+    SenderRenderStyle, VendorTokenCheck, fetch_vendor_token, send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
@@ -109,12 +109,66 @@ impl MessageBridge for TeamsApp {
         .await?;
 
         // Bot Framework returns { "id": "<activityId>" }.
-        let id = out
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let id = webhook::non_empty_string_at(&out, "/id")
+            .ok_or_else(|| BridgeError::App("Teams send returned no activity id".into()))?;
         Ok(AppMessageRef { app_message_id: id })
+    }
+
+    async fn revise_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        app_message_id: &str,
+        msg: OutboundAppMessage,
+    ) -> Result<()> {
+        let url = teams_activity_url(&self.service_url, &msg.app_channel, Some(app_message_id))?;
+        let token = self.access_token(&ctx).await?;
+        send_json_expect_status(
+            ctx.http.put(url).bearer_auth(token).json(&json!({
+                "type":"message", "id":app_message_id,
+                "text":msg.rendered_body(SenderRenderStyle::MarkdownBold),
+            })),
+            "Teams edit",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn react_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        app_channel: &str,
+        app_message_id: &str,
+        change: ReactionChange,
+    ) -> Result<()> {
+        let (add, emoji) = match change {
+            ReactionChange::Add(e) => (true, e),
+            ReactionChange::Remove(e) => (false, e),
+        };
+        let (kind, _) = TEAMS_REACTIONS
+            .iter()
+            .find(|(_, symbol)| *symbol == emoji.as_str())
+            .ok_or_else(|| BridgeError::App("unsupported Teams reaction".into()))?;
+        let mut url = teams_activity_url(&self.service_url, app_channel, Some(app_message_id))?;
+        url.path_segments_mut()
+            .map_err(|_| BridgeError::App("invalid Teams activity URL".into()))?
+            .extend(["reactions", *kind]);
+        let token = self.access_token(&ctx).await?;
+        let request = if add {
+            ctx.http.put(url)
+        } else {
+            ctx.http.delete(url)
+        };
+        let response = request.bearer_auth(token).send().await.map_err(|error| {
+            let detail = format!("Teams reaction failed: {}", error.without_url());
+            BridgeError::Runtime(detail)
+        })?;
+        if response.status().is_success() || (!add && response.status().as_u16() == 404) {
+            return Ok(());
+        }
+        Err(arkret_bridge_messaging::vendor_http_error(
+            response.status().as_u16(),
+            format!("Teams reaction failed: {}", response.status()),
+        ))
     }
 
     async fn redact_in_app(
@@ -137,9 +191,9 @@ impl MessageBridge for TeamsApp {
             .send()
             .await
             .map_err(|error| {
-                BridgeError::App(format!(
+                BridgeError::Runtime(format!(
                     "Teams delete request failed: {}",
-                    redact_sensitive_url_values(error.to_string())
+                    error.without_url()
                 ))
             })?;
         let status = response.status();
@@ -149,17 +203,10 @@ impl MessageBridge for TeamsApp {
             return Ok(());
         }
         if !status.is_success() {
-            let detail: String = response
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(2_048)
-                .collect();
-            return Err(BridgeError::App(format!(
-                "Teams delete failed status={status}: {}",
-                redact_sensitive_url_values(detail)
-            )));
+            return Err(arkret_bridge_messaging::vendor_http_error(
+                status.as_u16(),
+                format!("Teams delete failed: {status}"),
+            ));
         }
         Ok(())
     }
@@ -233,44 +280,30 @@ async fn teams_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response
         );
         return;
     }
-    let delete = match teams_inbound_delete(&body) {
-        Ok(delete) => delete,
+    match teams_inbound_changes(&body) {
         Err(message) => {
             webhook::bad_request(res, message);
             return;
         }
-    };
-    if let Some(delete) = delete {
-        let replay_key = format!(
-            "teams:message-delete:{}",
-            delete
-                .source_event_id
-                .as_deref()
-                .unwrap_or(&delete.app_message_id)
-        );
-        match state.replay.check_and_record(replay_key.clone()).await {
-            Ok(webhook::ReplayGuardVerdict::Fresh) => {}
-            Ok(webhook::ReplayGuardVerdict::Replay) => {
-                webhook::ok_json(res, json!({ "ok": true }));
-                return;
+        Ok(Some(changes)) => {
+            for (delivery, change) in changes {
+                let result = webhook::submit_change_deduped(
+                    &state.ctx,
+                    "teams",
+                    &state.replay,
+                    &delivery,
+                    change,
+                )
+                .await;
+                if result == webhook::SubmitResponseBody::Retry {
+                    webhook::submission_retry(res);
+                    return;
+                }
             }
-            Err(error) => {
-                webhook::replay_guard_unavailable(res, &error);
-                return;
-            }
+            webhook::ok_json(res, json!({"ok":true}));
+            return;
         }
-        match state.ctx.submit_app_change(delete).await {
-            Ok(_) => webhook::ok_json(res, json!({ "ok": true })),
-            Err(error) if error.is_retriable() => {
-                state.replay.forget(replay_key).await;
-                webhook::submission_retry(res);
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "Teams delete bridging failed permanently");
-                webhook::ok_json(res, json!({ "ok": true }));
-            }
-        }
-        return;
+        Ok(None) => {}
     }
     let inbound = match teams_inbound_activity(&body) {
         Ok(Some(inbound)) => inbound,
@@ -311,6 +344,9 @@ fn teams_activity_url(
     conversation_id: &str,
     activity_id: Option<&str>,
 ) -> Result<url::Url> {
+    if matches!(conversation_id, "" | "." | "..") || matches!(activity_id, Some("" | "." | "..")) {
+        return Err(BridgeError::App("invalid Teams activity resource".into()));
+    }
     let mut url = url::Url::parse(service_url)
         .map_err(|error| BridgeError::App(format!("invalid Teams service URL: {error}")))?;
     let mut segments = url.path_segments_mut().map_err(|_| {
@@ -326,28 +362,95 @@ fn teams_activity_url(
     Ok(url)
 }
 
-fn teams_inbound_delete(
-    body: &Value,
-) -> std::result::Result<Option<InboundAppChange>, &'static str> {
-    if body.get("type").and_then(Value::as_str) != Some("messageDelete") {
-        return Ok(None);
+// Connector reaction identifiers are vendor codes, not Unicode shortcodes.
+const TEAMS_REACTIONS: &[(&str, &str)] = &[
+    ("like", "👍"),
+    ("heart", "❤️"),
+    ("laugh", "😆"),
+    ("sad", "🙁"),
+    ("angry", "😠"),
+    ("surprised", "😮"),
+    ("smile", "🙂"),
+    ("cry", "😢"),
+    ("clap", "👏"),
+    ("no", "👎"),
+    ("1f44b_wavinghand", "👋"),
+    ("brokenheart", "💔"),
+];
+
+type TeamsChanges = Vec<(String, InboundAppChange)>;
+
+fn teams_inbound_changes(body: &Value) -> std::result::Result<Option<TeamsChanges>, &'static str> {
+    let kind = webhook::str_at(body, "/type").unwrap_or_default();
+    match kind {
+        "messageUpdate"
+            if webhook::str_at(body, "/channelData/eventType") == Some("editMessage") => {}
+        "messageDelete" | "messageReaction" => {}
+        _ => return Ok(None),
     }
-    let Some(app_message_id) = webhook::non_empty_string_at(body, "/replyToId") else {
-        return Err("Teams messageDelete replyToId missing");
-    };
-    let Some(app_channel) = webhook::non_empty_string_at(body, "/conversation/id") else {
-        return Err("Teams messageDelete conversation id missing");
-    };
-    let Some(app_user) = webhook::non_empty_string_at(body, "/from/id") else {
-        return Err("Teams messageDelete sender id missing");
-    };
-    Ok(Some(InboundAppChange {
-        app_channel,
-        app_user,
-        app_message_id,
-        source_event_id: webhook::non_empty_string_at(body, "/id"),
-        change: AppMessageChange::Redact(AppDeleteReason::AppRecall),
-    }))
+    let id = webhook::non_empty_string_at(body, "/id").ok_or("Teams activity id missing")?;
+    let channel = webhook::non_empty_string_at(body, "/conversation/id")
+        .ok_or("Teams conversation id missing")?;
+    let actor =
+        webhook::non_empty_string_at(body, "/from/id").ok_or("Teams activity actor missing")?;
+    let mut changes = Vec::new();
+    if kind == "messageReaction" {
+        let target = webhook::non_empty_string_at(body, "/replyToId")
+            .ok_or("Teams reaction target missing")?;
+        for (field, add) in [("reactionsRemoved", false), ("reactionsAdded", true)] {
+            let Some(data) = body.get(field) else {
+                continue;
+            };
+            for item in data.as_array().ok_or("invalid Teams reaction list")? {
+                let code = webhook::str_at(item, "/type").ok_or("Teams reaction type missing")?;
+                let Some(emoji) = TEAMS_REACTIONS
+                    .iter()
+                    .find(|(name, _)| *name == code)
+                    .and_then(|(_, symbol)| ReactionEmoji::unicode(symbol))
+                else {
+                    tracing::debug!("unsupported Teams reaction type");
+                    continue;
+                };
+                let reaction = if add {
+                    ReactionChange::Add(emoji)
+                } else {
+                    ReactionChange::Remove(emoji)
+                };
+                changes.push((
+                    id.clone(),
+                    InboundAppChange {
+                        app_channel: channel.clone(),
+                        app_user: actor.clone(),
+                        app_message_id: target.clone(),
+                        source_event_id: Some(id.clone()),
+                        change: AppMessageChange::Reaction(reaction),
+                    },
+                ));
+            }
+        }
+    } else {
+        // Edit and delete carry the *original* message id. replyToId may name a thread parent.
+        let timestamp = webhook::non_empty_string_at(body, "/timestamp")
+            .ok_or("Teams change timestamp missing")?;
+        let change = if kind == "messageUpdate" {
+            AppMessageChange::Revise(
+                webhook::non_empty_string_at(body, "/text").ok_or("Teams edit text missing")?,
+            )
+        } else {
+            AppMessageChange::Redact(AppDeleteReason::AppRecall)
+        };
+        changes.push((
+            format!("{kind}:{id}:{timestamp}"),
+            InboundAppChange {
+                app_channel: channel,
+                app_user: actor,
+                app_message_id: id,
+                source_event_id: None,
+                change,
+            },
+        ));
+    }
+    Ok(Some(changes))
 }
 
 fn teams_inbound_activity(
@@ -417,51 +520,39 @@ mod tests {
     }
 
     #[test]
-    fn teams_message_delete_maps_reply_target_and_actor() {
-        let body = json!({
-            "type": "messageDelete",
-            "id": "delete-activity-id",
-            "replyToId": "deleted-activity-id",
-            "conversation": {"id": "conversation-id"},
-            "from": {"id": "user-id"}
+    fn teams_changes_use_the_activity_target_and_per_action_identity() {
+        let mut body = json!({
+            "type":"messageUpdate", "id":"activity-id", "replyToId":"parent",
+            "timestamp":"2026-01-01T00:00:01Z","channelData":{"eventType":"editMessage"},
+            "conversation":{"id":"channel"},"from":{"id":"actor"},"text":"edited"
         });
-        let delete = teams_inbound_delete(&body)
-            .unwrap()
-            .expect("message delete");
-        assert_eq!(delete.app_channel, "conversation-id");
-        assert_eq!(delete.app_user, "user-id");
-        assert_eq!(delete.app_message_id, "deleted-activity-id");
-        assert_eq!(
-            delete.source_event_id.as_deref(),
-            Some("delete-activity-id")
-        );
+        let edit = teams_inbound_changes(&body).unwrap().unwrap().remove(0).1;
+        assert_eq!(edit.app_message_id, "activity-id");
+        assert_eq!(edit.change, AppMessageChange::Revise("edited".into()));
+        body["type"] = "messageDelete".into();
+        body["channelData"]["eventType"] = "softDeleteMessage".into();
+        let delete = teams_inbound_changes(&body).unwrap().unwrap().remove(0).1;
+        assert_eq!(delete.app_message_id, "activity-id");
         assert_eq!(
             delete.change,
             AppMessageChange::Redact(AppDeleteReason::AppRecall)
         );
-    }
-
-    #[test]
-    fn teams_message_delete_requires_target_conversation_and_actor() {
-        for body in [
-            json!({
-                "type": "messageDelete",
-                "conversation": {"id": "conversation-id"},
-                "from": {"id": "user-id"}
-            }),
-            json!({
-                "type": "messageDelete",
-                "replyToId": "deleted-activity-id",
-                "from": {"id": "user-id"}
-            }),
-            json!({
-                "type": "messageDelete",
-                "replyToId": "deleted-activity-id",
-                "conversation": {"id": "conversation-id"}
-            }),
-        ] {
-            assert!(teams_inbound_delete(&body).is_err());
-        }
+        body["type"] = "messageReaction".into();
+        body["reactionsRemoved"] = json!([{"type":"like"}]);
+        body["reactionsAdded"] = json!([{"type":"heart"}]);
+        let changes = teams_inbound_changes(&body).unwrap().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].1.app_message_id, "parent");
+        assert_eq!(
+            changes[0].1.change,
+            AppMessageChange::Reaction(ReactionChange::Remove(
+                ReactionEmoji::unicode("👍").unwrap()
+            ))
+        );
+        assert_eq!(
+            changes[1].1.change,
+            AppMessageChange::Reaction(ReactionChange::Add(ReactionEmoji::unicode("❤️").unwrap()))
+        );
     }
 
     #[test]

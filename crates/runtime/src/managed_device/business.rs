@@ -17,7 +17,7 @@ use arkret_models_kernel::governance::grant_constraint::{
 use super::*;
 
 mod gateway;
-mod reaction;
+pub(super) mod reaction;
 pub use reaction::{ReactionChange, ReactionEmoji};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -951,7 +951,12 @@ impl ManagedDeviceRuntime {
             external: external_map,
             author,
         } = intent;
-        let encrypt = K::KIND != arkret::EventKind::MessageRedact;
+        // The only outgoing remove is an exact self-removal. It copies
+        // active metadata and never touches MLS or the old ciphertext.
+        let encrypt = !matches!(
+            K::KIND,
+            arkret::EventKind::MessageRedact | arkret::EventKind::ReactionRemove
+        );
         if &device.effective_scope != scope || &device.actor_id != actor {
             return Err(invalid(
                 "content producer or scope differs from Device original",
@@ -1207,7 +1212,7 @@ impl ManagedDeviceRuntime {
                         }
                         value
                     }
-                    arkret::EventKind::ReactionAdd | arkret::EventKind::ReactionRemove => {
+                    arkret::EventKind::ReactionAdd => {
                         let arkret::EventContentRoutingContext::Reaction { routing_tag, .. } =
                             &routing
                         else {

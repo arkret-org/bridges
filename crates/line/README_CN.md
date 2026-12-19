@@ -5,6 +5,10 @@ Rust 实现的 **arkret ⇄ LINE** 桥接。基于共享核心
 [`reqwest`](https://crates.io/crates/reqwest) 直连
 [LINE Messaging API](https://developers.line.biz/en/reference/messaging-api/)。
 
+## 消息变更
+
+[撤回事件](https://developers.line.biz/en/docs/messaging-api/receiving-messages/#webhook-unsend-event)使用 `webhookEventId` 去重，使用 `unsend.messageId` 定位目标。缺失用户身份时不以群组身份代发。当前 Messaging API 适配器不支持编辑、表态或出站撤回。
+
 ## 架构
 
 - **入站(LINE → arkret)**:Messaging API 通过 webhook(POST,`X-Line-Signature`

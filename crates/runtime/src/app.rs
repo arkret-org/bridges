@@ -137,6 +137,7 @@ pub trait BridgeApp: Send + Sync + 'static {
     async fn on_native_content(
         &self,
         _ctx: Arc<BridgeContext>,
+        _recipient: &crate::managed_device::NativeContentRecipient,
         _content: &crate::managed_device::NativeContent,
     ) -> Result<()> {
         Err(BridgeError::App(
@@ -177,6 +178,8 @@ impl<A: BridgeApp> crate::managed_device::NativeContentSink for AppContentSink<A
         content: &crate::managed_device::NativeContent,
     ) -> Result<()> {
         recipient.check_incarnation()?;
-        self.app.on_native_content(self.ctx.clone(), content).await
+        self.app
+            .on_native_content(self.ctx.clone(), recipient, content)
+            .await
     }
 }

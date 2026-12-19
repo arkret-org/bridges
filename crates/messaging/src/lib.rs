@@ -24,7 +24,7 @@ pub mod webhook;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arkret::{AppletId, ContentBlock, Event, EventKind, MessageId, MessageRedactPayload, RealmId};
+use arkret::{AppletId, ContentBlock, EventKind, MessageId, MessageRedactPayload, RealmId};
 pub use arkret_bridge_runtime as runtime;
 use arkret_bridge_runtime::app::{BridgeApp, BridgeContext};
 use arkret_bridge_runtime::db::{DbReplayGuardStore, DbTokenStore};
@@ -631,15 +631,76 @@ impl MessageContext {
         Ok(mapping.arkret_actor_id)
     }
 
-    /// Serialize all mutations with creates on the same signed channel.
+    /// Replay windows may see several independent emoji deltas in one
+    /// delivery. Keep the same partitioning as the durable publication.
+    pub fn change_replay_key(&self, change: &InboundAppChange, delivery_id: &str) -> String {
+        let (action, key) = match &change.change {
+            AppMessageChange::Reaction(ReactionChange::Add(emoji)) => ("add", emoji.as_str()),
+            AppMessageChange::Reaction(ReactionChange::Remove(emoji)) => ("remove", emoji.as_str()),
+            AppMessageChange::SetReaction(_) => ("set", ""),
+            AppMessageChange::Revise(_) => ("revise", ""),
+            AppMessageChange::Redact(_) => ("redact", ""),
+        };
+        let bytes = serde_json::to_vec(&(
+            bridge_protocol(&self.inner.config),
+            bridge_tenant(&self.inner.config),
+            &change.app_channel,
+            &change.app_user,
+            &change.app_message_id,
+            delivery_id,
+            action,
+            key,
+        ))
+        .expect("string coordinates are serializable");
+        format!(
+            "change/{}",
+            arkret_canonical::canonical::sha256_digest(bytes)
+        )
+    }
+
+    /// Resolve an instance-wide external target when its webhook omits the channel.
+    pub async fn channel_for_app_message(&self, target: &str) -> Result<Option<String>> {
+        self.store
+            .clone()
+            .channel_for_app_message(
+                bridge_protocol(&self.inner.config),
+                bridge_tenant(&self.inner.config),
+                target.to_owned(),
+            )
+            .await
+    }
+
     pub async fn submit_app_change(&self, change: InboundAppChange) -> Result<AppChangeOutcome> {
+        let delivery = match &change.source_event_id {
+            Some(source) => source.clone(),
+            None if matches!(&change.change, AppMessageChange::Redact(_)) => {
+                change.app_message_id.clone()
+            }
+            None => return Err(BridgeError::App("missing external change identity".into())),
+        };
+        self.submit_app_change_delivery(change, &delivery).await
+    }
+
+    /// Keep a transport retry key separate from optional signed provenance.
+    /// All mutations serialize with creates on the same channel.
+    pub async fn submit_app_change_delivery(
+        &self,
+        change: InboundAppChange,
+        delivery_id: &str,
+    ) -> Result<AppChangeOutcome> {
         if let AppMessageChange::Redact(reason) = &change.change {
             if reason.redaction_reason().is_none() {
                 return Ok(AppChangeOutcome::Ignored {
                     reason_code: reason.ignored_reason_code(),
                 });
             }
-        } else if change.source_event_id.as_deref().is_none_or(str::is_empty) {
+        }
+        if delivery_id.is_empty()
+            || change
+                .source_event_id
+                .as_deref()
+                .is_some_and(|id| id != delivery_id)
+        {
             return Err(BridgeError::App("missing external change identity".into()));
         }
         let external_target_event_id = change.app_message_id.clone();
@@ -693,10 +754,6 @@ impl MessageContext {
                     let gateway_actor = managed_devices.gateway_for_realm(&realm).await?;
                     let scope = arkret::ScopeRef::Realm { realm_id: realm };
                     let origin = external_ref_for_change(&self.inner.config, &change)?;
-                    let delivery_id = change
-                        .source_event_id
-                        .as_deref()
-                        .unwrap_or(&change.app_message_id);
                     let target = || {
                         arkret_wire::EventId::new(target_event_id.clone())
                             .map(|id| MessageId::from_event_id(&id))
@@ -739,6 +796,25 @@ impl MessageContext {
                                     delivery_id,
                                 )
                                 .await?
+                        }
+                        AppMessageChange::SetReaction(desired) => {
+                            let Some(id) = managed_devices
+                                .submit_ghost_single_reaction(
+                                    &gateway_actor,
+                                    &ghost,
+                                    &scope,
+                                    target()?,
+                                    desired,
+                                    origin,
+                                    delivery_id,
+                                )
+                                .await?
+                            else {
+                                return Ok(AppChangeOutcome::Ignored {
+                                    reason_code: "app_reaction_unchanged",
+                                });
+                            };
+                            id
                         }
                         AppMessageChange::Reaction(reaction) => {
                             managed_devices
@@ -953,7 +1029,7 @@ pub async fn send_json_expect_status(
     label: &str,
 ) -> Result<Value> {
     let response = request.send().await.map_err(|e| {
-        BridgeError::App(format!(
+        BridgeError::Runtime(format!(
             "{label} request failed: {}",
             redact_sensitive_url_values(e.to_string())
         ))
@@ -967,7 +1043,7 @@ pub async fn send_json_expect_status(
     };
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| {
-        BridgeError::App(format!(
+        BridgeError::Runtime(format!(
             "{label} response interrupted (status={status}): {}",
             redact_sensitive_url_values(e.to_string())
         ))
@@ -984,16 +1060,25 @@ pub async fn send_json_expect_status(
         }
     }
     if !status.is_success() {
-        return Err(BridgeError::App(format!(
+        let detail = format!(
             "{label} failed status={status}: {}",
             redact_sensitive_url_values(String::from_utf8_lossy(&bytes).into_owned())
-        )));
+        );
+        return Err(vendor_http_error(status.as_u16(), detail));
     }
     serde_json::from_slice(&bytes).map_err(|error| {
         BridgeError::App(format!(
             "{label} response parse failed (status={status}): {error}"
         ))
     })
+}
+
+/// Preserve transient delivery failures for the next worker attempt.
+pub fn vendor_http_error(status: u16, detail: String) -> BridgeError {
+    match status {
+        408 | 429 | 500..=599 => BridgeError::Runtime(detail),
+        _ => BridgeError::App(detail),
+    }
 }
 
 #[async_trait]
@@ -1022,6 +1107,32 @@ pub trait MessageBridge: Send + Sync + 'static {
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef>;
+
+    async fn revise_in_app(
+        &self,
+        _ctx: Arc<MessageContext>,
+        _app_message_id: &str,
+        _msg: OutboundAppMessage,
+    ) -> Result<()> {
+        Err(BridgeError::App("outbound editing is unsupported".into()))
+    }
+
+    /// Select one active emoji when the app exposes a single bot reaction slot.
+    fn single_reaction_per_message(&self) -> bool {
+        false
+    }
+
+    async fn react_in_app(
+        &self,
+        _ctx: Arc<MessageContext>,
+        _app_channel: &str,
+        _app_message_id: &str,
+        _change: ReactionChange,
+    ) -> Result<()> {
+        Err(BridgeError::App(
+            "outbound reactions are unsupported".into(),
+        ))
+    }
 
     /// Forward a Arkret message redaction as an app-side deletion. The driver
     /// (`on_native_content`) already resolves the target `app_message_id` and
@@ -1084,20 +1195,15 @@ impl<M: MessageBridge> MessageAdapter<M> {
 impl<M: MessageBridge> MessageAdapter<M> {
     async fn handle_content(
         &self,
-        event: &Event,
-        plaintext: Option<&arkret::MessageCreatePayload>,
-        native: Option<&runtime::managed_device::NativeContent>,
+        recipient: &runtime::managed_device::NativeContentRecipient,
+        native: &runtime::managed_device::NativeContent,
     ) -> Result<()> {
-        if !matches!(
-            event.kind,
-            EventKind::MessageCreate | EventKind::MessageRedact
-        ) {
-            return Ok(());
-        }
+        let event = &native.original().event;
         let arkret::ScopeRef::Realm { realm_id } = &event.scope_ref else {
             return Ok(());
         };
-        let realm_id = realm_id.to_string();
+        let realm = realm_id;
+        let realm_id = realm.to_string();
         let Some(channel_realm) = self
             .ctx
             .store
@@ -1107,42 +1213,12 @@ impl<M: MessageBridge> MessageAdapter<M> {
         else {
             return Ok(());
         };
-        let channel = channel_realm.app_channel_id.clone();
-        let message_channel = MessageChannel::configured(&self.ctx.core().config, &channel)?;
-        // Deletion forwarding (arkret -> app): a `ak.message.redact` that targets
-        // an event we previously bridged is mapped to an app-side deletion via the
-        // adapter's `redact_in_app`. Honors the `disable_deletion_forwarding`
-        // switch.
-        if event.kind == EventKind::MessageRedact {
-            if messaging_bridge_config(&self.ctx.core().config)?.disable_deletion_forwarding {
-                return Ok(());
-            }
-            // `payload.message_id` is the single registered target carrier; the
-            // bridge index is keyed by the create Event id, so retype it back.
-            let target = event
-                .as_message_redact()
-                .map_err(|error| BridgeError::Arkret(error.to_string()))?
-                .message_id
-                .event_id()
-                .to_string();
-            let Some(mapping) = self
-                .ctx
-                .store
-                .clone()
-                .app_message_for_event_async(message_channel, realm_id, target)
-                .await?
-            else {
-                return Ok(());
-            };
-            self.user
-                .redact_in_app(
-                    self.ctx.clone(),
-                    &mapping.app_channel_id,
-                    &mapping.app_message_id,
-                )
-                .await?;
+        if self.ctx.managed_devices.gateway_for_realm(realm).await? != *recipient.actor_id() {
+            // Other locally managed Bots have independent private streams.
             return Ok(());
         }
+        let channel = channel_realm.app_channel_id.clone();
+        let message_channel = MessageChannel::configured(&self.ctx.core().config, &channel)?;
         // Loop prevention: skip events this bridge itself submitted (app ->
         // arkret), which the server echoes back. Only signature-covered fields
         // are consulted for Service events. Native Device publications are
@@ -1155,6 +1231,101 @@ impl<M: MessageBridge> MessageAdapter<M> {
         }
         if event.actor_id == service_actor {
             return Ok(());
+        }
+        if event.kind != EventKind::MessageCreate {
+            let target = match event.kind {
+                EventKind::MessageRedact => {
+                    if messaging_bridge_config(&self.ctx.core().config)?.disable_deletion_forwarding
+                    {
+                        return Ok(());
+                    }
+                    event.as_message_redact()?.message_id
+                }
+                EventKind::MessageRevise => event.as_message_revise()?.message_id,
+                EventKind::ReactionAdd => MessageId::new(event.as_reaction_add()?.target_ref)?,
+                EventKind::ReactionRemove => {
+                    MessageId::new(event.as_reaction_remove()?.target_ref)?
+                }
+                _ => return Ok(()),
+            };
+            let Some(mapping) = self
+                .ctx
+                .store
+                .clone()
+                .app_message_for_event_async(
+                    message_channel,
+                    realm_id.clone(),
+                    target.event_id().to_string(),
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            let id = &mapping.app_message_id;
+            let result = match event.kind {
+                EventKind::MessageRedact => {
+                    self.user
+                        .redact_in_app(self.ctx.clone(), &channel, id)
+                        .await
+                }
+                EventKind::MessageRevise => {
+                    let Some(body) = native.revised_body() else {
+                        return Ok(());
+                    };
+                    let msg = OutboundAppMessage {
+                        app_channel: channel.clone(),
+                        sender_display: sender_display_for_event(
+                            self.ctx.store.clone(),
+                            event.actor_id.clone(),
+                            event.executed_by.clone(),
+                        )
+                        .await?,
+                        body: body.to_owned(),
+                        attachment: None,
+                    };
+                    self.user.revise_in_app(self.ctx.clone(), id, msg).await
+                }
+                _ => {
+                    match recipient
+                        .reaction_change(native, self.user.single_reaction_per_message())
+                        .await
+                    {
+                        Ok(Some(change)) => {
+                            self.user
+                                .react_in_app(self.ctx.clone(), &channel, id, change)
+                                .await
+                        }
+                        Ok(None) => return Ok(()),
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            if let Err(error) = &result {
+                if !error.is_retriable() {
+                    // A deterministic vendor refusal must have a durable
+                    // admin-visible outcome before it can leave the queue.
+                    return self
+                        .ctx
+                        .emit_outbound_bridge_error(
+                            &realm_id,
+                            &channel,
+                            event.event_id.as_str(),
+                            error,
+                            false,
+                        )
+                        .await;
+                }
+                self.ctx
+                    .report_outbound_bridge_error(
+                        &realm_id,
+                        &channel,
+                        event.event_id.as_str(),
+                        error,
+                        error.is_retriable(),
+                    )
+                    .await;
+            }
+            return result;
         }
         let event_id = event.event_id.to_string();
         if self
@@ -1180,13 +1351,10 @@ impl<M: MessageBridge> MessageAdapter<M> {
             Some(strand_id) => strand_id,
             None => self.ctx.ensure_portal_strand(&channel, &realm_id).await?,
         };
-        let payload = match plaintext {
-            Some(payload) => payload.clone(),
-            None => event
-                .as_message_create()
-                .map_err(|error| BridgeError::Arkret(error.to_string()))?,
-        };
-        if extract_strand_id(&payload) != Some(portal_strand.as_str()) {
+        let payload = native
+            .message()
+            .ok_or_else(|| BridgeError::Arkret("verified native message body is absent".into()))?;
+        if extract_strand_id(payload) != Some(portal_strand.as_str()) {
             tracing::debug!(
                 realm = %realm_id,
                 portal_strand = %portal_strand,
@@ -1194,14 +1362,14 @@ impl<M: MessageBridge> MessageAdapter<M> {
             );
             return Ok(());
         }
-        let body = extract_plain_body(&payload)?;
-        let mut attachment = extract_attachment(&payload)?;
+        let body = extract_plain_body(payload)?;
+        let mut attachment = extract_attachment(payload)?;
         if self.user.capabilities().outbound_native_attachments
             && let Some(attachment) = &mut attachment
         {
             attachment.plaintext = Some(
                 native
-                    .and_then(|content| content.attachment_bytes(&attachment.blob_ref))
+                    .attachment_bytes(&attachment.blob_ref)
                     .ok_or_else(|| {
                         BridgeError::App("attachment has no verified local plaintext".into())
                     })?
@@ -1337,10 +1505,10 @@ impl<M: MessageBridge> BridgeApp for MessageAdapter<M> {
     async fn on_native_content(
         &self,
         _ctx: Arc<BridgeContext>,
+        recipient: &runtime::managed_device::NativeContentRecipient,
         content: &runtime::managed_device::NativeContent,
     ) -> Result<()> {
-        self.handle_content(&content.original().event, content.message(), Some(content))
-            .await
+        self.handle_content(recipient, content).await
     }
 
     fn webhook_router(self: Arc<Self>, _ctx: Arc<BridgeContext>) -> Result<Option<salvo::Router>> {

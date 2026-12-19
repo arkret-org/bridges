@@ -638,7 +638,54 @@ pub async fn submit_change(
     label: &str,
     change: crate::InboundAppChange,
 ) -> SubmitResponseBody {
-    if let Err(error) = ctx.submit_app_change(change.clone()).await {
+    let result = ctx.submit_app_change(change.clone()).await;
+    classify_change(ctx, label, change, result).await
+}
+
+/// A transport coordinate is local, and never becomes an invented signed event ID.
+pub async fn submit_change_deduped(
+    ctx: &MessageContext,
+    label: &str,
+    replay: &ReplayWindow,
+    delivery_id: &str,
+    change: crate::InboundAppChange,
+) -> SubmitResponseBody {
+    // Only a completed delivery can acknowledge a replay. An interrupted
+    // replacement must resume its frozen remove/add submissions on retry.
+    let key = format!("completed/{}", ctx.change_replay_key(&change, delivery_id));
+    ctx.core()
+        .queue
+        .run(&key, || async {
+            match replay.contains(&key).await {
+                Ok(true) => return SubmitResponseBody::Accepted,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(bridge = label, %error, "change replay lookup failed");
+                    return SubmitResponseBody::Retry;
+                }
+            }
+            let result = ctx
+                .submit_app_change_delivery(change.clone(), delivery_id)
+                .await;
+            let outcome = classify_change(ctx, label, change, result).await;
+            if outcome == SubmitResponseBody::Accepted
+                && let Err(error) = replay.check_and_record(key.as_str()).await
+            {
+                tracing::error!(bridge = label, %error, "change completion record failed");
+                return SubmitResponseBody::Retry;
+            }
+            outcome
+        })
+        .await
+}
+
+async fn classify_change(
+    ctx: &MessageContext,
+    label: &str,
+    change: crate::InboundAppChange,
+    result: BridgeResult<crate::AppChangeOutcome>,
+) -> SubmitResponseBody {
+    if let Err(error) = result {
         let source = InboundAppMessage {
             app_channel: change.app_channel,
             app_user: change.app_user,

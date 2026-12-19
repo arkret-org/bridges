@@ -88,6 +88,24 @@ impl MessageBridge for QqApp {
         })
     }
 
+    async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
+        qq_target_from_app_channel(channel)?;
+        let message_id = id
+            .parse::<i32>()
+            .ok()
+            .filter(|n| n.to_string() == id)
+            .ok_or_else(|| {
+                BridgeError::App("OneBot requires a signed integer message ID".into())
+            })?;
+        let url = format!("{}/delete_msg", self.onebot_url.trim_end_matches('/'));
+        let mut request = ctx.http.post(url).json(&json!({"message_id":message_id}));
+        if let Some(token) = &self.access_token {
+            request = request.bearer_auth(token);
+        }
+        send_json_expect(request, "QQ recall", qq_send_ok).await?;
+        Ok(())
+    }
+
     fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
         let signing_secret = self.signing_secret.clone();
         if signing_secret.trim().is_empty() {
@@ -176,6 +194,49 @@ async fn qq_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
             return;
         }
     };
+    if body["post_type"] == "notice"
+        && matches!(
+            body["notice_type"].as_str(),
+            Some("group_recall" | "friend_recall")
+        )
+    {
+        let Some((channel, user)) = qq_channel_and_user(&body) else {
+            webhook::bad_request(res, "QQ recall lacks target identity");
+            return;
+        };
+        let group = body["notice_type"] == "group_recall";
+        if group != body.get("group_id").is_some()
+            || (group && json_scalar_id_string(&body["operator_id"]).as_ref() != Some(&user))
+            || json_scalar_id_string(&body["self_id"]).as_ref() == Some(&user)
+        {
+            // A moderator is not the message author.
+            webhook::ok_json(res, json!({"ok":true}));
+            return;
+        }
+        let Some(target) = json_scalar_id_string(&body["message_id"]) else {
+            webhook::bad_request(res, "QQ recall lacks message_id");
+            return;
+        };
+        let delivery = format!("recall:{channel}:{user}:{target}");
+        let outcome = webhook::submit_change_deduped(
+            &state.ctx,
+            "qq",
+            &state.replay,
+            &delivery,
+            arkret_bridge_messaging::InboundAppChange {
+                app_channel: channel,
+                app_user: user,
+                app_message_id: target,
+                source_event_id: None,
+                change: arkret_bridge_messaging::AppMessageChange::Redact(
+                    arkret_bridge_messaging::AppDeleteReason::AppRecall,
+                ),
+            },
+        )
+        .await;
+        webhook::respond_submit(res, outcome);
+        return;
+    }
     if body.get("post_type").and_then(Value::as_str) != Some("message") {
         webhook::ok_json(res, json!({ "ok": true }));
         return;

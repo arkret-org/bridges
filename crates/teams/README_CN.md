@@ -4,6 +4,10 @@ Rust 实现的 **arkret ⇄ Microsoft Teams** 桥接。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧使用 **Bot Framework** REST API
 (`ctx.http` / reqwest)发送消息。
 
+## 消息变更
+
+[编辑与软删除](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/agent-activity-handler-reference)使用消息自身的 `id` 和活动时间定位每次变更。[表态](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/agent-reactions)使用 `replyToId` 定位目标，先处理移除再处理新增。出站使用 Connector 编辑、删除和表态接口。仅转换 `TEAMS_REACTIONS` 明列的表态编码。恢复消息不视为编辑。
+
 ## 架构
 
 - **出站(arkret → Teams)**:arkret server 经 applet 端点

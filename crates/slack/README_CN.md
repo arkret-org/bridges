@@ -7,10 +7,9 @@ Rust 实现的 **arkret ⇄ Slack** 桥接。基于共享核心 [`arkret-bridge-
 ## 架构
 
 - **入站（Slack → Arkret）** 使用 Socket Mode 订阅消息、[添加表态](https://docs.slack.dev/reference/events/reaction_added/)与[移除表态](https://docs.slack.dev/reference/events/reaction_removed/)，表态需要 `reactions:read`。仅转发[原作者的文本编辑](https://docs.slack.dev/reference/events/message/message_changed/)与可映射为 Unicode 的表情，按 `event_id` 识别重投。
-- 网关及其上级授权需覆盖对应频道和 `ak.message.revise`、`ak.reaction.add`、`ak.reaction.remove`。按键移除仅作用于当前小时及 MLS 周期。
-- **出站(arkret → Slack)**:arkret server 经 applet 端点
-  `POST /_arkret/edge/applet/transactions` 推送事件 → 核心入站队列 → `send_to_app`
-  用 `ctx.http` POST `https://slack.com/api/chat.postMessage`(`bot_token` `xoxb-`)。
+- 网关及其上级授权需覆盖对应频道和 `ak.message.revise`、`ak.reaction.add`、`ak.reaction.remove`。撤回表态时按原作者、目标与表情定位唯一有效添加记录，沿用原路由键与事件 ID，可跨小时和 MLS 周期撤回。
+- **出站（Arkret → Slack）** 配置在 `arkret.managed_actor_authoring.gateway_actors` 中的唯一网关读取已验证的消息流。机器人通过 `chat.postMessage` 发消息，通过 [chat.update](https://docs.slack.dev/reference/methods/chat.update/) 修改文本，通过 [chat.delete](https://docs.slack.dev/reference/methods/chat.delete/) 撤回消息，需要 `chat:write`。可用 `disable_deletion_forwarding` 关闭撤回同步。
+- 出站表态使用 [reactions.add](https://docs.slack.dev/reference/methods/reactions.add/) 和 [reactions.remove](https://docs.slack.dev/reference/methods/reactions.remove/)，需要 `reactions:write`。同一表情由机器人合并显示，最后一名作者撤回后才移除。无法映射到标准短码的表情不发送。
 - **映射**:channel↔realm、消息(ts)↔event、用户↔actor 存于 diesel 数据库(默认 sqlite)。
 
 ## 快速开始
@@ -31,7 +30,7 @@ cargo run -p arkret-bridge-slack -- --config config.yaml
 ## 说明
 
 - 需在 Slack 应用后台开启 Socket Mode,并订阅 `message.channels` 等事件。
-- 入站只转发普通文本消息;含 `subtype` 或 `bot_id` 的消息(编辑、bot 回声等)被忽略以防回环。
+- 连接时通过 [auth.test](https://docs.slack.dev/reference/methods/auth.test/) 确认机器人用户 ID，过滤自身表态回声。Slack 的 [message_deleted](https://docs.slack.dev/reference/events/message/message_deleted/) 无法证明删除操作者及原因，桥不会冒用原作者身份提交撤回。
 
 ### 信任边界(Socket Mode 不逐 envelope 验签)
 

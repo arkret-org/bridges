@@ -25,6 +25,8 @@ pub enum AppMessageChange {
     Redact(AppDeleteReason),
     Revise(String),
     Reaction(crate::ReactionChange),
+    /// Platforms that report a single desired value, not an add/remove delta.
+    SetReaction(Option<crate::ReactionEmoji>),
 }
 
 /// App deletion causes split by whether they are user-visible recalls.

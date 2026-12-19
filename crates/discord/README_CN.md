@@ -3,6 +3,10 @@
 Rust 实现的 **arkret ⇄ Discord** 桥接。基于共享核心 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),
 应用侧使用 [`serenity`](https://crates.io/crates/serenity) gateway。
 
+## 消息变更
+
+出站可编辑、删除和添加或移除机器人自己的 Unicode 表态。入站仅同步能确认作者、正文和编辑时间的文本变更。[Discord 删除通知](https://docs.discord.com/developers/events/gateway-events#message-delete)不含操作人。Serenity 0.12 回调也没有提供可用于表态重放去重的网关序号，因此这两类入站操作未启用。
+
 ## 架构
 
 - **入站(Discord → arkret)**:serenity gateway 收到消息 → `MessageContext::submit_app_message`
