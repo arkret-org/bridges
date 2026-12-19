@@ -1075,6 +1075,10 @@ async fn applet_transactions(req: &mut Request, depot: &mut Depot, res: &mut Res
 
 #[handler]
 async fn applet_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    if req.uri().query().is_some_and(|query| !query.is_empty()) {
+        bad_request(res, "actor lookup does not accept query parameters");
+        return;
+    }
     let Some(state) = applet_state(depot, res) else {
         return;
     };
@@ -1092,8 +1096,8 @@ async fn applet_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) 
         Err(_) => {
             applet_error(
                 res,
-                StatusCode::BAD_REQUEST,
-                "param_invalid",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "schema_violation",
                 "complete canonical ActorId required",
             );
             return;
@@ -1102,8 +1106,8 @@ async fn applet_actor(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     if actor.validate().is_err() || actor.as_realm_actor_id().is_none() {
         applet_error(
             res,
-            StatusCode::BAD_REQUEST,
-            "param_invalid",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "schema_violation",
             "complete Realm ActorId required",
         );
         return;
@@ -1291,6 +1295,10 @@ async fn applet_protocol(req: &mut Request, depot: &mut Depot, res: &mut Respons
         return;
     }
     let protocol = req.param::<String>("protocol").unwrap_or_default();
+    if !arkret_wire::valid_ghost_protocol(&protocol) {
+        bad_request(res, "invalid Applet protocol");
+        return;
+    }
     match state.handler.resolve_protocol(&protocol) {
         Ok(body) => res.render(Json(body)),
         Err(_) => unsupported_feature(res, "external protocol is not served by this bridge"),

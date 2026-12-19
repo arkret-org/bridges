@@ -768,6 +768,7 @@ impl ManagedDeviceRuntime {
 
     fn validate_message(scope: &ScopeRef, content: Option<&arkret::ContentBlock>) -> Result<()> {
         if let Some(content) = content {
+            content.validate_media_carrier(true)?;
             let value = content.to_value()?;
             arkret_models_collaboration::events_payloads::validate_content_block(&value)
                 .map_err(|error| invalid(error.to_string()))?;

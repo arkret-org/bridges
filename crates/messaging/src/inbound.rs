@@ -621,10 +621,13 @@ impl MessageContext {
                             plaintext: None,
                         };
                         let mut block = media_content_block(&attachment)?;
-                        block.extra.insert(
-                            "attachments".into(),
-                            serde_json::to_value(vec![descriptor])?,
-                        );
+                        for key in ["blob_ref", "media_type", "size_bytes"] {
+                            block.extra.remove(key);
+                        }
+                        block
+                            .extra
+                            .insert("attachment".into(), serde_json::to_value(descriptor)?);
+                        block.validate_media_carrier(true)?;
                         parts.push(block);
                         blob_refs.push(reference);
                     }

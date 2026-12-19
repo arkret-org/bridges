@@ -93,7 +93,7 @@ fn media_payload_uses_blob_refs_and_forbidden_field_names_are_absent() {
     assert_eq!(payload["content"]["kind"], "ak.content.image");
     assert_eq!(payload["content"]["body"], "look at this");
     assert_eq!(payload["content"]["blob_ref"], att.blob_ref);
-    assert_eq!(payload["content"]["mime_type"], "image/png");
+    assert_eq!(payload["content"]["media_type"], "image/png");
     assert_eq!(payload["content"]["size_bytes"], 2048);
     // content_block schema forbids `size` (byte counts are `size_bytes`)
     // and removed flat fields must not leak into the payload.
@@ -143,7 +143,7 @@ fn extraction_reads_spec_shaped_payloads() {
     let extracted = extract_attachments(&payload).unwrap().remove(0);
     assert_eq!(extracted.blob_ref, att.blob_ref);
     assert_eq!(extracted.media_type.as_deref(), Some("image/png"));
-    assert_eq!(extracted.filename.as_deref(), Some("shot.png"));
+    assert!(extracted.filename.is_none());
     assert_eq!(extracted.size, Some(2048));
     assert_eq!(extracted.caption, "look at this");
 }
@@ -162,18 +162,19 @@ fn extraction_handles_composite_payloads() {
                     "kind": "ak.content.file",
                     "body": "spec.pdf",
                     "blob_ref": format!("ak:blob:sha256:{}", "b".repeat(64)),
-                    "mime_type": "application/pdf",
+                    "media_type": "application/pdf",
                     "filename": "spec.pdf",
                     "size_bytes": 7
                 },
-                {"kind":"ak.content.image","body":"chart","blob_ref":format!("ak:blob:sha256:{}", "c".repeat(64)), "mime_type":"image/png","filename":"chart.png"}
+                {"kind":"ak.content.image","body":"chart","blob_ref":format!("ak:blob:sha256:{}", "c".repeat(64)), "media_type":"image/png","size_bytes":12}
             ]
         }
     }))
     .unwrap();
     let parts = extract_attachments(&composite).unwrap();
     assert_eq!(parts.len(), 2);
-    assert_eq!(parts[1].filename.as_deref(), Some("chart.png"));
+    assert_eq!(parts[1].media_type.as_deref(), Some("image/png"));
+    assert_eq!(parts[1].size, Some(12));
     let extracted = &parts[0];
     assert_eq!(extracted.filename.as_deref(), Some("spec.pdf"));
     assert_eq!(extracted.size, Some(7));

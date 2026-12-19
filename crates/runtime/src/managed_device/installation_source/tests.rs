@@ -54,7 +54,7 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
         controller_principal_id: service.signing_principal_id().unwrap().clone(),
         base_url: "https://applet.example".into(),
         claimed_profiles: vec![],
-        protocols: vec![],
+        protocols: vec!["slack".into()],
         namespaces: Default::default(),
         receive_events: false,
         receive_signals: false,

@@ -33,7 +33,7 @@ pub(crate) fn media_content_kind(media_type: Option<&str>) -> ContentBlockKind {
 }
 
 /// Build the spec media `content_block` (`zh/models/content-types.md` §4.2–§4.5:
-/// `blob_ref` / `mime_type` / `size_bytes` / `filename` as block fields; the
+/// `blob_ref` / `media_type` / `size_bytes` / `filename` as block fields; the
 /// payload-level `blob_refs[]` listing is added by the submit path). Note the
 /// schema explicitly forbids the field name `size` — byte counts are
 /// `size_bytes`.
@@ -53,14 +53,18 @@ pub fn media_content_block(att: &Attachment) -> Result<ContentBlock> {
     };
     let mut block = ContentBlock::new(kind, body)
         .with_field("blob_ref", Value::String(blob.as_str().to_owned()));
-    if let Some(mime) = &att.media_type {
-        block = block.with_field("mime_type", Value::String(mime.clone()));
+    let mime = att
+        .media_type
+        .as_ref()
+        .ok_or_else(|| BridgeError::App("missing media type".to_owned()))?;
+    block = block.with_field("media_type", Value::String(mime.clone()));
+    if block.kind == ContentBlockKind::File {
+        block = block.with_field("filename", Value::String(filename));
     }
-    // `filename` is MUST for ak.content.file and harmless elsewhere.
-    block = block.with_field("filename", Value::String(filename));
     if let Some(size) = att.size {
         block = block.with_field("size_bytes", json!(size));
     }
+    block.validate_media_carrier(false)?;
     Ok(block)
 }
 
@@ -109,7 +113,7 @@ pub fn extract_attachments(payload: &MessageCreatePayload) -> Result<Vec<Attachm
                 .ok_or_else(|| BridgeError::Rejected("media part lacks a blob reference".into()))?;
             attachments.push(Attachment {
                 blob_ref: blob_ref.to_owned(),
-                media_type: block.mime_type().map(str::to_owned),
+                media_type: block.media_type().map(str::to_owned),
                 filename: block.filename().map(str::to_owned),
                 size: block.size_bytes(),
                 caption: block.body.clone(),

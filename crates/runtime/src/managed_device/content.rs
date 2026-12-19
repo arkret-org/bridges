@@ -119,32 +119,18 @@ impl NativeContent {
         else {
             return Ok(());
         };
-        let mut blocks = vec![content];
-        let mut descriptors = std::collections::BTreeMap::new();
+        content.validate_media_carrier(true)?;
+        let descriptors = content.encrypted_attachments()?;
         let mut total = 0u64;
-        while let Some(block) = blocks.pop() {
-            blocks.extend(block.parts.iter());
-            if block.blob_ref().is_some() && block.rendered_encrypted_attachment()?.is_none() {
-                return Err(invalid("MLS media has no encrypted attachment descriptor"));
-            }
-            if let Some(descriptor) = block.rendered_encrypted_attachment()? {
-                if let Some(prior) =
-                    descriptors.insert(descriptor.blob_ref().clone(), descriptor.clone())
-                {
-                    if prior != descriptor {
-                        return Err(invalid("attachment reference has conflicting descriptors"));
-                    }
-                } else {
-                    total = total
-                        .checked_add(descriptor.size_bytes())
-                        .ok_or_else(|| invalid("attachment size overflow"))?;
-                    if total > super::attachment::MAX_ATTACHMENT_BYTES as u64 {
-                        return Err(invalid("message attachments exceed local delivery budget"));
-                    }
-                }
+        for descriptor in &descriptors {
+            total = total
+                .checked_add(descriptor.size_bytes())
+                .ok_or_else(|| invalid("attachment size overflow"))?;
+            if total > super::attachment::MAX_ATTACHMENT_BYTES as u64 {
+                return Err(invalid("message attachments exceed local delivery budget"));
             }
         }
-        for descriptor in descriptors.into_values() {
+        for descriptor in descriptors {
             let plaintext = runtime
                 .decrypt_attachment(device, reader, &descriptor, accepted, group)
                 .await?;
@@ -283,6 +269,7 @@ impl NativeContent {
                     };
                 };
                 let block: arkret::ContentBlock = serde_json::from_slice(&bytes)?;
+                block.validate_media_carrier(true)?;
                 let value = block.to_value()?;
                 arkret_models_collaboration::events_payloads::validate_content_block(&value)
                     .map_err(invalid)?;
