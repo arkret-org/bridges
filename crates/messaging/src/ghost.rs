@@ -119,10 +119,10 @@ fn two_keyless_authors_cannot_fall_back_to_gateway_signatures() {
     let realm = RealmId::from_event_id(&id(1));
     for seed in [2, 3] {
         let author = GhostActorId::new(RealmGhostId::from_creation(realm.clone(), &id(seed)));
-        assert!(
-            serde_json::from_value::<arkret::ActorId>(serde_json::to_value(&author).unwrap())
-                .is_err()
-        );
+        let decoded: arkret::ActorId =
+            serde_json::from_value(serde_json::to_value(&author).unwrap()).unwrap();
+        assert_eq!(decoded.as_realm_ghost_id(), Some(author.realm_ghost_id()));
+        assert!(decoded.require_signing_principal_id().is_err());
         let error = require_ghost_delivery(&author, &realm).unwrap_err();
         assert!(error.is_retriable());
         assert!(error.to_string().contains("unsupported Ghost delivery"));
