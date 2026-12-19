@@ -172,17 +172,9 @@ impl MessageBridge for TeamsApp {
             replay,
         };
         Ok(Some(
-            salvo::Router::new()
-                .push(
-                    salvo::Router::with_path("api/messages")
-                        .hoop(affix_state::inject(state.clone()))
-                        .post(teams_delivery),
-                )
-                .push(
-                    salvo::Router::with_path("webhooks/teams")
-                        .hoop(affix_state::inject(state))
-                        .post(teams_delivery),
-                ),
+            salvo::Router::with_path("api/messages")
+                .hoop(affix_state::inject(state))
+                .post(teams_delivery),
         ))
     }
 }
@@ -368,7 +360,7 @@ fn teams_inbound_activity(
     if text.is_empty() {
         return Ok(None);
     }
-    let Some(message_id) = webhook::first_non_empty_string_at(body, &["/id", "/replyToId"]) else {
+    let Some(message_id) = webhook::non_empty_string_at(body, "/id") else {
         return Err("Teams activity id missing");
     };
     Ok(Some(InboundAppMessage {
@@ -394,7 +386,7 @@ fn teams_unsupported_media(body: &Value) -> Option<(String, String, String, &'st
     {
         return None;
     }
-    let message_id = webhook::first_non_empty_string_at(body, &["/id", "/replyToId"])?;
+    let message_id = webhook::non_empty_string_at(body, "/id")?;
     Some((
         webhook::string_at(body, "/conversation/id").unwrap_or_default(),
         webhook::string_at(body, "/from/id").unwrap_or_default(),
@@ -412,6 +404,7 @@ mod tests {
         let body = json!({
             "type": "message",
             "id": "activity-id",
+            "replyToId": "parent-id",
             "conversation": {"id": "conversation-id"},
             "from": {"id": "user-id"},
             "text": "hello"
@@ -421,19 +414,6 @@ mod tests {
         assert_eq!(inbound.app_user, "user-id");
         assert_eq!(inbound.app_message_id, "activity-id");
         assert_eq!(inbound.body, "hello");
-    }
-
-    #[test]
-    fn teams_inbound_activity_accepts_reply_to_id_fallback() {
-        let body = json!({
-            "type": "message",
-            "replyToId": "reply-id",
-            "conversation": {"id": "conversation-id"},
-            "from": {"id": "user-id"},
-            "text": "reply"
-        });
-        let inbound = teams_inbound_activity(&body).unwrap().expect("message");
-        assert_eq!(inbound.app_message_id, "reply-id");
     }
 
     #[test]

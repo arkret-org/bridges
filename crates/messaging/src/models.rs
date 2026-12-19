@@ -34,6 +34,8 @@ pub struct NewChannelRealmMapping<'a> {
 #[diesel(table_name = message_mappings)]
 pub struct MessageMapping {
     pub id: i64,
+    pub protocol: String,
+    pub instance_id: String,
     pub app_channel_id: String,
     pub app_message_id: String,
     /// Normalized external sender; part of the §16 dedup key.
@@ -46,6 +48,8 @@ pub struct MessageMapping {
 #[derive(Debug, Clone, Insertable)]
 #[diesel(table_name = message_mappings)]
 pub struct NewMessageMapping<'a> {
+    pub protocol: &'a str,
+    pub instance_id: &'a str,
     pub app_channel_id: &'a str,
     pub app_message_id: &'a str,
     pub normalized_sender: &'a str,

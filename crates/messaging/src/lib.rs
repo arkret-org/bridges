@@ -39,10 +39,10 @@ use content::{
     text_content_block,
 };
 use ghost::{
-    GhostProvisionRequestProvider, bridge_error_class, bridge_error_code, bridge_protocol,
-    bridge_tenant, external_id_object_ref_digest, external_ref_for_delete,
-    external_ref_for_message, message_mapping_channel_key, normalized_external_id,
-    portal_location_ref, provision_ghost_actor, require_ghost_provision_provider,
+    GhostProvisionRequestProvider, MessageChannel, bridge_error_class, bridge_error_code,
+    bridge_protocol, bridge_tenant, external_id_object_ref_digest, external_ref_for_delete,
+    external_ref_for_message, normalized_external_id, portal_location_ref, provision_ghost_actor,
+    require_ghost_provision_provider,
 };
 pub use media::InboundMediaAuthorization;
 use media::{
@@ -127,7 +127,6 @@ fn messaging_bridge_config(config: &runtime::Config) -> Result<MessagingBridgeCo
 // provenance schema id, so it uses a reverse-domain product prefix to avoid
 // colliding with any future spec-defined messaging external_ref schema.
 pub(crate) const EXTERNAL_REF_SCHEMA: &str = "org.arkret.bridge.external_ref.messaging.v1";
-pub(crate) const MESSAGE_MAPPING_KEY_SEPARATOR: char = '\u{1f}';
 
 pub fn json_scalar_id_string(value: &Value) -> Option<String> {
     if let Some(s) = value.as_str() {
@@ -168,12 +167,9 @@ pub(crate) fn redaction_payload_for_app_delete(
     let Some(reason) = reason.redaction_reason() else {
         return Ok(None);
     };
-    let message_id = match target_event_id.strip_prefix("ak:event:") {
-        Some(token) => format!("ak:message:{token}"),
-        None => target_event_id.to_owned(),
-    };
+    let event_id = arkret_wire::EventId::new(target_event_id.to_owned())?;
     Ok(Some(MessageRedactPayload {
-        message_id: MessageId::new(message_id)?,
+        message_id: MessageId::from_event_id(&event_id),
         track_name: None,
         reason: Some(reason.to_owned()),
         preserve: None,
@@ -488,8 +484,8 @@ impl MessageContext {
         realm_id: &str,
         actor: Option<&arkret::ActorId>,
     ) -> Result<String> {
-        let channel_key = message_mapping_channel_key(&self.inner.config, app_channel);
-        let queue_key = format!("portal_strand{MESSAGE_MAPPING_KEY_SEPARATOR}{channel_key}");
+        let queue_key = MessageChannel::configured(&self.inner.config, app_channel)?
+            .queue_key("portal_strand")?;
         self.inner
             .queue
             .run(&queue_key, || {
@@ -625,17 +621,16 @@ impl MessageContext {
                     delete.app_channel
                 ))
             })?;
-        let mapping_channel_key =
-            message_mapping_channel_key(&self.inner.config, &delete.app_channel);
+        let message_channel = MessageChannel::configured(&self.inner.config, &delete.app_channel)?;
         let ghost_provision_provider = self.ghost_provision_provider.clone();
         self.inner
             .queue
-            .run(&mapping_channel_key, || {
+            .run(&message_channel.queue_key("message")?, || {
                 let edge = self.inner.edge.clone();
                 let managed_devices = self.managed_devices.clone();
                 let store = self.store.clone();
                 let config = self.inner.config.clone();
-                let mapping_channel_key = mapping_channel_key.clone();
+                let message_channel = message_channel.clone();
                 let external_target_event_id = external_target_event_id.clone();
                 let external_actor_id = external_actor_id.clone();
                 let realm_for_submit = realm.clone();
@@ -645,7 +640,8 @@ impl MessageContext {
                     let Some(target_event_id) = store
                         .clone()
                         .event_for_channel_message_target_async(
-                            mapping_channel_key.clone(),
+                            message_channel,
+                            realm_for_submit.clone(),
                             external_target_event_id.clone(),
                         )
                         .await?
@@ -780,18 +776,18 @@ impl MessageContext {
             ));
         }
 
-        let mapping_channel_key = message_mapping_channel_key(&self.inner.config, &msg.app_channel);
+        let message_channel = MessageChannel::configured(&self.inner.config, &msg.app_channel)?;
         let ghost_provision_provider = self.ghost_provision_provider.clone();
         let event_id = self
             .inner
             .queue
-            .run(&mapping_channel_key, || {
+            .run(&message_channel.queue_key("message")?, || {
                 let edge = self.inner.edge.clone();
                 let managed_devices = self.managed_devices.clone();
                 let store = self.store.clone();
                 let config = self.inner.config.clone();
                 let external_ref = external_ref_for_message(&config, msg);
-                let mapping_channel_key = mapping_channel_key.clone();
+                let message_channel = message_channel.clone();
                 let external_event_id = external_event_id.clone();
                 let protocol = protocol.clone();
                 let tenant = tenant.clone();
@@ -803,7 +799,7 @@ impl MessageContext {
                     if let Some(existing_event_id) = store
                         .clone()
                         .event_for_channel_message_async(
-                            mapping_channel_key.clone(),
+                            message_channel.clone(),
                             external_event_id.clone(),
                             external_user_id.clone(),
                         )
@@ -924,7 +920,7 @@ impl MessageContext {
                         .await?;
                     store
                         .record_message_async(
-                            mapping_channel_key,
+                            message_channel,
                             external_event_id,
                             external_user_id,
                             event_id.clone(),
@@ -1136,6 +1132,27 @@ impl<M: MessageBridge> MessageAdapter<M> {
         plaintext: Option<&arkret::MessageCreatePayload>,
         native: Option<&runtime::managed_device::NativeContent>,
     ) -> Result<()> {
+        if !matches!(
+            event.kind,
+            EventKind::MessageCreate | EventKind::MessageRedact
+        ) {
+            return Ok(());
+        }
+        let arkret::ScopeRef::Realm { realm_id } = &event.scope_ref else {
+            return Ok(());
+        };
+        let realm_id = realm_id.to_string();
+        let Some(channel_realm) = self
+            .ctx
+            .store
+            .clone()
+            .channel_for_realm_async(realm_id.clone())
+            .await?
+        else {
+            return Ok(());
+        };
+        let channel = channel_realm.app_channel_id.clone();
+        let message_channel = MessageChannel::configured(&self.ctx.core().config, &channel)?;
         // Deletion forwarding (arkret -> app): a `ak.message.redact` that targets
         // an event we previously bridged is mapped to an app-side deletion via the
         // adapter's `redact_in_app`. Honors the `disable_deletion_forwarding`
@@ -1146,20 +1163,17 @@ impl<M: MessageBridge> MessageAdapter<M> {
             }
             // `payload.message_id` is the single registered target carrier; the
             // bridge index is keyed by the create Event id, so retype it back.
-            let Some(target) = event
-                .payload
-                .get("message_id")
-                .and_then(|value| value.as_str())
-                .and_then(|value| value.strip_prefix("ak:message:"))
-                .map(|token| format!("ak:event:{token}"))
-            else {
-                return Ok(());
-            };
+            let target = event
+                .as_message_redact()
+                .map_err(|error| BridgeError::Arkret(error.to_string()))?
+                .message_id
+                .event_id()
+                .to_string();
             let Some(mapping) = self
                 .ctx
                 .store
                 .clone()
-                .app_message_for_event_async(target)
+                .app_message_for_event_async(message_channel, realm_id, target)
                 .await?
             else {
                 return Ok(());
@@ -1171,9 +1185,6 @@ impl<M: MessageBridge> MessageAdapter<M> {
                     &mapping.app_message_id,
                 )
                 .await?;
-            return Ok(());
-        }
-        if event.kind != EventKind::MessageCreate {
             return Ok(());
         }
         // Loop prevention: skip events this bridge itself submitted (app ->
@@ -1194,27 +1205,16 @@ impl<M: MessageBridge> MessageAdapter<M> {
             .ctx
             .store
             .clone()
-            .app_message_for_event_async(event_id.clone())
+            .app_message_for_event_async(
+                message_channel.clone(),
+                realm_id.clone(),
+                event_id.clone(),
+            )
             .await?
             .is_some()
         {
             return Ok(());
         }
-        let arkret::ScopeRef::Realm { realm_id } = &event.scope_ref else {
-            return Ok(());
-        };
-        let realm_id = realm_id.to_string();
-        let Some(channel_realm) = self
-            .ctx
-            .store
-            .clone()
-            .channel_for_realm_async(realm_id.clone())
-            .await?
-        else {
-            tracing::debug!(realm = %realm_id, "realm has no channel mapping, dropping");
-            return Ok(());
-        };
-        let channel = channel_realm.app_channel_id.clone();
         // §10.1: the external location maps to (realm_id, strand_id), not the
         // bare realm — only messages on the portal strand cross the bridge.
         let portal_strand = match channel_realm
@@ -1266,12 +1266,11 @@ impl<M: MessageBridge> MessageAdapter<M> {
         };
         self.apply_outbound_capability_guard(&realm_id, &event_id, &mut out)
             .await;
-        let mapping_channel_key = message_mapping_channel_key(&self.ctx.core().config, &channel);
         if !self
             .ctx
             .store
             .clone()
-            .claim_outbound_async(mapping_channel_key.clone(), event_id.clone())
+            .claim_outbound_async(message_channel.clone(), event_id.clone())
             .await?
         {
             tracing::error!(%event_id, %channel, "outbound receipt requires reconciliation");
@@ -1321,7 +1320,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
             .store
             .clone()
             .record_message_async(
-                mapping_channel_key,
+                message_channel,
                 app_message_id,
                 event.actor_id.to_string(),
                 event.event_id.to_string(),

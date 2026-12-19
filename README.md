@@ -158,7 +158,7 @@ admin 面默认回环绑定隔离,无请求级鉴权;若显式放宽 `admin_bind
 桥启动时通过初始迁移建立数据库结构，并检查发送意图表是否可读。
 
 向应用发送消息前，桥按频道和事件 ID 持久化发送意图。可通过
-`SELECT channel_key, event_id, created_at FROM unresolved_outbound_intents`
+`SELECT protocol, instance_id, app_channel_id, event_id, created_at FROM unresolved_outbound_intents`
 查询尚无消息映射的意图，查询结果也包括正在发送的请求。核对前先暂停该频道的消费。
 若厂商确认成功，请根据真实消息 ID 补齐原事件的消息映射。只有厂商确认未送达时，
 才可移除对应的单条意图并重新消费。结果未知时保留意图，避免重发。请求跟踪号不能作为撤回目标。

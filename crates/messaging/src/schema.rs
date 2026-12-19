@@ -19,6 +19,8 @@ diesel::table! {
     /// of the dedup key (applet-integration §16 minimum key set).
     message_mappings (id) {
         id -> BigInt,
+        protocol -> Text,
+        instance_id -> Text,
         app_channel_id -> Text,
         app_message_id -> Text,
         normalized_sender -> Text,
@@ -56,8 +58,10 @@ diesel::table! {
 }
 
 diesel::table! {
-    outbound_intents (channel_key, event_id) {
-        channel_key -> Text,
+    outbound_intents (protocol, instance_id, app_channel_id, event_id) {
+        protocol -> Text,
+        instance_id -> Text,
+        app_channel_id -> Text,
         event_id -> Text,
         created_at -> BigInt,
     }

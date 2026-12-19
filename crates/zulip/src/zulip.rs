@@ -85,7 +85,10 @@ impl ZulipApp {
             .http
             .post(&url)
             .basic_auth(&self.bot_email, Some(&self.api_key))
-            .form(&[("event_types", "[\"message\"]")])
+            .form(&[
+                ("event_types", "[\"message\"]"),
+                ("apply_markdown", "false"),
+            ])
             .send()
             .await
             .map_err(|e| {

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::store::MessageStore;
 use crate::types::{InboundAppDelete, InboundAppMessage};
-use crate::{EXTERNAL_REF_SCHEMA, MESSAGE_MAPPING_KEY_SEPARATOR, runtime};
+use crate::{EXTERNAL_REF_SCHEMA, runtime};
 
 static GHOST_PROVISION_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
@@ -59,15 +59,22 @@ fn ghost_provision_idempotency_key(
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct ChannelOrigin {
-    protocol: String,
-    instance_id: String,
-    location_id: String,
-    event_id: String,
+pub(crate) struct MessageChannel {
+    pub protocol: String,
+    pub instance_id: String,
+    pub location_id: String,
 }
 
-impl ChannelOrigin {
-    fn new(protocol: String, instance_id: String, channel: &str, event: &str) -> Result<Self> {
+impl MessageChannel {
+    pub fn configured(config: &runtime::Config, channel: &str) -> Result<Self> {
+        Self::new(bridge_protocol(config), bridge_tenant(config), channel)
+    }
+
+    pub fn queue_key(&self, operation: &str) -> Result<String> {
+        Ok(serde_json::to_string(&(operation, self))?)
+    }
+
+    pub fn new(protocol: String, instance_id: String, channel: &str) -> Result<Self> {
         if protocol.len() > 64
             || !protocol
                 .as_bytes()
@@ -86,13 +93,28 @@ impl ChannelOrigin {
                 return Err(BridgeError::App("channel identifiers must be exact".into()));
             }
         }
+        Ok(Self {
+            protocol,
+            instance_id,
+            location_id: channel.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ChannelOrigin {
+    #[serde(flatten)]
+    channel: MessageChannel,
+    event_id: String,
+}
+
+impl ChannelOrigin {
+    fn new(protocol: String, instance_id: String, channel: &str, event: &str) -> Result<Self> {
         if event.is_empty() || event.starts_with("ak:") {
             return Err(BridgeError::App("invalid external event identity".into()));
         }
         Ok(Self {
-            protocol,
-            instance_id,
-            location_id: channel.into(),
+            channel: MessageChannel::new(protocol, instance_id, channel)?,
             event_id: event.into(),
         })
     }
@@ -317,15 +339,6 @@ pub(crate) fn bridge_error_class(error: &BridgeError) -> AppletBridgeErrorClass 
         | BridgeError::Runtime(_)
         | BridgeError::Other(_) => AppletBridgeErrorClass::ExternalNetwork,
     }
-}
-
-pub(crate) fn message_mapping_channel_key(config: &runtime::Config, app_channel: &str) -> String {
-    [
-        bridge_protocol(config),
-        bridge_tenant(config),
-        normalized_external_id(app_channel),
-    ]
-    .join(&MESSAGE_MAPPING_KEY_SEPARATOR.to_string())
 }
 
 pub(crate) fn external_ref_for_message(
