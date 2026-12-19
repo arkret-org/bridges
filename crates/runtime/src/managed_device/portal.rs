@@ -4,14 +4,20 @@ use serde_json::Value;
 
 use super::*;
 
+/// The v1 Message contract admits discussion only. Disabling the track
+/// freezes new writes without revoking access to admitted history.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PortalAccess {
+    Read,
+    Write,
+}
+
 impl ManagedDeviceRuntime {
     /// Resolve the configured gateway only from accepted local custody.
     pub async fn gateway_for_realm(&self, realm: &arkret::RealmId) -> Result<ActorId> {
-        let config = self.edge.config();
-        let mut candidates = config
-            .arkret
-            .managed_actor_authoring
-            .gateway_actors
+        let mut candidates = self
+            .edge
+            .gateways()
             .iter()
             .filter(|id| &id.realm_id == realm);
         let gateway = candidates.next().ok_or_else(|| {
@@ -44,6 +50,8 @@ impl ManagedDeviceRuntime {
         actor: &ActorId,
         realm: &arkret::RealmId,
         location: &Value,
+        bound: Option<&str>,
+        access: PortalAccess,
     ) -> Result<Option<StrandId>> {
         for key in ["protocol", "network_id", "location_id"] {
             if !location
@@ -83,15 +91,19 @@ impl ManagedDeviceRuntime {
         // Discover the current objects rather than requiring unrelated history
         // below a since-join floor. The signed create still supplies provenance;
         // inaccessible create originals cannot be treated as a negative match.
-        let mut earliest: Option<(u64, StrandId)> = None;
+        let mut earliest: Option<(u64, StrandId, &Value)> = None;
         for row in &current.current_state_entries {
             let CurrentState::Value {
                 selector: CurrentSelector::Strand { strand_id },
+                value,
                 ..
             } = row
             else {
                 continue;
             };
+            if bound.is_some_and(|id| id != strand_id.as_str()) {
+                continue;
+            }
             let event_id = arkret::EventId::from_token_bytes(strand_id.token_bytes())?;
             let original = garth::own_station_results::consume_own_station_device_event(
                 reader.client(),
@@ -117,13 +129,35 @@ impl ManagedDeviceRuntime {
                     .all(|key| external.get(*key) == location.get(*key))
             }) && earliest
                 .as_ref()
-                .is_none_or(|(position, _)| full.commit.stream_position < *position)
+                .is_none_or(|(position, ..)| full.commit.stream_position < *position)
             {
-                earliest = Some((full.commit.stream_position, strand_id.clone()));
+                earliest = Some((full.commit.stream_position, strand_id.clone(), value));
             }
         }
         response.value()?;
         reader.check_device(&device)?;
-        Ok(earliest.map(|(_, id)| id))
+        let Some((_, id, strand)) = earliest else {
+            return if bound.is_some() {
+                Err(invalid(
+                    "bound portal is no longer visible at this signed location",
+                ))
+            } else {
+                Ok(None)
+            };
+        };
+        // Check the earliest binding after selection. A frozen discussion
+        // cannot redirect traffic to a duplicate or cause a fresh create.
+        let track = strand
+            .pointer("/tracks/discussion")
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid("portal Strand has no discussion track"))?;
+        if access == PortalAccess::Write
+            && track
+                .get("enabled")
+                .is_some_and(|value| value != &Value::Bool(true))
+        {
+            return Err(invalid("portal discussion track is disabled"));
+        }
+        Ok(Some(id))
     }
 }

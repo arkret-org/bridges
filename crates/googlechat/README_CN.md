@@ -1,5 +1,7 @@
 # arkret-bridge-googlechat
 
+开启 `bridge.forward_ghost_mentions` 并具备查询权限后，可转换同实例、同 Realm 的有效 Ghost 提及。从 Google Chat API 回读的消息中提取 `USER_MENTION`，仅采用 `MENTION` 类型的人类用户编号。出站转义原文尖括号后附加已授权的 `<users/编号>`。出站提醒须有网关与上级授权覆盖原频道和 Strand。编辑不重新提醒。
+
 Rust 实现的 **arkret ⇄ Google Chat** 桥接。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧仅用
 [`reqwest`](https://crates.io/crates/reqwest),不引入专有 SDK。对接 **Google Chat REST API**。

@@ -42,6 +42,8 @@ pub struct MessageMapping {
     pub instance_id: String,
     pub app_channel_id: String,
     pub app_message_id: String,
+    pub part_index: i32,
+    pub media_caption: bool,
     pub reply_to_id: Option<String>,
     /// Normalized external sender; part of the §16 dedup key.
     pub normalized_sender: String,
@@ -57,6 +59,8 @@ pub struct NewMessageMapping<'a> {
     pub instance_id: &'a str,
     pub app_channel_id: &'a str,
     pub app_message_id: &'a str,
+    pub part_index: i32,
+    pub media_caption: bool,
     pub reply_to_id: Option<&'a str>,
     pub normalized_sender: &'a str,
     pub arkret_event_id: &'a str,

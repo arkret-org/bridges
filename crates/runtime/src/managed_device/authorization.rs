@@ -96,7 +96,7 @@ impl ManagedDeviceRuntime {
         self.verify_commit(record, commit, &station_key)?;
         record.outcome = Some(outcome);
         record.accepted_station_key = Some(station_key);
-        let encrypted = self.authoring.encrypt_key_material(storage_key, record)?;
+        let encrypted = self.store.seal(storage_key, record)?;
         if self
             .cas(storage_key, Some(previous.clone()), encrypted.clone())
             .await?

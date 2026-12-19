@@ -398,9 +398,7 @@ impl ManagedDeviceRuntime {
                 .ok_or_else(|| invalid("MLS scope disappeared"))?
                 .publications
                 .push(publication);
-            let next = self
-                .authoring
-                .encrypt_key_material(&operation_key, &record)?;
+            let next = self.store.seal(&operation_key, &record)?;
             if self.cas(&operation_key, Some(previous), next).await? {
                 return Ok(Some(request));
             }
@@ -448,9 +446,7 @@ impl ManagedDeviceRuntime {
             }
             batch.outcome = Some(response.clone());
             accepted_refs(batch)?;
-            let next = self
-                .authoring
-                .encrypt_key_material(&operation_key, &record)?;
+            let next = self.store.seal(&operation_key, &record)?;
             if self.cas(&operation_key, Some(previous), next).await? {
                 return publication_result(&response);
             }

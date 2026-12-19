@@ -23,55 +23,22 @@ struct FrozenAttachment {
     segment_bytes: u32,
 }
 
+impl crate::managed_actor_authoring::DeviceValue for FrozenAttachment {
+    const PREFIX: &'static str = "managed-attachment/v1/";
+}
+
 const SEGMENT_BYTES: u32 = 64 * 1024;
 const TAG_BYTES: usize = 16;
-
-/// Bounded in-memory staging for media whose total length and digest must
-/// be known before freezing the upload identity. No plaintext spool files.
-#[derive(Default)]
-pub struct AttachmentSegments {
-    blocks: Vec<Vec<u8>>,
-    len: usize,
-}
-
-impl AttachmentSegments {
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn segments(&self) -> impl ExactSizeIterator<Item = &[u8]> {
-        self.blocks.iter().map(Vec::as_slice)
-    }
-
-    pub fn extend_from_slice(&mut self, mut incoming: &[u8]) -> Result<()> {
-        if incoming.len() > MAX_ATTACHMENT_BYTES - self.len {
-            return Err(invalid("attachment exceeds local budget"));
-        }
-        let width = SEGMENT_BYTES as usize;
-        self.len += incoming.len();
-        if let Some(last) = self.blocks.last_mut() {
-            let take = incoming.len().min(width - last.len());
-            last.extend_from_slice(&incoming[..take]);
-            incoming = &incoming[take..];
-        }
-        for chunk in incoming.chunks(width) {
-            let mut block = Vec::with_capacity(width);
-            block.extend_from_slice(chunk);
-            self.blocks.push(block);
-        }
-        Ok(())
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AttachmentCheckpoint {
     accepted: arkret::CommittedEventFullView,
     state: arkret::MlsGroupStateRecord,
+}
+
+impl crate::managed_actor_authoring::DeviceValue for AttachmentCheckpoint {
+    const PREFIX: &'static str = "managed-attachment-checkpoint/v1/";
 }
 
 impl ManagedDeviceRuntime {
@@ -86,8 +53,7 @@ impl ManagedDeviceRuntime {
                 .await?;
         let mut selected = Vec::new();
         for (key, raw) in entries {
-            let checkpoint: AttachmentCheckpoint =
-                self.authoring.decrypt_key_material(&key, &raw)?;
+            let checkpoint: AttachmentCheckpoint = self.store.open(&key, &raw)?;
             if &checkpoint.state.actor_id == actor
                 && checkpoint.state.endpoint
                     == arkret::MlsEndpointIdentity::human_device(
@@ -135,7 +101,7 @@ impl ManagedDeviceRuntime {
                     .export_state_record()
                     .map_err(|e| invalid(e.to_string()))?,
             };
-            let encrypted = self.authoring.encrypt_key_material(&key, &checkpoint)?;
+            let encrypted = self.store.seal(&key, &checkpoint)?;
             let tombstone =
                 super::revocation::retirement_key(&device.actor_id, &device.operation_id)?;
             let store = self.store.clone();
@@ -167,32 +133,50 @@ impl ManagedDeviceRuntime {
         bytes: &[u8],
         mime: &str,
     ) -> Result<EncryptedAttachment> {
-        self.upload_attachment_parts(actor, scope, operation, &[bytes], mime)
-            .await
+        self.upload_from_reader(
+            actor,
+            scope,
+            operation,
+            bytes,
+            bytes.len(),
+            arkret_canonical::sha256_digest(bytes),
+            mime,
+        )
+        .await
     }
 
-    pub async fn upload_attachment_segments(
+    pub async fn upload_verified_attachment(
         &self,
         actor: &ActorId,
         scope: &ScopeRef,
         operation: &str,
-        bytes: &AttachmentSegments,
+        bytes: &VerifiedMedia,
         mime: &str,
     ) -> Result<EncryptedAttachment> {
-        let parts: Vec<_> = bytes.segments().collect();
-        self.upload_attachment_parts(actor, scope, operation, &parts, mime)
-            .await
+        self.upload_from_reader(
+            actor,
+            scope,
+            operation,
+            bytes.reader(),
+            bytes.len(),
+            bytes.digest().to_owned(),
+            mime,
+        )
+        .await
     }
 
-    async fn upload_attachment_parts(
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_from_reader(
         &self,
         actor: &ActorId,
         scope: &ScopeRef,
         operation: &str,
-        parts: &[&[u8]],
+        mut source: impl tokio::io::AsyncRead + Send + Unpin,
+        size: usize,
+        source_digest: String,
         mime: &str,
     ) -> Result<EncryptedAttachment> {
-        let size = parts.iter().map(|part| part.len()).sum::<usize>();
+        use tokio::io::AsyncReadExt;
         if size > MAX_ATTACHMENT_BYTES || mime.trim().is_empty() || operation.is_empty() {
             return Err(invalid(
                 "attachment exceeds local budget or lacks its stable identity/MIME",
@@ -208,18 +192,13 @@ impl ManagedDeviceRuntime {
             "managed-attachment/v1/{}",
             canonical_sha256(&(actor, scope, operation))?
         );
-        let digest = canonical_sha256(&(mime, arkret_canonical::sha256_digest_from_slices(parts)))?;
+        let digest = canonical_sha256(&(mime, source_digest))?;
         let saved = if let Some(raw) = self.read(&key).await? {
-            self.authoring
-                .decrypt_key_material::<FrozenAttachment>(&key, &raw)?
+            self.store.open::<FrozenAttachment>(&key, &raw)?
         } else {
             let target = self
                 .edge
-                .config()
-                .arkret
-                .managed_actor_authoring
-                .device
-                .as_ref()
+                .device_config()
                 .map_or(8, |config| config.key_package_inventory_target);
             self.maintain_mls_key_packages(&device, target).await?;
             self.poll_welcome_queue(&device, &reader).await?;
@@ -262,15 +241,14 @@ impl ManagedDeviceRuntime {
                 context,
                 segment_bytes: SEGMENT_BYTES,
             };
-            let encrypted = self.authoring.encrypt_key_material(&key, &frozen)?;
+            let encrypted = self.store.seal(&key, &frozen)?;
             reader.check_device(&device)?;
             self.cas(&key, None, encrypted).await?;
             let raw = self
                 .read(&key)
                 .await?
                 .ok_or_else(|| invalid("attachment custody disappeared"))?;
-            self.authoring
-                .decrypt_key_material::<FrozenAttachment>(&key, &raw)?
+            self.store.open::<FrozenAttachment>(&key, &raw)?
         };
         if saved.input_digest != digest || saved.device_operation_id != device.operation_id {
             return Err(invalid(
@@ -336,37 +314,13 @@ impl ManagedDeviceRuntime {
         use futures::SinkExt as _;
         let (mut tx, rx) = futures::channel::mpsc::channel(1);
         let producer = async {
-            let mut chunks = parts.iter().copied();
-            let mut tail: &[u8] = &[];
             let mut scratch = Vec::new();
             for index in 0..count {
                 reader.check_device(&device)?;
                 let start = index as usize * saved.segment_bytes as usize;
-                let wanted = (size - start).min(saved.segment_bytes as usize);
-                if tail.is_empty() {
-                    tail = chunks.next().unwrap_or_default();
-                }
-                // Both contiguous input and aligned blocks are borrowed directly.
-                // A frozen upload may bind a different segment width.
-                let plaintext = if tail.len() >= wanted {
-                    let (segment, rest) = tail.split_at(wanted);
-                    tail = rest;
-                    segment
-                } else {
-                    scratch.clear();
-                    while scratch.len() < wanted {
-                        if tail.is_empty() {
-                            tail = chunks
-                                .next()
-                                .ok_or_else(|| invalid("attachment ended early"))?;
-                        }
-                        let take = tail.len().min(wanted - scratch.len());
-                        scratch.extend_from_slice(&tail[..take]);
-                        tail = &tail[take..];
-                    }
-                    scratch.as_slice()
-                };
-                let part = encoder.push_segment(plaintext).map_err(invalid)?;
+                scratch.resize((size - start).min(saved.segment_bytes as usize), 0);
+                source.read_exact(&mut scratch).await.map_err(invalid)?;
+                let part = encoder.push_segment(&scratch).map_err(invalid)?;
                 tx.send(Ok(part))
                     .await
                     .map_err(|_| BridgeError::Runtime("Blob upload stopped reading".into()))?;
@@ -401,7 +355,7 @@ impl ManagedDeviceRuntime {
             .read(&key)
             .await?
             .ok_or_else(|| invalid("authorized attachment epoch is unavailable"))?;
-        let saved: AttachmentCheckpoint = self.authoring.decrypt_key_material(&key, &raw)?;
+        let saved: AttachmentCheckpoint = self.store.open(&key, &raw)?;
         let group = ArkretMlsGroup::restore_from_state_record(&saved.state).map_err(invalid)?;
         if group.scope() != &device.effective_scope || group.local_actor_id() != &device.actor_id {
             return Err(invalid(
@@ -421,7 +375,7 @@ impl ManagedDeviceRuntime {
         descriptor: &EncryptedAttachment,
         accepted: &arkret::CommittedEventFullView,
         current_group: &ArkretMlsGroup,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<VerifiedMedia> {
         if descriptor.size_bytes() > MAX_ATTACHMENT_BYTES as u64 {
             return Err(invalid("attachment exceeds local plaintext budget"));
         }
@@ -505,7 +459,7 @@ impl ManagedDeviceRuntime {
         {
             return Err(invalid("unexpected encrypted Blob response size or status"));
         }
-        let mut plaintext = Vec::with_capacity(size);
+        let mut plaintext = AttachmentWriter::new().await?;
         let mut pending = Vec::with_capacity(total.min(segment as usize + TAG_BYTES));
         let mut index = 0;
         while let Some(chunk) = response
@@ -525,7 +479,7 @@ impl ManagedDeviceRuntime {
                 remaining = &remaining[take..];
                 if pending.len() == needed {
                     let piece = decoder.push_segment(index, &pending).map_err(invalid)?;
-                    plaintext.extend_from_slice(&piece);
+                    plaintext.push(&piece).await?;
                     pending.clear();
                     index += 1;
                 }
@@ -534,7 +488,7 @@ impl ManagedDeviceRuntime {
         decoder.finish().map_err(invalid)?;
         read.full().map_err(invalid)?;
         reader.check_device(device)?;
-        Ok(plaintext)
+        plaintext.finish().await
     }
 }
 
@@ -542,21 +496,18 @@ impl ManagedDeviceRuntime {
 mod tests {
     use super::*;
 
-    #[test]
-    fn attachment_identity_is_independent_of_download_boundaries() -> Result<()> {
+    #[tokio::test]
+    async fn attachment_identity_is_independent_of_download_boundaries() -> Result<()> {
         let width = SEGMENT_BYTES as usize;
         let input: Vec<_> = (0..(2 * width + 1)).map(|n| n as u8).collect();
-        let mut bytes = AttachmentSegments::default();
+        let mut writer = AttachmentWriter::new().await?;
         for chunk in input.chunks(width - 1) {
-            bytes.extend_from_slice(chunk)?;
+            writer.push(chunk).await?;
         }
-        let parts: Vec<_> = bytes.segments().collect();
-        assert_eq!(bytes.len(), input.len());
-        assert!(parts.iter().copied().eq(input.chunks(width)));
-        assert_eq!(
-            arkret_canonical::sha256_digest_from_slices(&parts),
-            arkret_canonical::sha256_digest(&input)
-        );
+        let media = writer.finish().await?;
+        assert_eq!(media.digest(), arkret_canonical::sha256_digest(&input));
+        assert_eq!(media.clone().into_bytes().await?, input);
+        assert_eq!(media.into_bytes().await?, input);
         Ok(())
     }
 }

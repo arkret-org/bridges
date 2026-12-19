@@ -334,7 +334,7 @@ impl ManagedDeviceRuntime {
             actor: ActorId::service(self.edge.service_actor_id().clone()),
             verification_method: self.edge.service_verification_method()?,
             public_key: PublicKeyMaterial::Ed25519Raw {
-                bytes: self.edge.signer().verifying_key().to_bytes().to_vec(),
+                bytes: self.edge.service_public_key().to_bytes().to_vec(),
             },
             digest_suite: crate::PRODUCER_DIGEST_SUITE,
         };

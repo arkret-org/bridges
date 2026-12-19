@@ -30,45 +30,16 @@ impl ManagedActorAuthoringService {
         request: &AppletManagedActorAuthoringRequest,
         content_backup_public_key: &[u8; 32],
     ) -> Result<ManagedActorIdentityRecord> {
-        let mut root_seed = [0_u8; 32];
-        let mut next_root_seed = [0_u8; 32];
-        let mut controller_seed = [0_u8; 32];
-        getrandom::fill(&mut root_seed).map_err(|error| {
-            BridgeError::Runtime(format!("managed actor root RNG failed: {error}"))
-        })?;
-        getrandom::fill(&mut next_root_seed).map_err(|error| {
-            BridgeError::Runtime(format!("managed actor next-root RNG failed: {error}"))
-        })?;
-        getrandom::fill(&mut controller_seed).map_err(|error| {
-            BridgeError::Runtime(format!("managed actor controller RNG failed: {error}"))
-        })?;
-        let local_id = subject_key
-            .strip_prefix("sha256:")
-            .unwrap_or(subject_key)
-            .chars()
-            .take(32)
-            .collect::<String>();
-        let next_key = arkret::ed25519_pubkey_to_did_key_multibase(
-            SigningKey::from_bytes(&next_root_seed)
-                .verifying_key()
-                .as_bytes(),
-        );
-        let inception = arkret::webvh::prepare_realm_actor_inception(
-            &arkret::webvh::RealmActorInceptionInput {
-                principal_endpoint: &self.principal_endpoint,
-                local_id: &local_id,
-                controller_public_key: &SigningKey::from_bytes(&controller_seed)
-                    .verifying_key()
-                    .to_bytes(),
-                content_backup_public_key,
-                version_created_at: request.issued_at,
-                root_seed: &root_seed,
-                next_root_public_key_multibase: &next_key,
-            },
-        )
-        .map_err(|error| {
-            BridgeError::App(format!("managed actor WebVH inception failed: {error}"))
-        })?;
+        let arkret_bridge_identity_control::NewIdentity {
+            inception,
+            roots,
+            controller_seed,
+        } = arkret_bridge_identity_control::prepare_identity(
+            &self.principal_endpoint,
+            subject_key,
+            request.issued_at,
+            content_backup_public_key,
+        )?;
         let did = Did::new(inception.did.clone())?;
         let method_history_head = canonical_sha256(&inception.log_entry)?;
         let document: arkret::W3cDidDocument =
@@ -106,13 +77,7 @@ impl ManagedActorAuthoringService {
             method_history_head,
             version_id: inception.version_id,
         };
-        let encrypted_key_material = self.encrypt_key_material(
-            subject_key,
-            &ManagedActorKeyMaterial {
-                root_seed: arkret::base64url_encode(root_seed),
-                next_root_seed: arkret::base64url_encode(next_root_seed),
-            },
-        )?;
+        let encrypted_key_material = self.encrypt_key_material(subject_key, &roots)?;
         Ok(ManagedActorIdentityRecord {
             actor_did: did.to_string(),
             initial_resolution_json: serde_json::to_string(&initial_resolution).map_err(
@@ -264,7 +229,7 @@ impl ManagedActorAuthoringService {
         Ok(key)
     }
 
-    pub(crate) fn encrypt_key_material<T: Serialize>(
+    pub(super) fn encrypt_key_material<T: Serialize>(
         &self,
         subject_key: &str,
         material: &T,
@@ -293,7 +258,7 @@ impl ManagedActorAuthoringService {
         ))
     }
 
-    pub(crate) fn decrypt_key_material<T: for<'de> Deserialize<'de>>(
+    pub(super) fn decrypt_key_material<T: for<'de> Deserialize<'de>>(
         &self,
         subject_key: &str,
         encoded: &str,
@@ -332,120 +297,4 @@ impl ManagedActorAuthoringService {
             BridgeError::Database(format!("managed actor key plaintext is invalid: {error}"))
         })
     }
-}
-
-pub(super) fn verify_managed_actor_root(
-    did: &Did,
-    method_history_evidence: &ResolutionMethodHistoryEvidence,
-    key_material: &ManagedActorKeyMaterial,
-) -> Result<VerifiedManagedActorRoot> {
-    let ResolutionMethodHistoryEvidence::WebvhLog { log_entries, .. } = method_history_evidence
-    else {
-        return Err(BridgeError::Database(
-            "stored managed actor identity does not carry WebVH inception history".into(),
-        ));
-    };
-    let [entry] = log_entries.as_slice() else {
-        return Err(BridgeError::Database(
-            "stored managed actor identity must carry exactly its WebVH inception entry".into(),
-        ));
-    };
-    let version_created_at = entry
-        .get("versionTime")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            BridgeError::Database("stored managed actor WebVH inception has no versionTime".into())
-        })?
-        .parse()
-        .map_err(|error| {
-            BridgeError::Database(format!(
-                "stored managed actor WebVH inception versionTime is invalid: {error}"
-            ))
-        })?;
-    let validated = arkret::webvh::validate_webvh_history_at(did, log_entries, version_created_at)
-        .map_err(|error| {
-            BridgeError::Database(format!(
-                "stored managed actor WebVH inception proof is invalid: {error}"
-            ))
-        })?;
-    let verification_method = entry
-        .pointer("/proof/0/verificationMethod")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            BridgeError::Database(
-                "stored managed actor WebVH inception has no root verification method".into(),
-            )
-        })?;
-    let expected_verification_method = format!(
-        "did:key:{}#{}",
-        validated.active_update_key_multibase, validated.active_update_key_multibase
-    );
-    if verification_method != expected_verification_method {
-        return Err(BridgeError::Database(
-            "stored managed actor WebVH proof method differs from its active update key".into(),
-        ));
-    }
-    let verification_method = DidUrl::new(verification_method.to_owned()).map_err(|error| {
-        BridgeError::Database(format!(
-            "stored managed actor root verification method is invalid: {error}"
-        ))
-    })?;
-    let next_root_key_hash = entry
-        .pointer("/parameters/nextKeyHashes/0")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            BridgeError::Database(
-                "stored managed actor WebVH inception has no next-root commitment".into(),
-            )
-        })?;
-    let root_seed = decode_managed_actor_seed("root_seed", &key_material.root_seed)?;
-    let public_key = PublicKeyMaterial::Ed25519Raw {
-        bytes: SigningKey::from_bytes(&root_seed)
-            .verifying_key()
-            .to_bytes()
-            .to_vec(),
-    };
-    let validated_root_key = PublicKeyMaterial::Ed25519Multibase {
-        value: validated.active_update_key_multibase,
-    };
-    if public_key.ed25519_bytes()? != validated_root_key.ed25519_bytes()? {
-        return Err(BridgeError::Database(
-            "stored managed actor root seed does not match its verified WebVH inception".into(),
-        ));
-    }
-    let next_root_seed = decode_managed_actor_seed("next_root_seed", &key_material.next_root_seed)?;
-    let next_root_multibase = arkret::ed25519_pubkey_to_did_key_multibase(
-        SigningKey::from_bytes(&next_root_seed)
-            .verifying_key()
-            .as_bytes(),
-    );
-    if arkret::webvh::webvh_next_key_hash(&next_root_multibase).map_err(|error| {
-        BridgeError::Database(format!(
-            "stored managed actor next-root key is invalid: {error}"
-        ))
-    })? != next_root_key_hash
-    {
-        return Err(BridgeError::Database(
-            "stored managed actor next-root seed does not match its WebVH commitment".into(),
-        ));
-    }
-    Ok(VerifiedManagedActorRoot {
-        principal_id: project_did_to_core_id(did)?,
-        log_head_digest: Hash::new(canonical_sha256(entry)?)?,
-        did_version_id: validated.version_id,
-        verification_method,
-        public_key,
-    })
-}
-
-pub(super) fn decode_managed_actor_seed(name: &str, encoded: &str) -> Result<[u8; 32]> {
-    let decoded = arkret::base64url_decode(encoded).map_err(|error| {
-        BridgeError::Database(format!("stored managed actor {name} is invalid: {error}"))
-    })?;
-    decoded.try_into().map_err(|value: Vec<u8>| {
-        BridgeError::Database(format!(
-            "stored managed actor {name} must be 32 bytes, got {}",
-            value.len()
-        ))
-    })
 }

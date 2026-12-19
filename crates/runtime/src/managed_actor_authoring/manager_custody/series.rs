@@ -551,13 +551,15 @@ impl ManagedActorManagerService {
         // Preserve the complete-original content/Realm/governor conflict checks
         // before resolving independently authenticated historical keys.
         Self::inventory_original_commits(&manifest, route)?;
-        crate::realm_governance::validate_archive_commit_tenures(&manifest, &route.authority)?;
+        crate::realm_governance::validate_archive_commit_tenures(&manifest, &route.authority)
+            .map_err(invalid)?;
         let keys = route.historical_key_directory().await?;
         crate::realm_governance::validate_archive_commit_coordinates(
             &manifest,
             &route.authority,
             &keys,
-        )?;
+        )
+        .map_err(invalid)?;
         arkret::identity::verify_realm_actor_archive_inventory(&manifest, &route.authority, &keys)
             .map_err(|error| invalid(error.to_string()))?;
         Ok(manifest)

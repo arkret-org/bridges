@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
-use arkret_bridge_messaging::{AppMessageChange, InboundAppChange, ReactionChange, ReactionEmoji};
 use arkret_bridge_messaging::{
-    AppMessageRef, ExternalMediaRequest, InboundAppMessage, MessageBridge, MessageContext,
-    OutboundAppMessage, SenderRenderStyle, send_json_expect_status, webhook,
+    AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange, InboundAppMessage,
+    MessageBridge, MessageContext, OutboundAppMessage, ReactionChange, ReactionEmoji,
+    SenderRenderStyle, send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
@@ -94,9 +94,7 @@ impl MessageBridge for MessengerApp {
             .and_then(|m| m.as_str())
             .unwrap_or_default()
             .to_string();
-        Ok(AppMessageRef {
-            app_message_id: message_id,
-        })
+        Ok(AppMessageRef::Single(message_id))
     }
 
     fn single_reaction_per_message(&self) -> bool {
@@ -264,7 +262,10 @@ fn messenger_change(entry: &Value, event: &Value) -> Option<(String, InboundAppC
             webhook::non_empty_string_at(edit, "/mid")?,
             "edit",
             edit["num_edit"].as_u64()?,
-            AppMessageChange::Revise(webhook::non_empty_string_at(edit, "/text")?),
+            AppMessageChange::Revise {
+                body: webhook::non_empty_string_at(edit, "/text")?,
+                mentioned_users: Vec::new(),
+            },
         )
     } else if let Some(reaction) = event.get("reaction") {
         let emoji = match reaction["action"].as_str()? {

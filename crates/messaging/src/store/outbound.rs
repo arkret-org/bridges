@@ -204,7 +204,7 @@ impl MessageStore {
         if let Some(id) = receipt {
             self.record_message_async(
                 channel,
-                id.to_owned(),
+                serde_json::from_str(id)?,
                 sender,
                 event.to_owned(),
                 realm,

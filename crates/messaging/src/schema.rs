@@ -25,6 +25,8 @@ diesel::table! {
         instance_id -> Text,
         app_channel_id -> Text,
         app_message_id -> Text,
+        part_index -> Integer,
+        media_caption -> Bool,
         reply_to_id -> Nullable<Text>,
         normalized_sender -> Text,
         arkret_event_id -> Text,

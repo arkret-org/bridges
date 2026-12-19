@@ -55,7 +55,8 @@ fn subject() -> RealmActorId {
             [41; 32],
         )),
         arkret::DidCoreId::new("ak:did_core:webvh:zmanagercustody").unwrap(),
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn local_reference(byte: u8) -> CommittedEventRef {
@@ -417,12 +418,10 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
             },
             |identity, plaintext, imported_at| {
                 reached.set(true);
-                crate::realm_governance::validate_archive_commit_coordinates(
-                    &plaintext.inventory_manifest,
-                    authority,
-                    keys,
-                )
-                .map_err(|error| arkret::identity::IdentityError::Protocol(error.to_string()))?;
+                validate_archive_commit_coordinates(&plaintext.inventory_manifest, authority, keys)
+                    .map_err(|error| {
+                        arkret::identity::IdentityError::Protocol(error.to_string())
+                    })?;
                 let record = arkret::canonical::canonical_json_bytes(&serde_json::json!({
                     "sealed_digest":identity.sealed_digest,"inventory_digest":identity.inventory_digest,
                     "imported_at":imported_at,"plaintext":plaintext,

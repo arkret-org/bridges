@@ -12,8 +12,7 @@ use garth::{SecureKeyStore, SecureKeyStoreBackendInfo, SecureKeyStoreError, Secu
 use super::*;
 
 pub(super) struct RootStore {
-    store: Arc<dyn AuthoringStore>,
-    authoring: Arc<ManagedActorAuthoringService>,
+    store: Arc<DeviceStore>,
     retired: String,
 }
 
@@ -27,10 +26,7 @@ impl RootStore {
             .load(key)
             .map_err(storage_error)?
             .map(|raw| {
-                let bytes: Vec<u8> = self
-                    .authoring
-                    .decrypt_key_material(key, &raw)
-                    .map_err(storage_error)?;
+                let bytes: Vec<u8> = self.store.open(key, &raw).map_err(storage_error)?;
                 Ok(arkret::KeyBytes::new(bytes))
             })
             .transpose()
@@ -88,8 +84,8 @@ impl SecureKeyStore for RootStore {
             let plain = current
                 .as_ref()
                 .map(|raw| {
-                    self.authoring
-                        .decrypt_key_material::<Vec<u8>>(key, raw)
+                    self.store
+                        .open::<Vec<u8>>(key, raw)
                         .map(arkret::KeyBytes::new)
                         .map_err(storage_error)
                 })
@@ -97,10 +93,7 @@ impl SecureKeyStore for RootStore {
             if plain.as_ref().map(|value| value.as_slice()) != expected {
                 return Ok(false);
             }
-            let encrypted = self
-                .authoring
-                .encrypt_key_material(key, &replacement)
-                .map_err(storage_error)?;
+            let encrypted = self.store.seal(key, &replacement).map_err(storage_error)?;
             self.store
                 .compare_exchange_batch(
                     &[(key.to_owned(), current), (self.retired.clone(), None)],
@@ -245,7 +238,6 @@ impl ManagedDeviceRuntime {
     pub(super) fn content_root_store(&self, device: &ManagedDevice) -> Result<RootStore> {
         Ok(RootStore {
             store: self.store.clone(),
-            authoring: self.authoring.clone(),
             retired: super::revocation::retirement_key(&device.actor_id, &device.operation_id)?,
         })
     }

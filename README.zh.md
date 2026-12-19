@@ -38,6 +38,29 @@ Cargo workspace,所有 crate 位于 `crates/`(文件夹名去掉 `arkret-bridge-
 | `arkret-bridge-messenger` | Messenger | reqwest (Graph API) | 9113 |
 | `arkret-bridge-teams` | MS Teams | reqwest (Bot Framework) | 9114 |
 
+## 出站附件与回执
+
+已验证正文按内容块顺序展示。媒体保留序号和文件名，重复引用按出现顺序分别处理。仅 Discord 和 Telegram 使用附件明文，需要当前设备有读取权限，并且机器人在目标会话可发送文件。超出单次上限的附件以及仅发文本的平台会在原位置注明文件未发送。仅发文本的平台只使用现有消息发送权限，不执行文件上传，无需授予文件上传权限。
+
+| 平台 | 出站文件 | 成功回执 |
+|---|---|---|
+| Discord | 同一消息最多 10 个文件 | 消息 id |
+| Telegram | 单文件或最多 10 个文档组成的媒体组 | 按顺序保存每个 message_id |
+| Slack | 仅文本 | ts |
+| 飞书 | 仅文本 | message_id |
+| 微信 | 仅文本 | 企业微信 msgid，公众号可无回执 ID |
+| 钉钉 | 仅文本 | processQueryKey |
+| Zulip | 仅文本 | id |
+| WhatsApp | 仅文本 | messages[0].id |
+| LINE | 仅文本 | sentMessages[0].id |
+| QQ | 仅文本 | 官方机器人 id 或 OneBot data.message_id |
+| Google Chat | 仅文本 | 消息资源 name |
+| iMessage | 仅文本 | 网关 data.guid |
+| Messenger | 仅文本 | message_id |
+| MS Teams | 仅文本 | Activity id |
+
+发送回执只证明供应商接收请求。无消息标识时不创建回复或变更映射。Telegram 媒体的每个成员都能作为回复目标，编辑和表态定位首条，撤回使用所有成员。离线对账确认媒体已发送后，使用 `reconcile CHANNEL EVENT ATTEMPT --media-receipts 11,12,13` 提交完整有序回执，单文件也使用该参数。文本消息使用 `--receipt`。
+
 ## 架构
 
 每个桥都是一个 arkret **Applet**:

@@ -16,6 +16,10 @@ struct OwnerStatusIntent {
     accepted: Option<arkret::RealmActorMaterialResponseBody>,
 }
 
+impl crate::managed_actor_authoring::DeviceValue for OwnerStatusIntent {
+    const PREFIX: &'static str = "managed-owner-status/v1/";
+}
+
 impl OwnerStatusIntent {
     fn request(&self) -> SelfAuthoritySubmitRequestBody {
         SelfAuthoritySubmitRequestBody::Event(EventAdmissionSubmission::new(
@@ -173,7 +177,7 @@ impl ManagedDeviceRuntime {
                 accepted: None,
             };
             intent.verify(actor, operation_id, state)?;
-            let encrypted = self.authoring.encrypt_key_material(&key, &intent)?;
+            let encrypted = self.store.seal(&key, &intent)?;
             self.cas(&key, None, encrypted).await?;
         }
         for _ in 0..8 {
@@ -181,7 +185,7 @@ impl ManagedDeviceRuntime {
                 .read(&key)
                 .await?
                 .ok_or_else(|| invalid("owner intent disappeared"))?;
-            let mut intent: OwnerStatusIntent = self.authoring.decrypt_key_material(&key, &raw)?;
+            let mut intent: OwnerStatusIntent = self.store.open(&key, &raw)?;
             intent.verify(actor, operation_id, state)?;
             if let Some(commit) = intent.receipt()? {
                 return Ok(commit);
@@ -280,7 +284,7 @@ impl ManagedDeviceRuntime {
             if intent.receipt()?.as_ref() != Some(&commit) {
                 return Err(invalid("owner original Commit differs"));
             }
-            let encrypted = self.authoring.encrypt_key_material(&key, &intent)?;
+            let encrypted = self.store.seal(&key, &intent)?;
             if self.cas(&key, Some(raw), encrypted).await? {
                 return Ok(commit);
             }

@@ -13,6 +13,7 @@ sqlite = ["arkret-bridge-runtime/runtime", "arkret-bridge-runtime/managed-author
 postgres = ["arkret-bridge-runtime/runtime", "arkret-bridge-runtime/managed-authoring", "arkret-bridge-runtime/postgres"]
 
 [dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
 httpdate = "1"
 arkret-canonical = { workspace = true }
 horme.workspace = true

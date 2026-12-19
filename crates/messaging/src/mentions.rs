@@ -1,7 +1,8 @@
 //! Only vendor-supplied structured mentions and verified Ghost nodes can
 //! cause an alert. Never interpret the body, a label or a display name.
-use super::*;
 use runtime::managed_device::{NativeContent, NativeContentRecipient};
+
+use super::*;
 
 impl MessageContext {
     fn mentions_enabled(&self, realm: &RealmId) -> Result<bool> {
@@ -22,26 +23,33 @@ impl MessageContext {
             instance_id: bridge_tenant(config),
             external_id: user.to_owned(),
         };
-        self.inner.edge.resolve_ghost(&query).await
+        // A revoked or unavailable identity must not become a ping or
+        // suppress the entire message. Recover transient lookup failures.
+        match self.inner.edge.resolve_ghost(&query).await {
+            Err(error) if !error.is_retriable() => Ok(None),
+            result => result,
+        }
     }
 
     pub(super) async fn attach_mentions(
         &self,
         realm: &RealmId,
-        msg: &InboundAppMessage,
+        mentioned_users: &[String],
         block: ContentBlock,
     ) -> Result<ContentBlock> {
-        if msg.mentioned_users.is_empty() || !self.mentions_enabled(realm)? {
+        if mentioned_users.is_empty() || !self.mentions_enabled(realm)? {
             return Ok(block);
         }
         let mut targets = Vec::new();
-        for user in msg
-            .mentioned_users
+        for user in mentioned_users
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
         {
             // Mentioning a stranger never creates an identity or grants access.
-            if let Ok(Some(actor)) = self.mentioned_actor(realm, user).await {
+            if let Some(actor) = self.mentioned_actor(realm, user).await?
+                && &actor.realm_ghost_id().realm_id == realm
+                && !targets.contains(&actor)
+            {
                 targets.push(actor);
             }
         }
@@ -61,6 +69,10 @@ impl MessageContext {
             return Ok(users);
         }
         for actor in native.ghost_mentions()? {
+            if native.original().event.actor_id.as_realm_ghost_id() == Some(actor.realm_ghost_id())
+            {
+                continue;
+            }
             if &actor.realm_ghost_id().realm_id != realm {
                 continue;
             }
@@ -74,7 +86,7 @@ impl MessageContext {
             {
                 continue;
             }
-            if let Ok(Some(current)) = self.mentioned_actor(realm, &row.external_user_id).await
+            if let Some(current) = self.mentioned_actor(realm, &row.external_user_id).await?
                 && current == actor
             {
                 users.push(row.external_user_id);

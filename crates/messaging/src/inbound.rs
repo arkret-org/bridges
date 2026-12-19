@@ -80,16 +80,11 @@ impl MessageContext {
     /// realm (match by external location) → `ak.strand.create`. The result is
     /// cached in the channel↔realm mapping. Serialized per channel so
     /// concurrent first messages cannot double-create.
-    pub async fn ensure_portal_strand(&self, app_channel: &str, realm_id: &str) -> Result<String> {
-        self.ensure_portal_strand_for_actor(app_channel, realm_id, None)
-            .await
-    }
-
-    async fn ensure_portal_strand_for_actor(
+    async fn ensure_portal_strand(
         &self,
         app_channel: &str,
         realm_id: &str,
-        actor: Option<&arkret::ActorId>,
+        actor: &arkret::ActorId,
     ) -> Result<String> {
         let queue_key = MessageChannel::configured(&self.inner.config, app_channel)?
             .queue_key("portal_strand")?;
@@ -99,7 +94,7 @@ impl MessageContext {
                 let store = self.store.clone();
                 let config = self.inner.config.clone();
                 let devices = self.managed_devices.clone();
-                let actor = actor.cloned();
+                let actor = actor.clone();
                 let app_channel = app_channel.to_owned();
                 let realm_id = realm_id.to_owned();
                 async move {
@@ -109,26 +104,27 @@ impl MessageContext {
                         .clone()
                         .portal_for_channel_async(app_channel.clone())
                         .await?;
-                    let alias = row.as_ref().and_then(|row| row.portal_alias.clone());
-                    if let Some(row) = row
-                        && row.arkret_realm_id == realm_id
-                        && let Some(strand_id) = row
-                            .portal_strand_id
-                            .filter(|strand_id| !strand_id.trim().is_empty())
-                    {
-                        return Ok::<String, BridgeError>(strand_id);
-                    }
+                    let row = row
+                        .filter(|r| r.arkret_realm_id == realm_id)
+                        .ok_or_else(|| BridgeError::App("portal Realm binding changed".into()))?;
+                    let alias = row.portal_alias;
+                    let bound = row.portal_strand_id.as_deref();
                     let location = portal_location_ref(&config, &app_channel);
                     let realm = RealmId::new(realm_id.clone())?;
-                    let actor = match actor {
-                        Some(actor) => actor,
-                        None => devices.gateway_for_realm(&realm).await?,
-                    };
                     // §10.1 step 2: look for an existing portal strand.
                     let strand_id = match devices
-                        .find_portal_strand(&actor, &realm, &location)
+                        .find_portal_strand(
+                            &actor,
+                            &realm,
+                            &location,
+                            bound,
+                            runtime::managed_device::PortalAccess::Write,
+                        )
                         .await?
                     {
+                        Some(strand_id) if bound.is_some() => {
+                            return Ok::<String, BridgeError>(strand_id.to_string());
+                        }
                         Some(strand_id) => strand_id,
                         // §10.1 step 3: create it.
                         None => {
@@ -144,7 +140,13 @@ impl MessageContext {
                                 .await?;
                             // A concurrent creator can precede our own accepted create.
                             devices
-                                .find_portal_strand(&actor, &realm, &location)
+                                .find_portal_strand(
+                                    &actor,
+                                    &realm,
+                                    &location,
+                                    bound,
+                                    runtime::managed_device::PortalAccess::Write,
+                                )
                                 .await?
                                 .ok_or_else(|| {
                                     BridgeError::Arkret(
@@ -285,7 +287,7 @@ impl MessageContext {
             AppMessageChange::Reaction(ReactionChange::Add(emoji)) => ("add", emoji.as_str()),
             AppMessageChange::Reaction(ReactionChange::Remove(emoji)) => ("remove", emoji.as_str()),
             AppMessageChange::SetReaction(_) => ("set", ""),
-            AppMessageChange::Revise(_) => ("revise", ""),
+            AppMessageChange::Revise { .. } => ("revise", ""),
             AppMessageChange::Redact(_) => ("redact", ""),
         };
         let bytes = serde_json::to_vec(&(
@@ -421,10 +423,20 @@ impl MessageContext {
                                 )
                                 .await?
                         }
-                        AppMessageChange::Revise(body) => {
+                        AppMessageChange::Revise {
+                            body,
+                            mentioned_users,
+                        } => {
+                            let content = self
+                                .attach_mentions(
+                                    scope.require_realm_id()?,
+                                    &mentioned_users,
+                                    text_content_block(&body, self.inbound_markdown),
+                                )
+                                .await?;
                             let payload = arkret::MessageRevisePayload {
                                 message_id: target()?,
-                                content: Some(text_content_block(&body, self.inbound_markdown)),
+                                content: Some(content),
                                 track_name: None,
                                 encrypted_content: None,
                                 metadata: None,
@@ -571,11 +583,7 @@ impl MessageContext {
                     // Resolve custody first: first contact must not depend on
                     // a Service identity being able to read native history.
                     let strand_id = self
-                        .ensure_portal_strand_for_actor(
-                            &msg.app_channel,
-                            &realm_for_submit,
-                            Some(&gateway_actor),
-                        )
+                        .ensure_portal_strand(&msg.app_channel, &realm_for_submit, &gateway_actor)
                         .await?;
                     let scope = arkret::ScopeRef::Realm { realm_id: realm };
                     let mut parts = Vec::new();
@@ -603,7 +611,7 @@ impl MessageContext {
                             .unwrap_or_else(|| DEFAULT_MEDIA_MIME.to_owned());
                         let filename = request.filename;
                         let descriptor = managed_devices
-                            .upload_attachment_segments(
+                            .upload_verified_attachment(
                                 &gateway_actor,
                                 &scope,
                                 &serde_json::to_string(&(&ghost, &external_ref, index))?,
@@ -653,7 +661,7 @@ impl MessageContext {
                         composite
                     };
                     let content = self
-                        .attach_mentions(scope.require_realm_id()?, msg, content)
+                        .attach_mentions(scope.require_realm_id()?, &msg.mentioned_users, content)
                         .await?;
                     let mut payload =
                         content::build_message_create_payload(&strand_id, content, blob_refs)?;
@@ -671,7 +679,7 @@ impl MessageContext {
                     store
                         .record_message_async(
                             message_channel,
-                            external_event_id,
+                            AppMessageRef::Single(external_event_id),
                             external_user_id,
                             event_id.clone(),
                             realm_for_record,

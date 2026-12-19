@@ -27,11 +27,12 @@ use arkret_wire::{
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde::{Deserialize, Serialize};
 
-use crate::managed_actor_authoring::ManagedActorAuthoringService;
-use crate::{ArkretEdge, AuthoringStore, BridgeError, Result, run_blocking};
+use crate::managed_actor_authoring::{DeviceEdge, DeviceStore, ManagedActorAuthoringService};
+use crate::{ArkretEdge, BridgeError, Result, run_blocking};
 
 mod attachment;
-pub use attachment::AttachmentSegments;
+mod media;
+pub use media::{AttachmentWriter, VerifiedMedia};
 mod authorization;
 mod business;
 pub use business::{ReactionChange, ReactionEmoji};
@@ -44,6 +45,7 @@ mod manager;
 mod mls;
 pub use crate::managed_actor_authoring::{ManagementTransferOffer, ManagementTransferPlan};
 mod portal;
+pub use portal::PortalAccess;
 mod processing;
 mod read_source;
 mod recovery;
@@ -88,6 +90,10 @@ struct DeviceRecord {
     mls: mls::ManagedMlsState,
 }
 
+impl crate::managed_actor_authoring::DeviceValue for DeviceRecord {
+    const PREFIX: &'static str = "managed-device/v1/";
+}
+
 /// A real accepted Device. Current business permission remains Station-owned.
 pub struct ManagedDevice {
     pub actor_id: ActorId,
@@ -117,9 +123,9 @@ impl ManagedDevice {
 }
 
 pub struct ManagedDeviceRuntime {
-    edge: Arc<ArkretEdge>,
+    edge: DeviceEdge,
     authoring: Arc<ManagedActorAuthoringService>,
-    store: Arc<dyn AuthoringStore>,
+    store: Arc<DeviceStore>,
 }
 
 struct ManagedControlState {
@@ -281,17 +287,18 @@ impl ManagedDeviceRuntime {
     }
 
     pub fn new(edge: Arc<ArkretEdge>) -> Result<Self> {
+        let authoring = Arc::new(ManagedActorAuthoringService::new(edge.clone())?);
         Ok(Self {
-            authoring: Arc::new(ManagedActorAuthoringService::new(edge.clone())?),
-            store: edge.authoring_store(),
-            edge,
+            store: Arc::new(DeviceStore::new(authoring.clone())),
+            authoring,
+            edge: DeviceEdge::new(edge),
         })
     }
 
     /// Bootstrap only explicitly configured actions in each creation's exact
     /// scope. Existing operations recover their stored plan without widening.
     pub async fn bootstrap_configured_devices(&self) -> Result<Vec<ManagedDevice>> {
-        let Some(config) = &self.edge.config().arkret.managed_actor_authoring.device else {
+        let Some(config) = self.edge.device_config() else {
             return Ok(Vec::new());
         };
         config.validate()?;
@@ -439,10 +446,10 @@ impl ManagedDeviceRuntime {
     async fn decrypt_device_record(&self, key: &str, raw: &str) -> Result<DeviceRecord> {
         // Deep private MLS/stream records must not consume the caller's poll
         // stack or block its executor during authenticated decryption/decoding.
-        let authoring = self.authoring.clone();
+        let store = self.store.clone();
         let key = key.to_owned();
         let raw = raw.to_owned();
-        run_blocking(move || authoring.decrypt_key_material(&key, &raw)).await
+        run_blocking(move || store.open(&key, &raw)).await
     }
 
     async fn decode(
@@ -614,7 +621,7 @@ impl ManagedDeviceRuntime {
         getrandom::fill(&mut signing_seed).map_err(|e| BridgeError::Runtime(e.to_string()))?;
         let device_key = SigningKey::from_bytes(&signing_seed);
         if device_key.verifying_key() == controller.signer.verifying_key()
-            || device_key.verifying_key() == self.edge.signer().verifying_key()
+            || device_key.verifying_key() == self.edge.service_public_key()
         {
             return Err(invalid("managed Device key is not independent"));
         }
@@ -707,9 +714,7 @@ impl ManagedDeviceRuntime {
             mls: mls::ManagedMlsState::default(),
         };
         self.validate(&record)?;
-        let next = self
-            .authoring
-            .encrypt_key_material(operation_key, &record)?;
+        let next = self.store.seal(operation_key, &record)?;
         let tombstone = revocation::retirement_key(&plan.actor_id, &plan.operation_id)?;
         let store = self.store.clone();
         let insertion_key = operation_key.to_owned();
@@ -854,9 +859,7 @@ impl ManagedDeviceRuntime {
                 AuthoritySubmitResponseBody::Rejected { .. } => {}
             }
             record.outcome = Some(outcome);
-            let next = self
-                .authoring
-                .encrypt_key_material(&operation_key, &record)?;
+            let next = self.store.seal(&operation_key, &record)?;
             if !self.cas(&operation_key, Some(previous), next).await? {
                 let winner = self
                     .read(&operation_key)
@@ -915,7 +918,7 @@ impl ManagedDeviceRuntime {
         let fragment = key_method
             .strip_prefix("did:key:")
             .ok_or_else(|| invalid("Device key fingerprint missing"))?;
-        validate_transport_identity(&self.edge, &metadata, &device_key)?;
+        self.edge.validate_transport(&metadata, &device_key)?;
         let client = route.client.clone().with_managed_device_http_signer(
             metadata,
             route.authority.current_service_id().clone(),

@@ -1,8 +1,8 @@
 //! Select one isolated QQ API per installation.
 //!
 //! OneBot HTTP reports and QQ Bot events have independent signing and identity rules.
-//! - Outbound (arkret → QQ): [`MessageBridge::send_to_app`] uses the origin-bound gateway to POST to OneBot
-//!   `send_msg`.
+//! - Outbound (arkret → QQ): [`MessageBridge::send_to_app`] uses the origin-bound gateway to POST
+//!   to OneBot `send_msg`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,12 +55,15 @@ impl OneBot {
 
         let url = format!("{}/send_msg", self.onebot_url.trim_end_matches('/'));
         let body = msg.rendered_body(SenderRenderStyle::Plain);
+        let mut segments = vec![json!({"type":"text","data":{"text":body}})];
+        for id in msg.mentioned_users.iter().filter(|id| qq_user(id)) {
+            segments.push(json!({"type":"at","data":{"qq":id}}));
+        }
         let payload = match target {
             QqTarget::Group(group_id) => json!({
                 "message_type": "group",
                 "group_id": group_id,
-                "message": body,
-                "auto_escape": true,
+                "message": segments,
             }),
             QqTarget::Private(user_id) => json!({
                 "message_type": "private",
@@ -83,9 +86,7 @@ impl OneBot {
             .and_then(|d| d.get("message_id"))
             .and_then(json_scalar_id_string)
             .unwrap_or_default();
-        Ok(AppMessageRef {
-            app_message_id: message_id,
-        })
+        Ok(AppMessageRef::Single(message_id))
     }
 
     async fn redact_in_app(
@@ -256,8 +257,8 @@ async fn qq_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         webhook::bad_request(res, "QQ message_id missing");
         return;
     };
-    let text = match qq_text(&body) {
-        Ok(text) if !text.is_empty() => text,
+    let (text, mentioned_users) = match qq_text(&body) {
+        Ok(pair) if !pair.0.is_empty() => pair,
         Ok(_) => {
             webhook::bad_request(res, "QQ empty message");
             return;
@@ -282,7 +283,7 @@ async fn qq_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         "qq",
         &state.replay,
         InboundAppMessage {
-            mentioned_users: Vec::new(),
+            mentioned_users,
             reply_to_id: None,
             app_channel: channel,
             app_user: user,
@@ -307,9 +308,14 @@ fn qq_channel_and_user(body: &Value) -> Option<(String, String)> {
     Some((channel, user))
 }
 
-// A non-text segment invalidates the entire text projection. Do not
+fn qq_user(id: &str) -> bool {
+    id.parse::<u64>()
+        .is_ok_and(|n| n > 0 && n.to_string() == id)
+}
+
+// Unsupported segments invalidate the entire projection. Do not
 // deliver partial captions or embed CQ commands in a signed message.
-fn qq_text(body: &Value) -> std::result::Result<String, String> {
+fn qq_text(body: &Value) -> std::result::Result<(String, Vec<String>), String> {
     let kind = |value: &str| {
         if !value.is_empty()
             && value.len() <= 48
@@ -324,13 +330,24 @@ fn qq_text(body: &Value) -> std::result::Result<String, String> {
     };
     if let Some(segments) = body["message"].as_array() {
         let mut text = String::new();
+        let mut mentions = Vec::new();
         for segment in segments {
+            if segment["type"] == "at" && body["message_type"] == "group" {
+                let id = segment["data"]["qq"]
+                    .as_str()
+                    .filter(|id| qq_user(id))
+                    .ok_or("invalid_at")?;
+                text.push('@');
+                text.push_str(id);
+                mentions.push(id.to_owned());
+                continue;
+            }
             if segment["type"] != "text" {
                 return Err(kind(segment["type"].as_str().unwrap_or_default()));
             }
             text.push_str(segment["data"]["text"].as_str().ok_or("invalid_text")?);
         }
-        return Ok(text);
+        return Ok((text, mentions));
     }
     let raw = body["message"]
         .as_str()
@@ -339,10 +356,12 @@ fn qq_text(body: &Value) -> std::result::Result<String, String> {
     if let Some((_, code)) = raw.split_once("[CQ:") {
         return Err(kind(code.split([',', ']']).next().unwrap_or_default()));
     }
-    Ok(raw
-        .replace("&#91;", "[")
-        .replace("&#93;", "]")
-        .replace("&amp;", "&"))
+    Ok((
+        raw.replace("&#91;", "[")
+            .replace("&#93;", "]")
+            .replace("&amp;", "&"),
+        Vec::new(),
+    ))
 }
 
 #[cfg(test)]
@@ -395,9 +414,9 @@ mod tests {
     #[test]
     fn qq_text_preserves_literal_cq_and_segment_order() {
         let raw = json!({"message":"&#91;CQ:literal&#93;&amp;"});
-        assert_eq!(qq_text(&raw).unwrap(), "[CQ:literal]&");
+        assert_eq!(qq_text(&raw).unwrap().0, "[CQ:literal]&");
         let parts = json!({"message":[{"type":"text","data":{"text":"one"}},{"type":"text","data":{"text":" two"}}]});
-        assert_eq!(qq_text(&parts).unwrap(), "one two");
+        assert_eq!(qq_text(&parts).unwrap().0, "one two");
     }
 
     #[test]
@@ -422,6 +441,9 @@ pub enum QqApp {
 
 #[async_trait]
 impl MessageBridge for QqApp {
+    fn supports_ghost_mentions(&self) -> bool {
+        matches!(self, Self::OneBot(_))
+    }
     fn name(&self) -> &str {
         match self {
             Self::OneBot(_) => "qq",

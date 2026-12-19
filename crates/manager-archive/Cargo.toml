@@ -1,0 +1,29 @@
+[package]
+name = "arkret-bridge-manager-archive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Independent encrypted manager custody and archive acceptance"
+
+[dependencies]
+arkret = { path = "../../../arkret-rust-sdk/crates/sdk", version = "0.3.0", default-features = false, features = ["signer", "extension-realm-actor"] }
+serde.workspace = true
+thiserror.workspace = true
+arkret-models-applet.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+redb = "4.2.0"
+
+[dev-dependencies]
+arkret = { path = "../../../arkret-rust-sdk/crates/sdk", version = "0.3.0", default-features = false, features = ["signer", "native-backup"] }
+arkret-models-crypto = { path = "../../../arkret-rust-sdk/crates/models-crypto", version = "0.3.0" }
+arkret-signatures.workspace = true
+ed25519-dalek.workspace = true
+jiff.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

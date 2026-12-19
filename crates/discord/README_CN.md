@@ -1,6 +1,6 @@
 # arkret-bridge-discord
 
-同频道原生回复双向映射不可变的父消息。只有 Discord 明确列出的用户和经授权反查的 Ghost 能参与定向提及。出站关闭角色、全员、回复作者及未授权用户提醒。 仅在显式启用 `bridge.forward_ghost_mentions`、具备查询授权且目标仍为有效 Ghost 时转换新消息提及。出站还要求当前网关和现有父子授权都覆盖同一频道及 Strand，编辑不重新提醒。
+同频道原生回复双向映射不可变的父消息。只有 Discord 明确列出的用户和经授权反查的 Ghost 能参与定向提及。出站关闭角色、全员、回复作者及未授权用户提醒。 仅在显式启用 `bridge.forward_ghost_mentions`、具备查询授权且目标仍为有效 Ghost 时转换新消息和入站编辑中的提及。出站还要求当前网关和现有父子授权都覆盖同一频道及 Strand，编辑不重新提醒。
 
 Rust 实现的 **arkret ⇄ Discord** 桥接。基于共享核心 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),
 应用侧使用 [`serenity`](https://crates.io/crates/serenity) gateway。

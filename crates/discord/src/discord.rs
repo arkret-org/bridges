@@ -36,6 +36,8 @@ impl DiscordApp {
 
 #[async_trait]
 impl MessageBridge for DiscordApp {
+    const QUOTA: arkret_bridge_messaging::VendorQuota =
+        arkret_bridge_messaging::VendorQuota::ChannelMethod;
     fn supports_ghost_mentions(&self) -> bool {
         true
     }
@@ -102,13 +104,27 @@ impl MessageBridge for DiscordApp {
             message = message.reference_message((channel, id));
         }
 
-        // The native runtime supplies already verified and decrypted bytes.
+        // Serenity owns every part until send. Count duplicate slots against
+        // the same expanded budget before materializing any of the files.
+        let mut remaining = arkret_bridge_messaging::MAX_EXTERNAL_MEDIA_BYTES;
+        for attachment in &msg.attachments {
+            if let Some(media) = &attachment.plaintext {
+                remaining = remaining.checked_sub(media.len()).ok_or_else(|| {
+                    BridgeError::Rejected(
+                        "Discord multipart body exceeds the local media budget".into(),
+                    )
+                })?;
+            }
+        }
         for att in msg.attachments {
             let bytes = att.plaintext.ok_or_else(|| {
                 BridgeError::App("native attachment plaintext is unavailable".into())
             })?;
             let filename = att.filename.clone().unwrap_or_else(|| "file".to_owned());
-            let file = CreateAttachment::bytes(std::sync::Arc::unwrap_or_clone(bytes), filename);
+            let file = CreateAttachment::bytes(
+                bytes.into_bytes().await.map_err(BridgeError::before_send)?,
+                filename,
+            );
             message = message.add_file(file);
         }
 
@@ -116,9 +132,7 @@ impl MessageBridge for DiscordApp {
             .send_message(self.http.as_ref(), message)
             .await
             .map_err(|e| discord_error("Discord send", e))?;
-        Ok(AppMessageRef {
-            app_message_id: sent.id.to_string(),
-        })
+        Ok(AppMessageRef::Single(sent.id.to_string()))
     }
 
     async fn revise_in_app(
@@ -287,7 +301,16 @@ impl EventHandler for Handler {
             app_user: author.id.to_string(),
             app_message_id: event.id.to_string(),
             source_event_id: None,
-            change: AppMessageChange::Revise(body),
+            change: AppMessageChange::Revise {
+                body,
+                mentioned_users: event
+                    .mentions
+                    .into_iter()
+                    .flatten()
+                    .filter(|u| !u.bot)
+                    .map(|u| u.id.to_string())
+                    .collect(),
+            },
         };
         if let Err(error) = self
             .ctx

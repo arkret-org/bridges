@@ -30,6 +30,10 @@ pub(super) struct ManagedPublication {
     commit_key: Option<PublicKeyMaterial>,
 }
 
+impl crate::managed_actor_authoring::DeviceValue for ManagedPublication {
+    const PREFIX: &'static str = "managed-publication/v1/";
+}
+
 struct ContentIntent<P> {
     operation: String,
     digest: String,
@@ -50,16 +54,9 @@ fn parent_scope_candidate(grant: &CapabilityGrant, scope: &ScopeRef) -> bool {
 impl ManagedDeviceRuntime {
     /// Bootstrap only the explicitly configured Device scopes and finite window.
     pub async fn device_for_actor(&self, actor: &ActorId) -> Result<ManagedDevice> {
-        let config = self
-            .edge
-            .config()
-            .arkret
-            .managed_actor_authoring
-            .device
-            .as_ref()
-            .ok_or_else(|| {
-                BridgeError::Config("native managed Device configuration is required".into())
-            })?;
+        let config = self.edge.device_config().ok_or_else(|| {
+            BridgeError::Config("native managed Device configuration is required".into())
+        })?;
         config.validate()?;
         let seconds = i64::try_from(config.lifetime_seconds)
             .map_err(|_| invalid("Device lifetime overflow"))?;
@@ -320,9 +317,7 @@ impl ManagedDeviceRuntime {
             device.actor_id.clone(),
             body,
         )?
-        .with_applet_id(arkret::AppletId::new(
-            self.edge.config().arkret.applet_id.clone(),
-        )?)
+        .with_applet_id(arkret::AppletId::new(self.edge.applet_id().to_owned())?)
         .with_authorization_ref(installation_source.into())
         .into_intent(arkret_canonical::Timestamp::now())?;
         let event = self
@@ -390,7 +385,7 @@ impl ManagedDeviceRuntime {
         let Some(raw) = self.read(&key).await? else {
             return Ok(None);
         };
-        let record: ManagedPublication = self.authoring.decrypt_key_material(&key, &raw)?;
+        let record: ManagedPublication = self.store.open(&key, &raw)?;
         record.event.verify_identity()?;
         if !self.matches_producer(record.event.event(), actor, scope) {
             return Err(invalid(
@@ -467,10 +462,8 @@ impl ManagedDeviceRuntime {
             outcome: None,
             commit_key: None,
         };
-        let encrypted_publication = self
-            .authoring
-            .encrypt_key_material(&publication_key, &publication)?;
-        let encrypted_device = self.authoring.encrypt_key_material(&device_key, record)?;
+        let encrypted_publication = self.store.seal(&publication_key, &publication)?;
+        let encrypted_device = self.store.seal(&device_key, record)?;
         let event_key = Self::publication_event_key(event.event_id())?;
         let store = self.store.clone();
         run_blocking(move || {
@@ -508,7 +501,7 @@ impl ManagedDeviceRuntime {
             .read(&key)
             .await?
             .ok_or_else(|| invalid("publication index has no original"))?;
-        let saved: ManagedPublication = self.authoring.decrypt_key_material(&key, &raw)?;
+        let saved: ManagedPublication = self.store.open(&key, &raw)?;
         if saved.event.event() != event {
             return Err(invalid("publication index has different original bytes"));
         }
@@ -533,7 +526,7 @@ impl ManagedDeviceRuntime {
             .read(&key)
             .await?
             .ok_or_else(|| invalid("local publication index has no original"))?;
-        let saved: ManagedPublication = self.authoring.decrypt_key_material(&key, &raw)?;
+        let saved: ManagedPublication = self.store.open(&key, &raw)?;
         saved.event.verify_identity()?;
         if saved.event.event_id() != &commit.event_ref {
             return Err(invalid("local publication index names another Event"));
@@ -724,7 +717,7 @@ impl ManagedDeviceRuntime {
             }
             saved.outcome = Some(outcome.clone());
             saved.commit_key = key.clone();
-            let encrypted = self.authoring.encrypt_key_material(&storage_key, &saved)?;
+            let encrypted = self.store.seal(&storage_key, &saved)?;
             if self.cas(&storage_key, Some(previous), encrypted).await? {
                 return committed.map(|r| r.event_id.to_string()).ok_or_else(|| {
                     BridgeError::App(
@@ -975,6 +968,9 @@ impl ManagedDeviceRuntime {
             Some(match K::KIND {
                 arkret::EventKind::MessageCreate => {
                     let payload: MessageCreatePayload = serde_json::from_value(value)?;
+                    if payload.track_name != "discussion" {
+                        return Err(invalid("Ghost publication requires the discussion track"));
+                    }
                     gateway::gateway_binding(&external_map, payload.strand_id)?
                 }
                 arkret::EventKind::MessageRedact
@@ -992,6 +988,11 @@ impl ManagedDeviceRuntime {
                         (!reaction).then_some(&author),
                         &message.event_id(),
                         &external_map,
+                        if reaction {
+                            crate::managed_device::PortalAccess::Read
+                        } else {
+                            crate::managed_device::PortalAccess::Write
+                        },
                     )
                     .await?
                 }
@@ -1007,11 +1008,7 @@ impl ManagedDeviceRuntime {
         if encrypt {
             let target = self
                 .edge
-                .config()
-                .arkret
-                .managed_actor_authoring
-                .device
-                .as_ref()
+                .device_config()
                 .map_or(8, |c| c.key_package_inventory_target);
             self.maintain_mls_key_packages(device, target).await?;
             self.poll_welcome_queue(device, &reader).await?;
@@ -1030,9 +1027,7 @@ impl ManagedDeviceRuntime {
                 author.clone(),
                 serde_json::from_value(serde_json::to_value(&content)?)?,
             )?
-            .with_applet_id(arkret::AppletId::new(
-                self.edge.config().arkret.applet_id.clone(),
-            )?)
+            .with_applet_id(arkret::AppletId::new(self.edge.applet_id().to_owned())?)
             .with_authorization_ref(child.clone().into());
             let intent = if binding.is_some() {
                 intent.with_executed_by(actor.clone())

@@ -1,6 +1,6 @@
 # arkret-bridge-slack
 
-入站 `thread_ts` 关联同频道线程根。出站嵌套回复沿用根消息，映射与待核销回执均记录根编号。入站只读取 rich text 的用户节点；出站转义正文、关闭自动链接并仅附加已授权的用户引用。 仅在显式启用 `bridge.forward_ghost_mentions`、具备查询授权且目标仍为有效 Ghost 时转换新消息提及。出站还要求当前网关和现有父子授权都覆盖同一频道及 Strand，编辑不重新提醒。
+入站 `thread_ts` 关联同频道线程根。出站嵌套回复沿用根消息，映射与待核销回执均记录根编号。入站只读取 rich text 的用户节点；出站转义正文、关闭自动链接并仅附加已授权的用户引用。 仅在显式启用 `bridge.forward_ghost_mentions`、具备查询授权且目标仍为有效 Ghost 时转换新消息和入站编辑中的提及。出站还要求当前网关和现有父子授权都覆盖同一频道及 Strand，编辑不重新提醒。
 
 Rust 实现的 **arkret ⇄ Slack** 桥接。基于共享核心 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),
 应用侧使用 Slack **Socket Mode**(WebSocket,[`tokio-tungstenite`](https://crates.io/crates/tokio-tungstenite))

@@ -66,7 +66,7 @@ pub fn check_sample<C: serde::de::DeserializeOwned>(path: &str) -> anyhow::Resul
 /// Generate the shared CLI entry point and a typed check for the shipped sample.
 #[macro_export]
 macro_rules! declare_bridge {
-    ($config:ty,$about:literal,$factory:expr $(,)?) => {
+    ($config:ty, $about:literal, $factory:expr $(,)?) => {
         #[tokio::main]
         async fn main() -> anyhow::Result<()> {
             $crate::bridge_main::<$config, _, _>($about, $factory).await
@@ -125,13 +125,19 @@ where
                         .value_name("APP_MESSAGE_ID"),
                 )
                 .arg(
+                    clap::Arg::new("media-receipts")
+                        .long("media-receipts")
+                        .value_delimiter(',')
+                        .value_name("ID,ID,..."),
+                )
+                .arg(
                     clap::Arg::new("rejected")
                         .long("rejected")
                         .action(clap::ArgAction::SetTrue),
                 )
                 .group(
                     clap::ArgGroup::new("resolution")
-                        .args(["receipt", "rejected"])
+                        .args(["receipt", "media-receipts", "rejected"])
                         .required(true),
                 ),
         )
@@ -147,11 +153,29 @@ where
             MessageChannel::configured(&config, args.get_one::<String>("channel").unwrap())?;
         let event = args.get_one::<String>("event").unwrap();
         let attempt = *args.get_one::<i64>("attempt").unwrap();
-        let receipt = args.get_one::<String>("receipt").map(String::as_str);
+        let receipt = if let Some(ids) = args.get_many::<String>("media-receipts") {
+            let ids: Vec<_> = ids.cloned().collect();
+            anyhow::ensure!(
+                channel.protocol == "telegram"
+                    && ids.len() <= 10
+                    && ids
+                        .iter()
+                        .all(|s| s.parse::<i32>().is_ok_and(|v| v > 0 && v.to_string() == *s)),
+                "invalid Telegram receipt list"
+            );
+            Some(AppMessageRef::Media(ids))
+        } else {
+            args.get_one::<String>("receipt")
+                .cloned()
+                .map(AppMessageRef::Single)
+        };
         anyhow::ensure!(
-            attempt > 0 && !receipt.is_some_and(|r| r.trim().is_empty()),
+            attempt > 0 && receipt.as_ref().is_none_or(AppMessageRef::valid),
             "invalid attempt or receipt"
         );
+        let encoded = receipt
+            .map(|value| serde_json::to_string(&value))
+            .transpose()?;
         let store = runtime::run_blocking(move || {
             let db = runtime::db::DatabaseManager::connect(&config.database)?;
             MessageStore::new(
@@ -162,7 +186,7 @@ where
         })
         .await?;
         Arc::new(store)
-            .reconcile(channel, event, attempt, receipt)
+            .reconcile(channel, event, attempt, encoded.as_deref())
             .await?;
         return Ok(());
     }

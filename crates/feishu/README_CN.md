@@ -1,5 +1,7 @@
 # arkret-bridge-feishu
 
+开启 `bridge.forward_ghost_mentions` 并具备查询权限后，可转换同实例、同 Realm 的有效 Ghost 提及。仅接收与签名回调租户一致的 `mentions[].id.open_id`。出站转义正文与署名中的尖括号，再为已授权的 Open ID 生成 `<at>`。出站提醒须有网关与上级授权覆盖原频道和 Strand。编辑不重新提醒。
+
 Rust 实现的 **arkret ⇄ 飞书(Feishu / Lark)** 桥接。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧**仅使用**
 [`reqwest`](https://crates.io/crates/reqwest)(不引入飞书 SDK)。

@@ -16,6 +16,7 @@ mod ghost;
 mod media;
 mod mentions;
 mod models;
+mod render;
 mod schema;
 mod store;
 mod token;
@@ -33,10 +34,7 @@ use arkret_bridge_runtime::{BridgeError, ReplayGuardStore, Result, TokenCache, T
 use arkret_event_draft::{AppletBridgeErrorBuilder, EventPayloadExt};
 use arkret_models_applet::AppletBridgeVisibilityScope;
 use async_trait::async_trait;
-use content::{
-    extract_attachments, extract_plain_body, extract_strand_id, media_content_block,
-    text_content_block,
-};
+use content::{extract_attachments, media_content_block, text_content_block};
 use ghost::{
     MessageChannel, bridge_error_class, bridge_error_code, bridge_protocol, bridge_tenant,
     external_id_object_ref_digest, external_ref_for_change, external_ref_for_message,
@@ -53,8 +51,8 @@ use store::{MessageResolver, MessageStore};
 pub use token::{VendorTokenCheck, fetch_vendor_token};
 pub use types::{
     AppChangeOutcome, AppDeleteReason, AppMessageChange, AppMessageRef, Attachment,
-    DEFAULT_GRAPH_API_VERSION, InboundAppChange, InboundAppMessage, MessageBridgeCapabilities,
-    OutboundAppMessage, SenderRenderStyle,
+    DEFAULT_GRAPH_API_VERSION, DisplayPart, InboundAppChange, InboundAppMessage,
+    MAX_EXTERNAL_MEDIA_BYTES, MessageBridgeCapabilities, OutboundAppMessage, SenderRenderStyle,
 };
 use types::{DEFAULT_MEDIA_MIME, DownloadedMedia};
 
@@ -155,9 +153,8 @@ pub fn non_empty_owned(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// The strand track bridged messages write into. Applet-integration §10.1
-/// requires bridge messages to use the `discussion` track; the v1
-/// `message_create_payload.track_name` schema constrains it to that value.
+/// Strand §4.3 and v1 `message_create_payload.track_name` allow only discussion.
+/// Profile and primary-track choices cannot override the Message schema.
 pub(crate) const PORTAL_STRAND_TRACK: &str = "discussion";
 
 /// `message_id` is the single registered target carrier of
@@ -240,13 +237,8 @@ impl MessageContext {
     pub fn token_cache(&self, cache_key: &str) -> TokenCache {
         {
             let cfg = &self.inner.config;
-            let scope = serde_json::to_vec(&(
-                bridge_protocol(cfg),
-                bridge_tenant(cfg),
-                &cfg.arkret.applet_id,
-                cache_key,
-            ))
-            .expect("serializable token scope");
+            let scope = serde_json::to_vec(&(bridge_protocol(cfg), bridge_tenant(cfg), cache_key))
+                .expect("serializable token scope");
             TokenCache::new(
                 self.token_store.clone(),
                 arkret_canonical::canonical::sha256_digest(scope),
@@ -489,8 +481,17 @@ pub struct ExternalMediaRequest<'a> {
 mod vendor;
 pub use vendor::*;
 
+/// Scope of a provider's retry instruction when no finer bucket is available.
+#[derive(Clone, Copy)]
+pub enum VendorQuota {
+    Instance,
+    Method,
+    ChannelMethod,
+}
+
 #[async_trait]
 pub trait MessageBridge: Send + Sync + 'static {
+    const QUOTA: VendorQuota = VendorQuota::Instance;
     /// The provider supplies original Markdown source for creates and edits.
     const INBOUND_MARKDOWN: bool = false;
     fn name(&self) -> &str;
@@ -562,6 +563,20 @@ pub trait MessageBridge: Send + Sync + 'static {
     /// invokes this with the channel/message pair most app delete APIs require;
     /// the default is a structured rejection so an unsupported adapter can
     /// never acknowledge a deletion it did not perform.
+    async fn redact_group_in_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        channel: &str,
+        ids: &[String],
+    ) -> Result<()> {
+        let [id] = ids else {
+            return Err(BridgeError::Rejected(
+                "adapter lacks grouped deletion".into(),
+            ));
+        };
+        self.redact_in_app(ctx, channel, id).await
+    }
+
     async fn redact_in_app(
         &self,
         _ctx: Arc<MessageContext>,

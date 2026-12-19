@@ -11,7 +11,8 @@
 
 use std::sync::Arc;
 
-use arkret_bridge_messaging::runtime::{BridgeError, Result, backoff::ReceiveBackoff};
+use arkret_bridge_messaging::runtime::backoff::ReceiveBackoff;
+use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange, InboundAppMessage,
     InboundMediaAuthorization, MessageBridge, MessageContext, OutboundAppMessage, ReactionChange,
@@ -197,7 +198,10 @@ fn slack_change(payload: &Value) -> Option<InboundAppChange> {
                 event["channel"].as_str()?,
                 message["ts"].as_str()?,
                 user,
-                AppMessageChange::Revise(text.to_owned()),
+                AppMessageChange::Revise {
+                    body: text.to_owned(),
+                    mentioned_users: slack_mentions(message),
+                },
             )
         }
         kind @ ("reaction_added" | "reaction_removed") if event["item"]["type"] == "message" => {
@@ -262,11 +266,7 @@ fn slack_mentions(event: &Value) -> Vec<String> {
 }
 
 fn slack_text(msg: &OutboundAppMessage) -> String {
-    let mut text = msg
-        .rendered_body(SenderRenderStyle::SingleAsterisk)
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let mut text = msg.rendered_body(SenderRenderStyle::SingleAsterisk);
     for id in msg.mentioned_users.iter().filter(|id| slack_user_id(id)) {
         text.push_str(&format!(" <@{id}>"));
     }
@@ -339,6 +339,8 @@ fn slack_media(event: &Value) -> Vec<SlackMedia> {
 
 #[async_trait]
 impl MessageBridge for SlackApp {
+    const QUOTA: arkret_bridge_messaging::VendorQuota =
+        arkret_bridge_messaging::VendorQuota::Method;
     fn supports_ghost_mentions(&self) -> bool {
         true
     }
@@ -535,7 +537,7 @@ impl MessageBridge for SlackApp {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        Ok(AppMessageRef { app_message_id: ts })
+        Ok(AppMessageRef::Single(ts))
     }
 }
 
@@ -581,7 +583,13 @@ mod tests {
         .unwrap();
         assert_eq!(edit.app_message_id, "10.1");
         assert_eq!(edit.source_event_id.as_deref(), Some("Ev1"));
-        assert_eq!(edit.change, AppMessageChange::Revise("updated".into()));
+        assert_eq!(
+            edit.change,
+            AppMessageChange::Revise {
+                body: "updated".into(),
+                mentioned_users: Vec::new()
+            }
+        );
 
         let emoji = ReactionEmoji::unicode("👍").unwrap();
         for (kind, expected) in [

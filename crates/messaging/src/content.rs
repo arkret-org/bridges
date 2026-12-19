@@ -83,16 +83,51 @@ pub(crate) fn build_message_create_payload(
     Ok(payload)
 }
 
-/// Extract displayable plain text from a typed `ak.message.create` payload.
-/// Native MLS delivery supplies the decrypted local payload separately from
-/// the immutable signed Event. An unopened encrypted payload has no plain body.
-pub fn extract_plain_body(payload: &MessageCreatePayload) -> Result<String> {
-    payload.plain_body().map_err(BridgeError::from)
-}
-
-/// The `strand_id` carried by a typed `ak.message.create` payload.
-pub fn extract_strand_id(payload: &MessageCreatePayload) -> Option<&str> {
-    Some(payload.strand_id.as_str())
+/// Preserve every leaf in wire order, including repeated blob references.
+pub(crate) fn display_parts(content: &ContentBlock) -> Result<Vec<crate::DisplayPart>> {
+    use crate::DisplayPart;
+    let mut output = Vec::new();
+    let mut pending = vec![content];
+    let mut media = 0;
+    while let Some(block) = pending.pop() {
+        let part = match &block.kind {
+            ContentBlockKind::Composite => {
+                pending.extend(block.parts.iter().rev());
+                continue;
+            }
+            ContentBlockKind::Code => DisplayPart::Code {
+                language: block
+                    .extra
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                code: block
+                    .extra
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BridgeError::Rejected("missing code block payload".into()))?
+                    .to_owned(),
+            },
+            ContentBlockKind::Text
+                if block.extra.get("format").is_some_and(|f| f == "markdown") =>
+            {
+                DisplayPart::Markdown(block.body.clone())
+            }
+            kind if kind.is_media() => {
+                let index = media;
+                media += 1;
+                DisplayPart::Media {
+                    index,
+                    filename: block.filename().unwrap_or("attachment").to_owned(),
+                    caption: block.body.clone(),
+                }
+            }
+            _ => DisplayPart::Text(block.body.clone()),
+        };
+        output.push(part);
+    }
+    Ok(output)
 }
 
 /// Preserve the original order of all media parts, including nested composites.

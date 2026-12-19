@@ -12,13 +12,13 @@ use arkret_models_applet::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::managed_actor_authoring::{ManagedActorAuthoringService, ManagedActorManagerService};
+use crate::managed_actor_authoring::{ConfigurationRecords, ManagedActorManagerService};
 use crate::realm_governance::{RealmRoute, invalid};
 use crate::{ArkretEdge, AuthoringStore, Result};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Execution {
+pub(crate) struct Execution {
     intent: Intent,
     started: bool,
     preview: Option<AppletManagedActorAuthoringRequest>,
@@ -29,7 +29,6 @@ struct Execution {
 /// durably retained, including its original signature and evaluation time.
 pub struct AppletConfigurationService {
     edge: Arc<ArkretEdge>,
-    authoring: Arc<ManagedActorAuthoringService>,
     manager: Arc<ManagedActorManagerService>,
     store: Arc<dyn AuthoringStore>,
     recovery: AppletConfigurationRecovery,
@@ -58,7 +57,6 @@ impl AppletConfigurationService {
     ) -> Result<Self> {
         manager.require_edge(&edge)?;
         Ok(Self {
-            authoring: manager.authoring.clone(),
             manager,
             store: edge.authoring_store(),
             recovery: AppletConfigurationRecovery::new(edge.clone())?,
@@ -195,7 +193,7 @@ impl AppletConfigurationService {
         intent: &Intent,
         actor: &ActorId,
     ) -> Result<CommittedEventRef> {
-        let original = self.authoring.managed_creation(actor).await?;
+        let original = self.manager.authoring.managed_creation(actor).await?;
         let event = &original.event;
         let candidate = crate::managed_authoring::creation_payload(event)?;
         if candidate.applet_id != intent.applet_id || candidate.actor_id != *actor {
@@ -274,7 +272,7 @@ impl AppletConfigurationService {
     fn load_or_create(&self, key: &str, intent: &Intent) -> Result<(String, Execution)> {
         loop {
             if let Some(raw) = self.store.load(key)? {
-                let record: Execution = self.authoring.decrypt_key_material(key, &raw)?;
+                let record: Execution = self.recovery.records.open_configuration(key, &raw)?;
                 if record.intent != *intent {
                     return Err(invalid("duplicate_conflict: configuration intent changed"));
                 }
@@ -290,7 +288,7 @@ impl AppletConfigurationService {
                 preview: None,
                 outcome: self.outcome(intent, Status::Pending)?,
             };
-            let raw = self.authoring.encrypt_key_material(key, &record)?;
+            let raw = self.recovery.records.seal_configuration(key, &record)?;
             if self.store.compare_exchange_batch(
                 &[(key.to_owned(), None)],
                 &[(key.to_owned(), Some(raw.clone()))],
@@ -302,7 +300,7 @@ impl AppletConfigurationService {
 
     fn replace(&self, key: &str, expected: &str, record: &Execution) -> Result<bool> {
         record.outcome.validate_for(&record.intent)?;
-        let raw = self.authoring.encrypt_key_material(key, record)?;
+        let raw = self.recovery.records.seal_configuration(key, record)?;
         self.store.compare_exchange_batch(
             &[(key.to_owned(), Some(expected.to_owned()))],
             &[(key.to_owned(), Some(raw))],
@@ -314,7 +312,7 @@ impl AppletConfigurationService {
 /// vault, manager wrapping key or capability to author a new candidate.
 pub struct AppletConfigurationRecovery {
     edge: Arc<ArkretEdge>,
-    authoring: Arc<ManagedActorAuthoringService>,
+    records: ConfigurationRecords,
     store: Arc<dyn AuthoringStore>,
     recovery_cursor: std::sync::atomic::AtomicUsize,
 }
@@ -322,7 +320,7 @@ pub struct AppletConfigurationRecovery {
 impl AppletConfigurationRecovery {
     pub fn new(edge: Arc<ArkretEdge>) -> Result<Self> {
         Ok(Self {
-            authoring: Arc::new(ManagedActorAuthoringService::new(edge.clone())?),
+            records: ConfigurationRecords::new(edge.clone())?,
             store: edge.authoring_store(),
             edge,
             recovery_cursor: std::sync::atomic::AtomicUsize::new(0),
@@ -346,7 +344,7 @@ impl AppletConfigurationRecovery {
             self.recovery_cursor
                 .store((index + 1) % entries.len(), Ordering::Relaxed);
             let (key, raw) = &entries[index];
-            let record: Execution = self.authoring.decrypt_key_material(key, raw)?;
+            let record: Execution = self.records.open_configuration(key, raw)?;
             if record.outcome.status != Status::Candidate {
                 continue;
             }

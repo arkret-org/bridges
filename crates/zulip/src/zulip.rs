@@ -11,13 +11,12 @@
 
 use std::sync::Arc;
 
-use arkret_bridge_messaging::runtime::{
-    BridgeError, Result, backoff::ReceiveBackoff, redact_sensitive_url_values,
-};
-use arkret_bridge_messaging::{AppMessageChange, InboundAppChange, ReactionChange, ReactionEmoji};
+use arkret_bridge_messaging::runtime::backoff::ReceiveBackoff;
+use arkret_bridge_messaging::runtime::{BridgeError, Result, redact_sensitive_url_values};
 use arkret_bridge_messaging::{
-    AppMessageRef, ExternalMediaRequest, InboundAppMessage, InboundMediaAuthorization,
-    MessageBridge, MessageContext, OutboundAppMessage, SenderRenderStyle, send_json_expect,
+    AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange, InboundAppMessage,
+    InboundMediaAuthorization, MessageBridge, MessageContext, OutboundAppMessage, ReactionChange,
+    ReactionEmoji, SenderRenderStyle, send_json_expect,
 };
 use async_trait::async_trait;
 use pulldown_cmark::{Event, Parser, Tag};
@@ -516,7 +515,7 @@ impl MessageBridge for ZulipApp {
             .and_then(|v| v.as_i64())
             .map(|n| n.to_string())
             .unwrap_or_default();
-        Ok(AppMessageRef { app_message_id: id })
+        Ok(AppMessageRef::Single(id))
     }
 }
 
@@ -539,7 +538,10 @@ fn zulip_change(event: &Value, bot: u64) -> Option<(String, String, AppMessageCh
             if text.is_empty() {
                 return None;
             }
-            AppMessageChange::Revise(text.to_owned())
+            AppMessageChange::Revise {
+                body: text.to_owned(),
+                mentioned_users: Vec::new(),
+            }
         }
         "reaction" if event["reaction_type"] == "unicode_emoji" => {
             let text = event["emoji_code"]
@@ -635,8 +637,9 @@ fn zulip_app_channel(message: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
     #[test]
     fn uploaded_files_preserve_order_in_the_original_topic() {
         let message = json!({"type":"stream","stream_id":42,"subject":"build/docs",

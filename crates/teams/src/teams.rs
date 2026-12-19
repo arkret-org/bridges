@@ -135,7 +135,7 @@ impl MessageBridge for TeamsApp {
         // Bot Framework returns { "id": "<activityId>" }.
         let id = webhook::non_empty_string_at(&out, "/id")
             .ok_or_else(|| BridgeError::App("Teams send returned no activity id".into()))?;
-        Ok(AppMessageRef { app_message_id: id })
+        Ok(AppMessageRef::Single(id))
     }
 
     async fn revise_in_app(
@@ -487,9 +487,10 @@ fn teams_inbound_changes(body: &Value) -> std::result::Result<Option<TeamsChange
         // Edits carry the original message id and the verified Graph edit time.
         let timestamp = webhook::non_empty_string_at(body, "/timestamp")
             .ok_or("Teams change timestamp missing")?;
-        let change = AppMessageChange::Revise(
-            webhook::non_empty_string_at(body, "/text").ok_or("Teams edit text missing")?,
-        );
+        let change = AppMessageChange::Revise {
+            body: webhook::non_empty_string_at(body, "/text").ok_or("Teams edit text missing")?,
+            mentioned_users: Vec::new(),
+        };
         changes.push((
             format!("{kind}:{id}:{timestamp}"),
             InboundAppChange {
@@ -582,7 +583,13 @@ mod tests {
         });
         let edit = teams_inbound_changes(&body).unwrap().unwrap().remove(0).1;
         assert_eq!(edit.app_message_id, "activity-id");
-        assert_eq!(edit.change, AppMessageChange::Revise("edited".into()));
+        assert_eq!(
+            edit.change,
+            AppMessageChange::Revise {
+                body: "edited".into(),
+                mentioned_users: Vec::new()
+            }
+        );
         body["type"] = "messageReaction".into();
         body["reactionsRemoved"] = json!([{"type":"like","graphVersion":"2026-01-01T00:00:01Z"}]);
         body["reactionsAdded"] = json!([{"type":"heart","graphVersion":"2026-01-01T00:00:02Z"}]);

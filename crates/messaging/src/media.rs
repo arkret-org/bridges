@@ -148,7 +148,9 @@ impl HttpInboundMediaFetcher {
             .get("content-type")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let mut bytes = crate::runtime::managed_device::AttachmentSegments::default();
+        let mut bytes = crate::runtime::managed_device::AttachmentWriter::new()
+            .await
+            .map_err(|_| FetchFailure::retryable("media staging unavailable"))?;
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk =
@@ -160,11 +162,15 @@ impl HttpInboundMediaFetcher {
                 )));
             }
             bytes
-                .extend_from_slice(&chunk)
-                .map_err(|_| FetchFailure::fatal("media exceeds managed attachment budget"))?;
+                .push(&chunk)
+                .await
+                .map_err(|_| FetchFailure::retryable("media staging failed"))?;
         }
         Ok(DownloadedMedia {
-            bytes,
+            bytes: bytes
+                .finish()
+                .await
+                .map_err(|_| FetchFailure::retryable("media staging failed"))?,
             content_type,
         })
     }
@@ -344,7 +350,7 @@ mod tests {
             .expect("rate-limited fetch retries");
         let requests = provider.await.expect("mock provider task");
         assert_eq!(requests.len(), 2);
-        assert!(media.bytes.segments().eq([b"png".as_slice()]));
+        assert_eq!(media.bytes.into_bytes().await.unwrap(), b"png");
         assert_eq!(media.content_type.as_deref(), Some("image/png"));
     }
 
@@ -406,7 +412,7 @@ mod tests {
             .await
             .expect("basic-authenticated fetch succeeds");
         let requests = provider.await.expect("mock provider task");
-        assert!(media.bytes.segments().eq([b"ok".as_slice()]));
+        assert_eq!(media.bytes.into_bytes().await.unwrap(), b"ok");
         assert_eq!(requests.len(), 1);
         let authorization = requests[0]
             .lines()

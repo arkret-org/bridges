@@ -15,12 +15,12 @@ pub(super) use reactions::ActiveReaction;
 pub struct NativeContent {
     original: arkret::CommittedEventFullView,
     message: Option<MessageCreatePayload>,
-    revised_body: Option<String>,
+    revised_content: Option<arkret::ContentBlock>,
     reaction: Option<reactions::Projection>,
     // Retain only the authenticated message and its descriptors in the
     // receive checkpoint. Each attempt opens authorized Blob bytes anew.
     #[serde(skip)]
-    attachments: std::collections::BTreeMap<String, Arc<Vec<u8>>>,
+    attachments: std::collections::BTreeMap<String, VerifiedMedia>,
 }
 
 impl NativeContent {
@@ -84,17 +84,11 @@ impl NativeContent {
         self.message.as_ref()
     }
 
-    pub fn revised_body(&self) -> Option<&str> {
-        self.revised_body.as_deref()
+    pub fn revised_content(&self) -> Option<&arkret::ContentBlock> {
+        self.revised_content.as_ref()
     }
 
-    pub fn attachment_bytes(&self, reference: &str) -> Option<&[u8]> {
-        self.attachments
-            .get(reference)
-            .map(|bytes| bytes.as_slice())
-    }
-
-    pub fn attachment_data(&self, reference: &str) -> Option<Arc<Vec<u8>>> {
+    pub fn attachment_data(&self, reference: &str) -> Option<VerifiedMedia> {
         self.attachments.get(reference).cloned()
     }
 
@@ -135,7 +129,7 @@ impl NativeContent {
                 .decrypt_attachment(device, reader, &descriptor, accepted, group)
                 .await?;
             self.attachments
-                .insert(descriptor.blob_ref().to_string(), Arc::new(plaintext));
+                .insert(descriptor.blob_ref().to_string(), plaintext);
         }
         Ok(())
     }
@@ -150,7 +144,7 @@ impl NativeContent {
         use arkret::EventKind;
         let event = &original.event;
         let mut message = None;
-        let mut revised_body = None;
+        let mut revised_content = None;
         let mut reaction = None;
         let is_reaction = matches!(
             event.kind,
@@ -281,7 +275,7 @@ impl NativeContent {
                 if let Some(message) = &mut message {
                     message.content = Some(block);
                 } else if block.kind == arkret::ContentBlockKind::Text {
-                    revised_body = Some(block.body);
+                    revised_content = Some(block);
                 } else {
                     return Err(invalid("adapter cannot replace media in a text edit"));
                 }
@@ -299,7 +293,7 @@ impl NativeContent {
         Ok(Some(Self {
             original: original.clone(),
             message,
-            revised_body,
+            revised_content,
             reaction,
             attachments: Default::default(),
         }))
@@ -410,6 +404,35 @@ impl NativeContentRecipient {
         }
         self.check_incarnation()?;
         Ok(Some(change))
+    }
+
+    /// Re-open the mapped create with the receiving Device. A local message
+    /// mapping alone cannot authorize disclosing an edit to a different portal.
+    pub async fn check_discussion_target(
+        &self,
+        target: &arkret::MessageId,
+        strand: &str,
+    ) -> Result<()> {
+        self.check_incarnation()?;
+        let event_id = target.event_id();
+        let response = garth::own_station_results::consume_own_station_device_event(
+            &self.client,
+            &event_id,
+            self.client.committed_event_get(&event_id).await?,
+        )
+        .await
+        .map_err(|e| invalid(e.to_string()))?;
+        let original = &response.full().map_err(|e| invalid(e.to_string()))?.event;
+        if original.scope_ref != self.scope || original.kind != arkret::EventKind::MessageCreate {
+            return Err(invalid(
+                "mutation target is not a visible Message in this Realm",
+            ));
+        }
+        let create = original.as_message_create()?;
+        if create.strand_id.as_str() != strand || create.track_name != "discussion" {
+            return Err(invalid("mutation target differs from bound discussion"));
+        }
+        self.check_incarnation()
     }
 
     pub async fn validate_current(&self) -> Result<()> {

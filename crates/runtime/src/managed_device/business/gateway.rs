@@ -210,6 +210,7 @@ impl ManagedDeviceRuntime {
         required_author: Option<&ActorId>,
         target: &arkret::EventId,
         external: &serde_json::Map<String, serde_json::Value>,
+        access: crate::managed_device::PortalAccess,
     ) -> Result<GhostChannelBinding> {
         let reader = self.open_reader(device).await?;
         let original = garth::own_station_results::consume_own_station_device_event(
@@ -235,6 +236,25 @@ impl ManagedDeviceRuntime {
             ));
         }
         reader.check_device(device)?;
-        gateway_binding(external, event.as_message_create()?.strand_id.clone())
+        let create = event.as_message_create()?;
+        if create.track_name != "discussion" {
+            return Err(invalid("Ghost target is not a discussion message"));
+        }
+        let binding = gateway_binding(external, create.strand_id.clone())?;
+        let location = serde_json::json!({
+            "protocol": binding.protocol,
+            "network_id": binding.instance_id,
+            "location_id": binding.location_id,
+        });
+        self.find_portal_strand(
+            &device.actor_id,
+            device.effective_scope.require_realm_id()?,
+            &location,
+            Some(binding.strand_id.as_str()),
+            access,
+        )
+        .await?;
+        reader.check_device(device)?;
+        Ok(binding)
     }
 }

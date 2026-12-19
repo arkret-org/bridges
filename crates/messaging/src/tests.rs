@@ -2,8 +2,8 @@ use arkret::{ContentBlockKind, MessageCreatePayload};
 use serde_json::json;
 
 use crate::content::{
-    build_message_create_payload, extract_attachments, extract_plain_body, extract_strand_id,
-    media_content_block, media_content_kind, text_content_block,
+    build_message_create_payload, extract_attachments, media_content_block, media_content_kind,
+    text_content_block,
 };
 use crate::types::{AppChangeOutcome, AppDeleteReason, Attachment};
 use crate::{
@@ -138,8 +138,8 @@ fn extraction_reads_spec_shaped_payloads() {
     let payload =
         build_message_create_payload(STRAND_ID, content, vec![att.blob_ref.clone()]).unwrap();
 
-    assert_eq!(extract_plain_body(&payload).unwrap(), "look at this");
-    assert_eq!(extract_strand_id(&payload), Some(STRAND_ID));
+    assert_eq!(payload.plain_body().unwrap(), "look at this");
+    assert_eq!(payload.strand_id.as_str(), STRAND_ID);
     let extracted = extract_attachments(&payload).unwrap().remove(0);
     assert_eq!(extracted.blob_ref, att.blob_ref);
     assert_eq!(extracted.media_type.as_deref(), Some("image/png"));
@@ -171,8 +171,25 @@ fn extraction_handles_composite_payloads() {
         }
     }))
     .unwrap();
+    let mut composite = composite;
+    let content = composite.content.as_mut().unwrap();
+    let duplicate = content.parts[1].clone();
+    content.parts.push(content.parts[0].clone());
+    content.parts.push(duplicate);
+    let display = crate::content::display_parts(content).unwrap();
+    assert!(matches!(
+        &display[..],
+        [
+            crate::DisplayPart::Text(_),
+            crate::DisplayPart::Media { index: 0, .. },
+            crate::DisplayPart::Media { index: 1, .. },
+            crate::DisplayPart::Text(_),
+            crate::DisplayPart::Media { index: 2, .. }
+        ]
+    ));
     let parts = extract_attachments(&composite).unwrap();
-    assert_eq!(parts.len(), 2);
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].blob_ref, parts[2].blob_ref);
     assert_eq!(parts[1].media_type.as_deref(), Some("image/png"));
     assert_eq!(parts[1].size, Some(12));
     let extracted = &parts[0];

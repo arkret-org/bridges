@@ -34,8 +34,40 @@ impl LineApp {
     }
 }
 
+fn line_user(id: &str) -> bool {
+    id.len() == 33 && id.starts_with('U') && id[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn line_text(msg: &OutboundAppMessage) -> Value {
+    let text = msg.rendered_body(SenderRenderStyle::Plain);
+    let users: Vec<_> = msg
+        .mentioned_users
+        .iter()
+        .filter(|id| line_user(id))
+        .collect();
+    // LINE accepts at most 20 substitutions. Never turn a partial list into a broadcast.
+    if !msg.app_channel.starts_with(['C', 'R']) || users.is_empty() || users.len() > 20 {
+        return json!({"type":"text","text":text});
+    }
+    let mut text = text.replace('{', "{{").replace('}', "}}");
+    let mut substitution = serde_json::Map::new();
+    for (index, id) in users.into_iter().enumerate() {
+        let key = format!("user{index}");
+        text.push_str(&format!(" {{{key}}}"));
+        substitution.insert(
+            key,
+            json!({"type":"mention","mentionee":{"type":"user","userId":id}}),
+        );
+    }
+    json!({"type":"textV2","text":text,"substitution":substitution})
+}
+
 #[async_trait]
 impl MessageBridge for LineApp {
+    fn supports_ghost_mentions(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "line"
     }
@@ -45,17 +77,12 @@ impl MessageBridge for LineApp {
         ctx: Arc<MessageContext>,
         msg: OutboundAppMessage,
     ) -> Result<AppMessageRef> {
-        let text = msg.rendered_body(SenderRenderStyle::Plain);
+        let text = line_text(&msg);
 
         // app_channel is treated as the push target ID (userId / groupId / roomId).
         let body = json!({
             "to": msg.app_channel,
-            "messages": [
-                {
-                    "type": "text",
-                    "text": text,
-                }
-            ],
+            "messages": [text],
         });
 
         let request = ctx
@@ -83,7 +110,7 @@ impl MessageBridge for LineApp {
             .ok_or_else(|| BridgeError::App("LINE push returned no sent message ID".into()))?
             .to_owned();
 
-        Ok(AppMessageRef { app_message_id })
+        Ok(AppMessageRef::Single(app_message_id))
     }
 
     fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
@@ -203,7 +230,15 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
                 "line",
                 &state.replay,
                 InboundAppMessage {
-                    mentioned_users: Vec::new(),
+                    mentioned_users: event["message"]["mention"]["mentionees"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| m["type"] == "user" && m["isSelf"] != true)
+                        .filter_map(|m| m["userId"].as_str())
+                        .filter(|id| line_user(id))
+                        .map(str::to_owned)
+                        .collect(),
                     reply_to_id: None,
                     app_channel: channel,
                     app_user: user,

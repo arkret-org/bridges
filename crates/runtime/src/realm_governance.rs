@@ -9,7 +9,8 @@ use arkret_models_applet::{RealmActorMaterialRequestBody, RealmActorMaterialResp
 use crate::{ArkretEdge, BridgeError, Result};
 
 mod historical_keys;
-pub(crate) use historical_keys::{
+#[cfg(feature = "managed-authoring")]
+pub(crate) use arkret_bridge_manager_archive::{
     validate_archive_commit_coordinates, validate_archive_commit_tenures,
 };
 

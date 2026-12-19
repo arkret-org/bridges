@@ -84,7 +84,7 @@ pub use authoring::DbAuthoringStore;
 pub use authoring::{AuthoringJournal, AuthoringStore, external_operation_key};
 pub use backoff::{BRIDGE_RETRY, bridge_retry_delay};
 pub use blocking::run_blocking;
-pub use cache::{PersistedToken, TokenCache, TokenStore};
+pub use cache::{TokenCache, TokenClaim, TokenStore};
 pub use completion_delivery::{CompletionAdmissionError, precheck_applet_completion_envelope};
 pub use config::{
     Config, DatabaseConfig, ManagedActorAuthoringConfig, ManagedDeviceBootstrapConfig,

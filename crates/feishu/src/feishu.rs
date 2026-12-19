@@ -86,8 +86,28 @@ impl FeishuApp {
     }
 }
 
+fn feishu_user(id: &str) -> bool {
+    id.strip_prefix("ou_").is_some_and(feishu_resource_id)
+}
+
+fn feishu_text(msg: &OutboundAppMessage) -> String {
+    // Literal body and sender names cannot supply active <at> tags.
+    let mut body = msg
+        .rendered_body(SenderRenderStyle::Plain)
+        .replace('<', "＜")
+        .replace('>', "＞");
+    for user in msg.mentioned_users.iter().filter(|id| feishu_user(id)) {
+        body.push_str(&format!(r#" <at user_id="{user}"></at>"#));
+    }
+    body
+}
+
 #[async_trait]
 impl MessageBridge for FeishuApp {
+    fn supports_ghost_mentions(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "feishu"
     }
@@ -106,7 +126,7 @@ impl MessageBridge for FeishuApp {
         // `user_id/<id>`, `union_id/<id>`, or `chat_id/<id>`.
         let (receive_id_type, receive_id) = receive_id_parts(&msg.app_channel);
         let url = format!("{FEISHU_BASE}/im/v1/messages?receive_id_type={receive_id_type}");
-        let text = msg.rendered_body(SenderRenderStyle::Plain);
+        let text = feishu_text(&msg);
         // For Feishu text messages, content is a "JSON string".
         let content = json!({ "text": text }).to_string();
 
@@ -128,9 +148,7 @@ impl MessageBridge for FeishuApp {
                 "Feishu send returned no valid message id".into(),
             ));
         }
-        Ok(AppMessageRef {
-            app_message_id: message_id,
-        })
+        Ok(AppMessageRef::Single(message_id))
     }
 
     async fn revise_in_app(
@@ -141,7 +159,7 @@ impl MessageBridge for FeishuApp {
     ) -> Result<()> {
         let url = feishu_message_url(app_message_id)?;
         let token = self.access_token(&ctx).await?;
-        let text = msg.rendered_body(SenderRenderStyle::Plain);
+        let text = feishu_text(&msg);
         send_json_expect(
             ctx.http.put(url)?.bearer_auth(token).json(&json!({
                 "msg_type":"text","content":json!({"text":text}).to_string()
@@ -570,7 +588,15 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         "feishu",
         &state.replay,
         InboundAppMessage {
-            mentioned_users: Vec::new(),
+            mentioned_users: event["message"]["mentions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|mention| mention["tenant_key"] == body["header"]["tenant_key"])
+                .filter_map(|mention| mention["id"]["open_id"].as_str())
+                .filter(|id| feishu_user(id))
+                .map(str::to_owned)
+                .collect(),
             reply_to_id: None,
             app_channel: channel,
             app_user: user,

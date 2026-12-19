@@ -1,8 +1,5 @@
 //! Local hints from accepted installation results, never another authority rail.
 
-#[cfg(test)]
-use crate::installation_grant::source_grant;
-use crate::installation_grant::verified_source_grant;
 use arkret_models_applet::AppletInstallResponseBody;
 use arkret_models_applet::applet_installation_authority::AppletAuthorityMaterialRequestBody;
 #[cfg(test)]
@@ -16,12 +13,18 @@ use arkret_models_applet::{
 use arkret_models_kernel::governance::grant_constraint::CapabilityGrant;
 
 use super::*;
+#[cfg(test)]
+use crate::installation_grant::source_grant;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstallationHint {
     effective_scope: ScopeRef,
     outcome: AppletInstallResponseBody,
+}
+
+impl crate::managed_actor_authoring::DeviceValue for InstallationHint {
+    const PREFIX: &'static str = "managed-installation-source/v1/";
 }
 
 fn hint_key(applet: &str, service: &arkret::DidCoreId, scope: &ScopeRef) -> Result<String> {
@@ -105,7 +108,7 @@ impl ManagedDeviceRuntime {
             effective_scope,
         )?;
         let current = self.read(&key).await?;
-        let next = self.authoring.encrypt_key_material(&key, &hint)?;
+        let next = self.store.seal(&key, &hint)?;
         if !self.cas(&key, current, next).await? {
             return Err(invalid(
                 "installation source changed concurrently; retry the same outcome",
@@ -153,10 +156,7 @@ impl ManagedDeviceRuntime {
         let hint = self
             .read(&key)
             .await?
-            .map(|raw| {
-                self.authoring
-                    .decrypt_key_material::<InstallationHint>(&key, &raw)
-            })
+            .map(|raw| self.store.open::<InstallationHint>(&key, &raw))
             .transpose()?;
         let (request, mut registration) = source_request(
             self.edge.applet_id(),
@@ -203,7 +203,9 @@ impl ManagedDeviceRuntime {
         registration: Option<(&arkret::EventId, &arkret::Hash)>,
     ) -> Result<CapabilityGrant> {
         let route = self.edge.realm_route(scope.require_realm_id()?).await?;
-        verified_source_grant(&self.edge, &route, scope, id, registration).await
+        self.edge
+            .source_grant(&route, scope, id, registration)
+            .await
     }
 }
 

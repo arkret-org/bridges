@@ -197,9 +197,7 @@ impl MessageBridge for WechatApp {
                 "WeCom send missing message receipt".into(),
             ));
         }
-        Ok(AppMessageRef {
-            app_message_id: message_id,
-        })
+        Ok(AppMessageRef::Single(message_id))
     }
 
     async fn redact_in_app(&self, ctx: Arc<MessageContext>, _: &str, id: &str) -> Result<()> {

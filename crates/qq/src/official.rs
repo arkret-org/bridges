@@ -1,14 +1,17 @@
 //! Tencent QQ Bot API v2. OpenIDs belong to a configured app, never OneBot UINs.
-use arkret_bridge_messaging::runtime::{BridgeError, Result, cache::TokenCache};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arkret_bridge_messaging::runtime::cache::TokenCache;
+use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     AppMessageRef, InboundAppMessage, MessageContext, OutboundAppMessage, SenderRenderStyle,
     VendorTokenCheck, fetch_vendor_token, send_json_expect_status, vendor_response_error, webhook,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey};
-use salvo::{affix_state, prelude::*};
+use salvo::affix_state;
+use salvo::prelude::*;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::time::Duration;
 
 pub struct Official {
     app_id: String,
@@ -84,7 +87,7 @@ impl Official {
         let response = send_json_expect_status(req, "QQ Bot send").await?;
         let app_message_id = webhook::non_empty_string_at(&response, "/id")
             .ok_or_else(|| BridgeError::Schema("QQ Bot missing message ID".into()))?;
-        Ok(AppMessageRef { app_message_id })
+        Ok(AppMessageRef::Single(app_message_id))
     }
     pub async fn redact(&self, ctx: &MessageContext, channel: &str, id: &str) -> Result<()> {
         if !valid_id(id) {

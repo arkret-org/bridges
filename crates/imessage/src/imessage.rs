@@ -5,16 +5,13 @@ use std::time::Duration;
 
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
-    AppDeleteReason, AppMessageChange, InboundAppChange, ReactionChange, ReactionEmoji,
-};
-use arkret_bridge_messaging::{
-    AppMessageRef, InboundAppMessage, MessageBridge, MessageContext, OutboundAppMessage,
+    AppDeleteReason, AppMessageChange, AppMessageRef, InboundAppChange, InboundAppMessage,
+    MessageBridge, MessageContext, OutboundAppMessage, ReactionChange, ReactionEmoji,
     SenderRenderStyle, send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
 use salvo::prelude::*;
-
 use serde_json::{Value, json};
 
 /// iMessage bridge adapter.
@@ -103,9 +100,7 @@ impl MessageBridge for IMessageApp {
         let value = self.post("text", payload).await?;
         let message_id = webhook::non_empty_string_at(&value, "/data/guid")
             .ok_or_else(|| BridgeError::App("Missing iMessage gateway GUID".into()))?;
-        Ok(AppMessageRef {
-            app_message_id: message_id,
-        })
+        Ok(AppMessageRef::Single(message_id))
     }
 
     async fn revise_in_app(
@@ -341,7 +336,10 @@ fn imessage_change(
                     format!("edit/{guid}/{at}"),
                     None,
                     guid,
-                    AppMessageChange::Revise(webhook::non_empty_string_at(data, "/text")?),
+                    AppMessageChange::Revise {
+                        body: webhook::non_empty_string_at(data, "/text")?,
+                        mentioned_users: Vec::new(),
+                    },
                 )
             }
         }

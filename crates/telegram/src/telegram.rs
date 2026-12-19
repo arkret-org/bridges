@@ -16,7 +16,8 @@ use arkret_bridge_messaging::{
 use async_trait::async_trait;
 use teloxide_core::prelude::*;
 use teloxide_core::types::{
-    AllowedUpdate, ChatId, FileId, InputFile, Message, MessageId, ReactionType, Update, UpdateKind,
+    AllowedUpdate, ChatId, FileId, InputFile, InputMedia, InputMediaDocument, Message, MessageId,
+    ParseMode, ReactionType, Update, UpdateKind,
 };
 
 /// Telegram bridge adapter.
@@ -37,6 +38,10 @@ impl TelegramApp {
 
 #[async_trait]
 impl MessageBridge for TelegramApp {
+    fn supports_ghost_mentions(&self) -> bool {
+        true
+    }
+
     fn supports_replies(&self) -> bool {
         true
     }
@@ -46,7 +51,9 @@ impl MessageBridge for TelegramApp {
     }
 
     fn capabilities(&self) -> MessageBridgeCapabilities {
-        MessageBridgeCapabilities::native_outbound_attachments()
+        MessageBridgeCapabilities {
+            max_native_attachments: 10,
+        }
     }
 
     async fn run(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<()> {
@@ -107,25 +114,38 @@ impl MessageBridge for TelegramApp {
         id: &str,
         msg: OutboundAppMessage,
     ) -> Result<()> {
-        self.bot
-            .edit_message_text(
-                parse_telegram_chat_id(&msg.app_channel)?,
-                telegram_message_id(id)?,
-                msg.rendered_body(SenderRenderStyle::Plain),
-            )
-            .await
-            .map_err(telegram_error)?;
+        let chat = parse_telegram_chat_id(&msg.app_channel)?;
+        let id = telegram_message_id(id)?;
+        let body = telegram_html(&msg);
+        if msg.media_caption {
+            self.bot
+                .edit_message_caption(chat, id)
+                .caption(body)
+                .parse_mode(ParseMode::Html)
+                .await
+                .map_err(telegram_error)?;
+        } else {
+            self.bot
+                .edit_message_text(chat, id, body)
+                .parse_mode(ParseMode::Html)
+                .await
+                .map_err(telegram_error)?;
+        }
         Ok(())
     }
 
-    async fn redact_in_app(
+    async fn redact_group_in_app(
         &self,
         _ctx: Arc<MessageContext>,
         channel: &str,
-        id: &str,
+        ids: &[String],
     ) -> Result<()> {
+        let messages = ids
+            .iter()
+            .map(|s| telegram_message_id(s))
+            .collect::<Result<Vec<_>>>()?;
         self.bot
-            .delete_message(parse_telegram_chat_id(channel)?, telegram_message_id(id)?)
+            .delete_messages(parse_telegram_chat_id(channel)?, messages)
             .await
             .map_err(telegram_error)?;
         Ok(())
@@ -160,7 +180,7 @@ impl MessageBridge for TelegramApp {
         let chat = parse_telegram_chat_id(&msg.app_channel)
             .map_err(|e| BridgeError::Rejected(e.to_string()))?;
         let bot = &self.bot;
-        let body = msg.rendered_body(SenderRenderStyle::Plain);
+        let body = telegram_html(&msg);
 
         // The native runtime supplies already verified and decrypted bytes.
         let reply = msg
@@ -170,31 +190,82 @@ impl MessageBridge for TelegramApp {
             .transpose()
             .map_err(|e| BridgeError::Rejected(e.to_string()))?
             .map(teloxide_core::types::ReplyParameters::new);
-        if let Some(att) = msg.attachments.into_iter().next() {
-            let bytes = att.plaintext.ok_or_else(|| {
-                BridgeError::App("native attachment plaintext is unavailable".into())
-            })?;
-            let filename = att.filename.clone().unwrap_or_else(|| "file".to_owned());
-            let file = InputFile::memory(Arc::unwrap_or_clone(bytes)).file_name(filename);
-            let mut request = bot.send_document(chat, file).caption(body);
-            if let Some(parent) = reply {
-                request = request.reply_parameters(parent);
+        let mut files = msg
+            .attachments
+            .into_iter()
+            .map(telegram_file)
+            .collect::<Result<Vec<_>>>()?;
+        if files.is_empty() {
+            let mut request = bot.send_message(chat, body).parse_mode(ParseMode::Html);
+            if let Some(reply) = reply {
+                request = request.reply_parameters(reply);
             }
             let sent = request.await.map_err(telegram_error)?;
-            return Ok(AppMessageRef {
-                app_message_id: sent.id.0.to_string(),
-            });
+            if sent.chat.id != chat || sent.id.0 <= 0 {
+                return Err(BridgeError::DeliveryUnknown);
+            }
+            return Ok(AppMessageRef::Single(sent.id.0.to_string()));
         }
-
-        let mut request = bot.send_message(chat, body);
-        if let Some(parent) = reply {
-            request = request.reply_parameters(parent);
+        if files.len() == 1 {
+            let mut request = bot
+                .send_document(chat, files.pop().unwrap())
+                .caption(body)
+                .parse_mode(ParseMode::Html);
+            if let Some(reply) = reply {
+                request = request.reply_parameters(reply);
+            }
+            let sent = request.await.map_err(telegram_error)?;
+            if sent.chat.id != chat || sent.id.0 <= 0 {
+                return Err(BridgeError::DeliveryUnknown);
+            }
+            return Ok(AppMessageRef::Media(vec![sent.id.0.to_string()]));
+        }
+        let expected = files.len();
+        let media = files.into_iter().enumerate().map(|(i, file)| {
+            let mut doc = InputMediaDocument::new(file);
+            if i == 0 {
+                doc = doc.caption(&body).parse_mode(ParseMode::Html);
+            }
+            InputMedia::Document(doc)
+        });
+        let mut request = bot.send_media_group(chat, media);
+        if let Some(reply) = reply {
+            request = request.reply_parameters(reply);
         }
         let sent = request.await.map_err(telegram_error)?;
-        Ok(AppMessageRef {
-            app_message_id: sent.id.0.to_string(),
-        })
+        let group = sent.first().and_then(Message::media_group_id);
+        if sent.len() != expected
+            || group.is_none()
+            || sent
+                .iter()
+                .any(|m| m.chat.id != chat || m.id.0 <= 0 || m.media_group_id() != group)
+        {
+            return Err(BridgeError::DeliveryUnknown);
+        }
+        Ok(AppMessageRef::Media(
+            sent.iter().map(|m| m.id.0.to_string()).collect(),
+        ))
     }
+}
+
+fn telegram_file(att: arkret_bridge_messaging::Attachment) -> Result<InputFile> {
+    let bytes = att
+        .plaintext
+        .ok_or_else(|| BridgeError::Rejected("native attachment unavailable".into()))?;
+    Ok(InputFile::read(bytes.reader()).file_name(att.filename.unwrap_or_else(|| "file".into())))
+}
+
+fn telegram_html(msg: &OutboundAppMessage) -> String {
+    let mut body = msg.rendered_body(SenderRenderStyle::TelegramHtml);
+    for user in &msg.mentioned_users {
+        if let Ok(id) = user.parse::<u64>()
+            && id != 0
+            && id.to_string() == *user
+        {
+            body.push_str(&format!(r#" <a href="tg://user?id={id}">@{id}</a>"#));
+        }
+    }
+    body
 }
 
 fn telegram_error(error: teloxide_core::RequestError) -> BridgeError {
@@ -244,7 +315,7 @@ async fn process_message(
 
     if let Some(text) = msg.text() {
         let inbound = InboundAppMessage {
-            mentioned_users: Vec::new(),
+            mentioned_users: telegram_mentions(msg.entities()),
             reply_to_id: msg
                 .reply_to_message()
                 .filter(|p| p.chat.id == msg.chat.id)
@@ -290,6 +361,19 @@ fn reaction_delta(old: &[ReactionType], new: &[ReactionType]) -> Vec<ReactionCha
         .collect()
 }
 
+fn telegram_mentions(entities: Option<&[teloxide_core::types::MessageEntity]>) -> Vec<String> {
+    entities
+        .into_iter()
+        .flatten()
+        .filter_map(|entity| match &entity.kind {
+            teloxide_core::types::MessageEntityKind::TextMention { user } if !user.is_bot => {
+                Some(user.id.0.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 async fn process_change(
     ctx: &MessageContext,
     update_id: u32,
@@ -308,7 +392,10 @@ async fn process_change(
                 message.chat.id,
                 message.id,
                 user,
-                vec![AppMessageChange::Revise(body.to_owned())],
+                vec![AppMessageChange::Revise {
+                    body: body.to_owned(),
+                    mentioned_users: telegram_mentions(message.entities()),
+                }],
             )
         }
         UpdateKind::MessageReaction(reaction) => {
@@ -389,7 +476,7 @@ async fn forward_media(
 ) -> Result<String> {
     let caption = msg.caption().unwrap_or_default().to_owned();
     let inbound = InboundAppMessage {
-        mentioned_users: Vec::new(),
+        mentioned_users: telegram_mentions(msg.caption_entities()),
         reply_to_id: msg
             .reply_to_message()
             .filter(|p| p.chat.id == msg.chat.id)

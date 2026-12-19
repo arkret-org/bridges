@@ -16,12 +16,14 @@ CREATE TABLE IF NOT EXISTS message_mappings (
     instance_id TEXT NOT NULL,
     app_channel_id TEXT NOT NULL,
     app_message_id TEXT NOT NULL,
+    part_index INTEGER NOT NULL CHECK (part_index>=0),
+    media_caption BOOLEAN NOT NULL,
     reply_to_id TEXT,
     normalized_sender TEXT NOT NULL,
     arkret_event_id TEXT NOT NULL,
     arkret_realm_id TEXT NOT NULL,
     created_at BIGINT NOT NULL,
-    UNIQUE(protocol, instance_id, app_channel_id, arkret_event_id),
+    UNIQUE(protocol, instance_id, app_channel_id, arkret_event_id, part_index),
     UNIQUE(protocol, instance_id, app_channel_id, app_message_id, normalized_sender));
 
 CREATE INDEX IF NOT EXISTS message_mappings_by_vendor_target
@@ -71,7 +73,7 @@ FROM outbound_intents i
 WHERE i.disposition NOT IN ('rejected','authentication','retry') AND NOT EXISTS (
     SELECT 1 FROM message_mappings m
     WHERE m.protocol = i.protocol AND m.instance_id = i.instance_id
-      AND m.app_channel_id = i.app_channel_id AND m.arkret_event_id = i.event_id
+      AND m.app_channel_id = i.app_channel_id AND m.arkret_event_id = i.event_id AND m.part_index=0
 );
 
 -- Local audit when the Service lacks an active Realm audit grant.

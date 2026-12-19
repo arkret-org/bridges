@@ -114,7 +114,7 @@ impl MessageBridge for DingTalkApp {
             .map(|s| s.to_owned())
             .unwrap_or_default();
 
-        Ok(AppMessageRef { app_message_id })
+        Ok(AppMessageRef::Single(app_message_id))
     }
 
     async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
@@ -172,6 +172,14 @@ struct RobotEvent {
     msg_id: String,
     msgtype: String,
     text: Option<RobotText>,
+    #[serde(default)]
+    at_users: Vec<RobotMention>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RobotMention {
+    staff_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -294,7 +302,13 @@ impl DingTalkApp {
                 "dingtalk",
                 replay,
                 InboundAppMessage {
-                    mentioned_users: Vec::new(),
+                    // Only corporate staff IDs share the sender's identity namespace.
+                    mentioned_users: event
+                        .at_users
+                        .into_iter()
+                        .filter_map(|mention| mention.staff_id)
+                        .filter(|id| !id.trim().is_empty())
+                        .collect(),
                     reply_to_id: None,
                     app_channel: channel,
                     app_user: user,

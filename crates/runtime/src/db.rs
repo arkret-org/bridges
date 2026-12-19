@@ -22,7 +22,7 @@ use horme::pool::AsyncDieselConnectionManager;
 use horme::pool::deadpool::Pool;
 use horme::{OptionalExtension, RunQueryDsl};
 
-use crate::cache::{PersistedToken, TokenStore};
+use crate::cache::{TokenClaim, TokenStore};
 use crate::config::DatabaseConfig;
 use crate::error::{BridgeError, Result};
 use crate::replay_guard::{ReplayGuardStore, ReplayGuardVerdict};
@@ -167,7 +167,16 @@ impl DatabaseManager {
                 .execute(conn)
                 .await?;
                 deleted += diesel::delete(
-                    schema::token_cache::table.filter(schema::token_cache::expires_at.le(now)),
+                    schema::token_cache::table
+                        .filter(schema::token_cache::expires_at.le(now))
+                        .filter(schema::token_cache::refresh_until.le(now))
+                        .filter(schema::token_cache::retry_at.le(now)),
+                )
+                .execute(conn)
+                .await?;
+                deleted += diesel::delete(
+                    schema::vendor_cooldowns::table
+                        .filter(schema::vendor_cooldowns::until_ms.le(now.saturating_mul(1000))),
                 )
                 .execute(conn)
                 .await?;
@@ -270,12 +279,21 @@ mod schema {
     }
 
     diesel::table! {
+        vendor_cooldowns (bucket) {
+            bucket -> Text,
+            until_ms -> BigInt,
+        }
+    }
+    diesel::table! {
         /// Vendor OAuth access-token cache, shared across replicas so
         /// "fetching a new token invalidates the old one" platforms (WeChat)
         /// stay consistent under horizontal scaling.
         token_cache (cache_key) {
             cache_key -> Text,
             token_value -> Text,
+            refresh_owner -> Nullable<Text>,
+            refresh_until -> BigInt,
+            retry_at -> BigInt,
             expires_at -> BigInt,
         }
     }
@@ -361,42 +379,7 @@ impl DbTokenStore {
     }
 }
 
-impl TokenStore for DbTokenStore {
-    fn load(&self, key: &str) -> Result<Option<PersistedToken>> {
-        self.db.block_on(async {
-            use schema::token_cache::dsl;
-
-            let mut conn = self.db.queries();
-            let row = dsl::token_cache
-                .filter(dsl::cache_key.eq(key))
-                .select((dsl::token_value, dsl::expires_at))
-                .first::<(String, i64)>(&mut conn)
-                .await
-                .optional()?;
-            Ok(row.map(|(value, expires_at)| PersistedToken { value, expires_at }))
-        })
-    }
-
-    fn store(&self, key: &str, token: &str, expires_at: i64) -> Result<()> {
-        self.db.block_on(async {
-            use schema::token_cache::dsl;
-
-            let mut conn = self.db.queries();
-            diesel::insert_into(dsl::token_cache)
-                .values((
-                    dsl::cache_key.eq(key),
-                    dsl::token_value.eq(token),
-                    dsl::expires_at.eq(expires_at),
-                ))
-                .on_conflict(dsl::cache_key)
-                .do_update()
-                .set((dsl::token_value.eq(token), dsl::expires_at.eq(expires_at)))
-                .execute(&mut conn)
-                .await?;
-            Ok(())
-        })
-    }
-}
+mod vendor;
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
@@ -475,15 +458,20 @@ mod tests {
     }
 
     #[test]
-    fn db_token_store_last_write_wins() {
+    fn db_token_refresh_has_one_owner_and_a_shared_result() {
         let db = memory_db();
         db.run_migrations(MIGRATIONS).unwrap();
-        let store = DbTokenStore::new(db);
-        assert!(store.load("wechat_access_token").unwrap().is_none());
-        store.store("wechat_access_token", "tok-1", 100).unwrap();
-        store.store("wechat_access_token", "tok-2", 200).unwrap();
-        let token = store.load("wechat_access_token").unwrap().unwrap();
-        assert_eq!(token.value, "tok-2");
-        assert_eq!(token.expires_at, 200);
+        let first = DbTokenStore::new(db.clone());
+        let second = DbTokenStore::new(db);
+        let TokenClaim::Refresh(owner) = first.claim("wechat").unwrap() else {
+            panic!("expected lease")
+        };
+        assert!(matches!(second.claim("wechat").unwrap(), TokenClaim::Busy));
+        first
+            .finish("wechat", &owner, Some("token"), now_ts() + 100, 0)
+            .unwrap();
+        assert!(
+            matches!(second.claim("wechat").unwrap(),TokenClaim::Fresh(value) if value=="token")
+        );
     }
 }

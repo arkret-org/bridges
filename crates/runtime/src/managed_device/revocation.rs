@@ -20,6 +20,10 @@ struct RetiredDevice {
     terminal: RealmActorMaterialResponseBody,
 }
 
+impl crate::managed_actor_authoring::DeviceValue for RetiredDevice {
+    const PREFIX: &'static str = "managed-retired-device/v1/";
+}
+
 pub(super) fn retirement_key(actor: &ActorId, device_operation: &str) -> Result<String> {
     Ok(format!(
         "{RETIRED_PREFIX}{}",
@@ -40,6 +44,10 @@ struct Revocation {
     controller_key: PublicKeyMaterial,
     proposal: Option<StreamCommit>,
     material: Option<RealmActorMaterialResponseBody>,
+}
+
+impl crate::managed_actor_authoring::DeviceValue for Revocation {
+    const PREFIX: &'static str = "managed-device-revocation/v1/";
 }
 
 fn reference(event: &AuthoredEvent, commit: &StreamCommit) -> CommittedEventRef {
@@ -147,7 +155,7 @@ impl ManagedDeviceRuntime {
         let Some(raw) = self.read(&key).await? else {
             return Ok(false);
         };
-        let retired: RetiredDevice = self.authoring.decrypt_key_material(&key, &raw)?;
+        let retired: RetiredDevice = self.store.open(&key, &raw)?;
         retired.authorization.verify_identity()?;
         let authorization: DeviceAuthorizePayload =
             serde_json::from_value(serde_json::to_value(&retired.authorization.payload)?)?;
@@ -259,14 +267,14 @@ impl ManagedDeviceRuntime {
                 material: None,
             };
             saved.validate()?;
-            let encrypted = self.authoring.encrypt_key_material(&key, &saved)?;
+            let encrypted = self.store.seal(&key, &saved)?;
             self.cas(&key, None, encrypted).await?;
         }
         let raw = self
             .read(&key)
             .await?
             .ok_or_else(|| invalid("revoke intent disappeared"))?;
-        let saved: Revocation = self.authoring.decrypt_key_material(&key, &raw)?;
+        let saved: Revocation = self.store.open(&key, &raw)?;
         if saved.operation != operation
             || saved.reason != reason
             || saved.device_operation != device.operation_id
@@ -285,7 +293,7 @@ impl ManagedDeviceRuntime {
                 .read(key)
                 .await?
                 .ok_or_else(|| invalid("revoke intent missing"))?;
-            let mut saved: Revocation = self.authoring.decrypt_key_material(key, &raw)?;
+            let mut saved: Revocation = self.store.open(key, &raw)?;
             saved.validate()?;
             if storage_key(&saved.event.actor_id, &saved.operation)? != key {
                 return Err(invalid(
@@ -342,7 +350,7 @@ impl ManagedDeviceRuntime {
                         let state = saved
                             .state()?
                             .ok_or_else(|| invalid("recovered revoke outcome missing"))?;
-                        let encrypted = self.authoring.encrypt_key_material(key, &saved)?;
+                        let encrypted = self.store.seal(key, &saved)?;
                         if self.cas(key, Some(raw), encrypted).await? {
                             return Ok(state);
                         }
@@ -415,7 +423,7 @@ impl ManagedDeviceRuntime {
                     .verify_commit(&commit, &keys)
                     .map_err(|error| invalid(error.to_string()))?;
                 saved.proposal = Some(commit);
-                let encrypted = self.authoring.encrypt_key_material(key, &saved)?;
+                let encrypted = self.store.seal(key, &saved)?;
                 if !self.cas(key, Some(raw), encrypted).await? {
                     continue;
                 }
@@ -437,7 +445,7 @@ impl ManagedDeviceRuntime {
             let state = saved
                 .state()?
                 .ok_or_else(|| invalid("revoke outcome missing"))?;
-            let encrypted = self.authoring.encrypt_key_material(key, &saved)?;
+            let encrypted = self.store.seal(key, &saved)?;
             if self.cas(key, Some(raw), encrypted).await? {
                 return Ok(state);
             }
@@ -454,7 +462,7 @@ impl ManagedDeviceRuntime {
         let entries = run_blocking(move || store.entries_with_prefix(PREFIX)).await?;
         let mut fenced = Vec::new();
         for (key, raw) in entries {
-            let saved: Revocation = self.authoring.decrypt_key_material(&key, &raw)?;
+            let saved: Revocation = self.store.open(&key, &raw)?;
             let authorization = saved.validate()?;
             match self.resume_revocation(&key).await {
                 Ok(RealmActorDeviceRevocationState::Rejected) => {}
@@ -595,7 +603,7 @@ impl ManagedDeviceRuntime {
         let entries = run_blocking(move || store.entries_with_prefix(PREFIX)).await?;
         let mut terminal = None;
         for (key, raw) in entries {
-            let saved: Revocation = self.authoring.decrypt_key_material(&key, &raw)?;
+            let saved: Revocation = self.store.open(&key, &raw)?;
             if saved.event.actor_id == device.actor_id
                 && saved.device_operation == device.operation_id
                 && saved.authorization.event_id() == &device.authorization_event_id
@@ -624,9 +632,7 @@ impl ManagedDeviceRuntime {
             authorization_commit: device.authorization_commit.clone(),
             terminal,
         };
-        let tombstone = self
-            .authoring
-            .encrypt_key_material(&tombstone_key, &retired)?;
+        let tombstone = self.store.seal(&tombstone_key, &retired)?;
         let expected = vec![(key.clone(), Some(previous)), (tombstone_key.clone(), None)];
         let writes = vec![(key, None), (tombstone_key, Some(tombstone))];
         let store = self.store.clone();

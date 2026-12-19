@@ -335,7 +335,7 @@ impl ManagedDeviceRuntime {
                 return Err(invalid("recipient cursor changed during the read"));
             }
             state.page = Some(page.clone());
-            let next = self.authoring.encrypt_key_material(&key, &record)?;
+            let next = self.store.seal(&key, &record)?;
             response.value()?;
             if self.cas(&key, Some(previous), next).await? {
                 return Ok(page);
@@ -362,7 +362,7 @@ impl ManagedDeviceRuntime {
                 ));
             }
             state.cursor = None;
-            let next = self.authoring.encrypt_key_material(&key, &record)?;
+            let next = self.store.seal(&key, &record)?;
             reader.check_device(device)?;
             if self.cas(&key, Some(previous), next).await? {
                 return Ok(());
@@ -521,7 +521,7 @@ impl ManagedDeviceRuntime {
             .full()
             .map_err(|error| invalid(error.to_string()))?;
         reader.check_device(device)?;
-        let next = self.authoring.encrypt_key_material(&key, &record)?;
+        let next = self.store.seal(&key, &record)?;
         if !self.cas(&key, Some(previous), next).await? {
             return Err(invalid(
                 "Welcome checkpoint contended; reload original private state",
@@ -754,7 +754,7 @@ impl ManagedDeviceRuntime {
                     &claim,
                     true,
                 )?;
-                let next = self.authoring.encrypt_key_material(&key, &record)?;
+                let next = self.store.seal(&key, &record)?;
                 if self.cas(&key, Some(previous), next).await? {
                     break;
                 }
@@ -947,7 +947,7 @@ impl ManagedDeviceRuntime {
                 state.cursor = Some(cursor.clone());
             }
             state.page = None;
-            let next = self.authoring.encrypt_key_material(&key, &record)?;
+            let next = self.store.seal(&key, &record)?;
             if self.cas(&key, Some(previous), next).await? {
                 return Ok(true);
             }

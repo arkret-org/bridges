@@ -27,7 +27,10 @@ pub struct InboundAppChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppMessageChange {
     Redact(AppDeleteReason),
-    Revise(String),
+    Revise {
+        body: String,
+        mentioned_users: Vec<String>,
+    },
     Reaction(crate::ReactionChange),
     /// Platforms that report a single desired value, not an add/remove delta.
     SetReaction(Option<crate::ReactionEmoji>),
@@ -101,12 +104,6 @@ impl MessageBridgeCapabilities {
             max_native_attachments: 0,
         }
     }
-
-    pub const fn native_outbound_attachments() -> Self {
-        Self {
-            max_native_attachments: 1,
-        }
-    }
 }
 
 impl Default for MessageBridgeCapabilities {
@@ -118,6 +115,8 @@ impl Default for MessageBridgeCapabilities {
 /// An outbound message from Arkret to an external app.
 #[derive(Clone, Debug)]
 pub struct OutboundAppMessage {
+    pub media_caption: bool,
+    pub parts: Vec<DisplayPart>,
     /// Explicitly authorized users for this destination only.
     pub mentioned_users: Vec<String>,
     /// Parent resolved to a native message identifier in this exact channel.
@@ -126,7 +125,6 @@ pub struct OutboundAppMessage {
     pub event_id: String,
     pub app_channel: String,
     pub sender_display: String,
-    pub body: String,
     /// Verified local media, ready for the adapter to re-send to the app.
     pub attachments: Vec<Attachment>,
 }
@@ -136,6 +134,7 @@ pub enum SenderRenderStyle {
     Plain,
     SingleAsterisk,
     MarkdownBold,
+    TelegramHtml,
 }
 
 impl OutboundAppMessage {
@@ -180,78 +179,45 @@ impl OutboundAppMessage {
         use base64::Engine as _;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&self.retry_digest(ctx)[..18])
     }
-
-    pub fn rendered_body(&self, style: SenderRenderStyle) -> String {
-        match style {
-            SenderRenderStyle::Plain => format!("{}: {}", self.sender_display, self.body),
-            SenderRenderStyle::SingleAsterisk => {
-                format!(
-                    "*{}*: {}",
-                    escape_markdown_display(&self.sender_display),
-                    self.body
-                )
-            }
-            SenderRenderStyle::MarkdownBold => {
-                format!(
-                    "**{}**: {}",
-                    escape_markdown_display(&self.sender_display),
-                    self.body
-                )
-            }
-        }
-    }
-
-    pub(crate) fn downgrade_attachment_to_text(&mut self, index: usize) {
-        let attachment = self.attachments.remove(index);
-        let notice = attachment_downgrade_notice(&attachment);
-        if self.body.trim().is_empty() {
-            if attachment.caption.trim().is_empty() {
-                self.body = notice.clone();
-            } else {
-                self.body = attachment.caption.clone();
-                self.body.push_str("\n\n");
-                self.body.push_str(&notice);
-            }
-        } else {
-            self.body.push_str("\n\n");
-            self.body.push_str(&notice);
-        }
-    }
 }
-
-fn escape_markdown_display(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if matches!(
-            ch,
-            '\\' | '`'
-                | '*'
-                | '_'
-                | '{'
-                | '}'
-                | '['
-                | ']'
-                | '('
-                | ')'
-                | '#'
-                | '+'
-                | '-'
-                | '.'
-                | '!'
-                | '|'
-                | '>'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
+/// Ordered leaves of a verified Content Block. Composite summaries are
+/// excluded so they never duplicate the actual text and captions.
+#[derive(Clone, Debug)]
+pub enum DisplayPart {
+    Text(String),
+    Markdown(String),
+    Code {
+        language: String,
+        code: String,
+    },
+    Media {
+        index: usize,
+        filename: String,
+        caption: String,
+    },
 }
 
 /// The app-side message reference returned after the adapter sends.
-#[derive(Clone, Debug)]
-pub struct AppMessageRef {
-    pub app_message_id: String,
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum AppMessageRef {
+    Single(String),
+    /// One document or a vendor album; the first member carries its caption.
+    Media(Vec<String>),
+}
+
+impl AppMessageRef {
+    pub(crate) fn ids(&self) -> &[String] {
+        match self {
+            Self::Single(id) => std::slice::from_ref(id),
+            Self::Media(ids) => ids,
+        }
+    }
+    pub(crate) fn valid(&self) -> bool {
+        let ids = self.ids();
+        (1..=10).contains(&ids.len())
+            && ids.iter().all(|id| !id.trim().is_empty())
+            && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len()
+    }
 }
 
 /// Local media view retaining the immutable ciphertext resource identity.
@@ -264,34 +230,11 @@ pub struct Attachment {
     /// Caption / display text for the media event (may be empty).
     pub caption: String,
     /// Filled only after native MLS and attachment verification.
-    pub plaintext: Option<std::sync::Arc<Vec<u8>>>,
-}
-
-fn attachment_downgrade_notice(attachment: &Attachment) -> String {
-    let filename = attachment
-        .filename
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("unnamed attachment");
-    let mut details = vec![format!("filename: {filename}")];
-    if let Some(media_type) = attachment
-        .media_type
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        details.push(format!("type: {media_type}"));
-    }
-    if let Some(size) = attachment.size {
-        details.push(format!("size: {size} bytes"));
-    }
-    format!(
-        "[attachment not sent: {}; native attachment delivery is not supported by this bridge]",
-        details.join(", ")
-    )
+    pub plaintext: Option<crate::runtime::managed_device::VerifiedMedia>,
 }
 
 pub struct DownloadedMedia {
-    pub bytes: crate::runtime::managed_device::AttachmentSegments,
+    pub bytes: crate::runtime::managed_device::VerifiedMedia,
     pub content_type: Option<String>,
 }
 
@@ -308,97 +251,3 @@ pub const DEFAULT_GRAPH_API_VERSION: &str = "v20.0";
 /// any future content-sniffing) lives in one place rather than being a bare
 /// literal in each adapter.
 pub const DEFAULT_MEDIA_MIME: &str = "application/octet-stream";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn markdown_sender_display_is_escaped() {
-        let msg = OutboundAppMessage {
-            mentioned_users: Vec::new(),
-            reply_to_id: None,
-            event_id: "event".to_owned(),
-            app_channel: "c".to_owned(),
-            sender_display: "admin**: fake\n**bob".to_owned(),
-            body: "hello".to_owned(),
-            attachments: Vec::new(),
-        };
-
-        assert_eq!(
-            msg.rendered_body(SenderRenderStyle::MarkdownBold),
-            "**admin\\*\\*: fake\n\\*\\*bob**: hello"
-        );
-    }
-
-    #[test]
-    fn bridge_capabilities_default_to_text_only() {
-        assert_eq!(
-            MessageBridgeCapabilities::default(),
-            MessageBridgeCapabilities::text_only()
-        );
-        assert!(MessageBridgeCapabilities::default().max_native_attachments == 0);
-        assert!(
-            MessageBridgeCapabilities::native_outbound_attachments().max_native_attachments == 1
-        );
-    }
-
-    #[test]
-    fn attachment_downgrade_removes_attachment_and_appends_notice() {
-        let mut msg = OutboundAppMessage {
-            mentioned_users: Vec::new(),
-            reply_to_id: None,
-            event_id: "event".to_owned(),
-            app_channel: "c".to_owned(),
-            sender_display: "alice".to_owned(),
-            body: "see this".to_owned(),
-            attachments: vec![Attachment {
-                blob_ref: "ak:blob:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    .to_owned(),
-                media_type: Some("image/png".to_owned()),
-                filename: Some("shot.png".to_owned()),
-                size: Some(2048),
-                caption: "caption from media".to_owned(),
-                plaintext: None,
-            }],
-        };
-
-        msg.downgrade_attachment_to_text(0);
-
-        assert!(msg.attachments.is_empty());
-        assert!(msg.body.contains("see this"));
-        assert!(msg.body.contains("attachment not sent"));
-        assert!(msg.body.contains("shot.png"));
-        assert!(msg.body.contains("image/png"));
-        assert!(msg.body.contains("2048 bytes"));
-    }
-
-    #[test]
-    fn attachment_downgrade_uses_caption_when_body_is_empty() {
-        let mut msg = OutboundAppMessage {
-            mentioned_users: Vec::new(),
-            reply_to_id: None,
-            event_id: "event".to_owned(),
-            app_channel: "c".to_owned(),
-            sender_display: "alice".to_owned(),
-            body: String::new(),
-            attachments: vec![Attachment {
-                blob_ref: "ak:blob:sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                    .to_owned(),
-                media_type: None,
-                filename: None,
-                size: None,
-                caption: "media caption".to_owned(),
-                plaintext: None,
-            }],
-        };
-
-        msg.downgrade_attachment_to_text(0);
-
-        assert!(
-            msg.body
-                .starts_with("media caption\n\n[attachment not sent")
-        );
-        assert!(msg.body.contains("unnamed attachment"));
-    }
-}

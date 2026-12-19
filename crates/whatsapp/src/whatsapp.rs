@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
-use arkret_bridge_messaging::{AppMessageChange, InboundAppChange, ReactionChange, ReactionEmoji};
 use arkret_bridge_messaging::{
-    AppMessageRef, ExternalMediaRequest, InboundAppMessage, MessageBridge, MessageContext,
-    OutboundAppMessage, SenderRenderStyle, send_json_expect_status, webhook,
+    AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange, InboundAppMessage,
+    MessageBridge, MessageContext, OutboundAppMessage, ReactionChange, ReactionEmoji,
+    SenderRenderStyle, send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
@@ -136,7 +136,7 @@ impl MessageBridge for WhatsAppApp {
             .map(|s| s.to_owned())
             .unwrap_or_default();
 
-        Ok(AppMessageRef { app_message_id })
+        Ok(AppMessageRef::Single(app_message_id))
     }
 
     fn single_reaction_per_message(&self) -> bool {

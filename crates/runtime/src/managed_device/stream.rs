@@ -527,7 +527,7 @@ impl ManagedDeviceRuntime {
                 .map_err(|error| invalid(error.to_string()))?;
         }
         reader.check_device(device)?;
-        let encrypted = self.authoring.encrypt_key_material(&key, &record)?;
+        let encrypted = self.store.seal(&key, &record)?;
         if !self.cas(&key, Some(previous), encrypted).await? {
             return Ok(None);
         }
@@ -621,7 +621,7 @@ impl ManagedDeviceRuntime {
                     return Err(invalid("native delivery changed during acknowledgement"));
                 }
                 saved.delivery = None;
-                let encrypted = self.authoring.encrypt_key_material(&key, &record)?;
+                let encrypted = self.store.seal(&key, &record)?;
                 reader.check_device(device)?;
                 self.cas(&key, Some(previous), encrypted).await
             },

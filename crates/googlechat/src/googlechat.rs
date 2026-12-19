@@ -141,8 +141,28 @@ impl GoogleChatApp {
     }
 }
 
+fn google_user(id: &str) -> bool {
+    id.strip_prefix("users/")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn googlechat_text(msg: &OutboundAppMessage) -> String {
+    let mut body = msg
+        .rendered_body(SenderRenderStyle::Plain)
+        .replace('<', "＜")
+        .replace('>', "＞");
+    for user in msg.mentioned_users.iter().filter(|id| google_user(id)) {
+        body.push_str(&format!(" <{user}>"));
+    }
+    body
+}
+
 #[async_trait]
 impl MessageBridge for GoogleChatApp {
+    fn supports_ghost_mentions(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "googlechat"
     }
@@ -163,7 +183,7 @@ impl MessageBridge for GoogleChatApp {
             .bearer_token(&ctx)
             .await
             .map_err(BridgeError::before_send)?;
-        let mut payload = json!({"text":msg.rendered_body(SenderRenderStyle::Plain)});
+        let mut payload = json!({"text":googlechat_text(&msg)});
         let mut request = ctx.http.post(&url)?.bearer_auth(&token);
         let parent;
         if let Some(id) = msg.reply_to_id.as_deref() {
@@ -208,9 +228,7 @@ impl MessageBridge for GoogleChatApp {
         // The message resource name returned on success looks like spaces/AAA/messages/BBB.CCC.
         let name = webhook::str_at(&value, "/name").unwrap_or_default();
         google_message_url(space, name)?;
-        Ok(AppMessageRef {
-            app_message_id: name.to_owned(),
-        })
+        Ok(AppMessageRef::Single(name.to_owned()))
     }
 
     async fn revise_in_app(
@@ -226,7 +244,7 @@ impl MessageBridge for GoogleChatApp {
                 .patch(url)?
                 .query(&[("updateMask", "text")])
                 .bearer_auth(token)
-                .json(&json!({"text":msg.rendered_body(SenderRenderStyle::Plain)})),
+                .json(&json!({"text":googlechat_text(&msg)})),
             "Google Chat edit",
         )
         .await?;
@@ -558,7 +576,19 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
         "googlechat",
         &state.replay,
         InboundAppMessage {
-            mentioned_users: Vec::new(),
+            mentioned_users: message["annotations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| {
+                    a["type"] == "USER_MENTION"
+                        && a["userMention"]["type"] == "MENTION"
+                        && a["userMention"]["user"]["type"] == "HUMAN"
+                })
+                .filter_map(|a| a["userMention"]["user"]["name"].as_str())
+                .filter(|id| google_user(id))
+                .map(str::to_owned)
+                .collect(),
             reply_to_id: None,
             app_channel: channel,
             app_user: user,

@@ -1,5 +1,7 @@
 # arkret-bridge-line
 
+开启 `bridge.forward_ghost_mentions` 并具备查询权限后，可转换同实例、同 Realm 的有效 Ghost 提及。入站采用 `mention.mentionees` 中的用户编号，忽略机器人自身和全员提及。出站群聊与多人聊天使用 `textV2` 替换项，超过 20 人时仅发送正文。LINE 要求被提及者属于当前聊天。出站提醒须有网关与上级授权覆盖原频道和 Strand。编辑不重新提醒。
+
 Rust 实现的 **arkret ⇄ LINE** 桥接。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧仅使用
 [`reqwest`](https://crates.io/crates/reqwest) 直连

@@ -52,6 +52,10 @@ struct FrozenReaction {
     selection: Selection,
 }
 
+impl crate::managed_actor_authoring::DeviceValue for FrozenReaction {
+    const PREFIX: &'static str = "managed-reaction-selection/v1/";
+}
+
 #[derive(Serialize, Deserialize)]
 enum Selection {
     Vacant,
@@ -227,7 +231,7 @@ impl ManagedDeviceRuntime {
         let digest = canonical_sha256(&(message, desired))?;
         for _ in 0..8 {
             if let Some(raw) = self.read(&key).await? {
-                let frozen: FrozenReaction = self.authoring.decrypt_key_material(&key, &raw)?;
+                let frozen: FrozenReaction = self.store.open(&key, &raw)?;
                 if frozen.digest != digest {
                     return Err(BridgeError::App(
                         "reaction delivery already bound to another input".into(),
@@ -247,7 +251,7 @@ impl ManagedDeviceRuntime {
                 digest: digest.clone(),
                 selection,
             };
-            let encrypted = self.authoring.encrypt_key_material(&key, &frozen)?;
+            let encrypted = self.store.seal(&key, &frozen)?;
             if self.cas(&key, None, encrypted).await? {
                 return Ok(frozen.selection);
             }
@@ -354,7 +358,7 @@ impl ManagedDeviceRuntime {
             .read(&key)
             .await?
             .ok_or_else(|| invalid("reaction publication missing"))?;
-        let saved: ManagedPublication = self.authoring.decrypt_key_material(&key, &raw)?;
+        let saved: ManagedPublication = self.store.open(&key, &raw)?;
         saved.event.verify_identity()?;
         let event = saved.event.event();
         if !self.matches_producer(event, &device.actor_id, &device.effective_scope) {

@@ -267,7 +267,7 @@ impl MessageStore {
     pub fn record_message(
         &self,
         app_channel: &MessageChannel,
-        app_message_id: &str,
+        receipt: &crate::AppMessageRef,
         normalized_sender: &str,
         arkret_event_id: &str,
         realm_id: &str,
@@ -279,7 +279,7 @@ impl MessageStore {
             if app_channel.location_id.is_empty() {
                 return Err(BridgeError::App("app_channel must not be empty".into()));
             }
-            if app_message_id.is_empty() {
+            if !receipt.valid() {
                 return Err(BridgeError::App("app_message_id must not be empty".into()));
             }
             if normalized_sender.is_empty() {
@@ -289,40 +289,65 @@ impl MessageStore {
             }
 
             let mut conn = self.db.queries();
-            let inserted = diesel::insert_into(dsl::message_mappings)
-                .values(NewMessageMapping {
-                    protocol: &app_channel.protocol,
-                    instance_id: &app_channel.instance_id,
-                    app_channel_id: &app_channel.location_id,
-                    app_message_id,
-                    reply_to_id,
-                    normalized_sender,
-                    arkret_event_id,
-                    arkret_realm_id: realm_id,
-                    created_at: now_ts(),
+            // Every member is a reply target. Publish the entire mapping atomically.
+            let result = conn
+                .transaction(async |conn| {
+                    for (index, app_message_id) in receipt.ids().iter().enumerate() {
+                        let part_index = index as i32;
+                        let media_caption = matches!(receipt, crate::AppMessageRef::Media(_));
+                        let inserted = diesel::insert_into(dsl::message_mappings)
+                            .values(NewMessageMapping {
+                                protocol: &app_channel.protocol,
+                                instance_id: &app_channel.instance_id,
+                                app_channel_id: &app_channel.location_id,
+                                app_message_id,
+                                part_index,
+                                media_caption,
+                                reply_to_id,
+                                normalized_sender,
+                                arkret_event_id,
+                                arkret_realm_id: realm_id,
+                                created_at: now_ts(),
+                            })
+                            .on_conflict_do_nothing()
+                            .execute(conn)
+                            .await?;
+                        if inserted == 0 {
+                            let same = dsl::message_mappings
+                                .filter(dsl::protocol.eq(&app_channel.protocol))
+                                .filter(dsl::instance_id.eq(&app_channel.instance_id))
+                                .filter(dsl::app_channel_id.eq(&app_channel.location_id))
+                                .filter(dsl::part_index.eq(part_index))
+                                .filter(dsl::media_caption.eq(media_caption))
+                                .filter(dsl::app_message_id.eq(app_message_id))
+                                .filter(dsl::normalized_sender.eq(normalized_sender))
+                                .filter(dsl::arkret_event_id.eq(arkret_event_id))
+                                .filter(dsl::arkret_realm_id.eq(realm_id))
+                                .select(dsl::id)
+                                .first::<i64>(conn)
+                                .await
+                                .optional()?;
+                            if same.is_none() {
+                                return Err(horme::Error::Query(
+                                    diesel::result::Error::RollbackTransaction,
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
                 })
-                .on_conflict_do_nothing()
-                .execute(&mut conn)
-                .await?;
-            if inserted == 0 {
-                let same = dsl::message_mappings
-                    .filter(dsl::protocol.eq(&app_channel.protocol))
-                    .filter(dsl::instance_id.eq(&app_channel.instance_id))
-                    .filter(dsl::app_channel_id.eq(&app_channel.location_id))
-                    .filter(dsl::app_message_id.eq(app_message_id))
-                    .filter(dsl::normalized_sender.eq(normalized_sender))
-                    .filter(dsl::arkret_event_id.eq(arkret_event_id))
-                    .filter(dsl::arkret_realm_id.eq(realm_id))
-                    .select(dsl::id)
-                    .first::<i64>(&mut conn)
-                    .await
-                    .optional()?;
-                if same.is_none() {
-                    return Err(BridgeError::App(
-                        "conflicting external message mapping".into(),
-                    ));
-                }
+                .await;
+            if matches!(
+                &result,
+                Err(horme::Error::Query(
+                    diesel::result::Error::RollbackTransaction
+                ))
+            ) {
+                return Err(BridgeError::App(
+                    "conflicting external message mapping".into(),
+                ));
             }
+            result?;
             Ok(())
         })
     }
@@ -427,10 +452,10 @@ impl MessageStore {
         &self,
         realm: &str,
         target: &str,
-    ) -> Result<Option<MessageMapping>> {
+    ) -> Result<Vec<MessageMapping>> {
         use schema::{channel_realm_mappings as c, message_mappings as m};
         let mut conn = self.db.queries();
-        let mut rows = m::table
+        let rows = m::table
             .filter(m::protocol.eq(&self.protocol))
             .filter(m::instance_id.eq(&self.instance_id))
             .filter(m::arkret_realm_id.eq(realm))
@@ -444,13 +469,17 @@ impl MessageStore {
                         .select(c::app_channel_id),
                 ),
             )
-            .limit(2)
+            .order(m::part_index.asc())
             .load::<MessageMapping>(&mut conn)
             .await?;
-        if rows.len() > 1 {
+        if rows.iter().enumerate().any(|(i, row)| {
+            row.part_index as usize != i
+                || row.app_channel_id != rows[0].app_channel_id
+                || row.media_caption != rows[0].media_caption
+        }) {
             return Err(BridgeError::Database("ambiguous portal target".into()));
         }
-        Ok(rows.pop())
+        Ok(rows)
     }
 
     pub fn app_message_for_event(
@@ -469,6 +498,7 @@ impl MessageStore {
                 .filter(dsl::app_channel_id.eq(&channel.location_id))
                 .filter(dsl::arkret_realm_id.eq(realm_id))
                 .filter(dsl::arkret_event_id.eq(arkret_event_id))
+                .filter(dsl::part_index.eq(0))
                 .first::<MessageMapping>(&mut conn)
                 .await
                 .optional()?)
@@ -632,7 +662,7 @@ impl MessageStore {
     pub async fn record_message_async(
         self: Arc<Self>,
         app_channel: MessageChannel,
-        app_message_id: String,
+        receipt: crate::AppMessageRef,
         normalized_sender: String,
         arkret_event_id: String,
         realm_id: String,
@@ -641,7 +671,7 @@ impl MessageStore {
         run_blocking(move || {
             self.record_message(
                 &app_channel,
-                &app_message_id,
+                &receipt,
                 &normalized_sender,
                 &arkret_event_id,
                 &realm_id,

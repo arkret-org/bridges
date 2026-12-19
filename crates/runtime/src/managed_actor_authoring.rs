@@ -32,18 +32,27 @@ use crate::managed_actor_store::{
 use crate::{BridgeError, PreparedGhost, PreparedManagedActor, Result};
 
 pub(crate) mod control;
+mod device_access;
 pub use control::manager::{ManagementTransferOffer, ManagementTransferPlan};
+pub(crate) use device_access::{DeviceEdge, DeviceStore, DeviceValue};
 pub(crate) mod manager_custody;
 pub use manager_custody::{ManagedActorManagerService, ManagerArchiveMaintenance};
 
 const AUTHORING_LEASE_SECS: i64 = 30;
 const AUTHORING_WAIT_ATTEMPTS: usize = 300;
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManagedActorKeyMaterial {
-    root_seed: String,
-    next_root_seed: String,
+use arkret_bridge_identity_control::{
+    IdentityError, ManagedActorKeyMaterial, decode_managed_actor_seed, verify_managed_actor_root,
+};
+
+impl From<IdentityError> for BridgeError {
+    fn from(error: IdentityError) -> Self {
+        match error {
+            IdentityError::Database(message) => Self::Database(message),
+            IdentityError::Runtime(message) => Self::Runtime(message),
+            IdentityError::App(message) => Self::App(message),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -54,14 +63,6 @@ struct ManagedActorIdentity {
     root_verification_method: DidUrl,
     root_public_key: PublicKeyMaterial,
     content_backup_recipient: arkret_models_crypto::RealmActorContentBackupRecipient,
-}
-
-struct VerifiedManagedActorRoot {
-    principal_id: DidCoreId,
-    log_head_digest: Hash,
-    did_version_id: String,
-    verification_method: DidUrl,
-    public_key: PublicKeyMaterial,
 }
 
 /// Durable authoring authority shared by bridge and agent hosts.
@@ -78,6 +79,41 @@ pub(crate) struct ManagedController {
     pub(crate) signer: arkret::Ed25519PayloadSigner,
     pub(crate) signing_key: SigningKey,
     pub(crate) original: Box<arkret::CommittedEventFullView>,
+}
+
+/// Only configuration execution and its recovery task own this record capability.
+pub(crate) struct ConfigurationRecords(ManagedActorAuthoringService);
+
+impl ConfigurationRecords {
+    pub(crate) fn new(edge: Arc<runtime::ArkretEdge>) -> Result<Self> {
+        Ok(Self(ManagedActorAuthoringService::new(edge)?))
+    }
+
+    pub(crate) fn open_configuration(
+        &self,
+        key: &str,
+        raw: &str,
+    ) -> Result<crate::applet_configuration::Execution> {
+        if !key.starts_with("applet-configuration/v1/") {
+            return Err(BridgeError::Database(
+                "invalid configuration record key".into(),
+            ));
+        }
+        self.0.decrypt_key_material(key, raw)
+    }
+
+    pub(crate) fn seal_configuration(
+        &self,
+        key: &str,
+        record: &crate::applet_configuration::Execution,
+    ) -> Result<String> {
+        if !key.starts_with("applet-configuration/v1/") {
+            return Err(BridgeError::Database(
+                "invalid configuration record key".into(),
+            ));
+        }
+        self.0.encrypt_key_material(key, record)
+    }
 }
 
 impl ManagedActorAuthoringService {
@@ -98,7 +134,7 @@ impl ManagedActorAuthoringService {
     /// Load only this host's accepted identity and encrypted controller. The
     /// historical closure proves ownership; Station admission must still
     /// check the current controller, generation and every installation scope.
-    pub(crate) async fn original_managed_controller(
+    async fn original_managed_controller(
         &self,
         actor: &arkret::ActorId,
     ) -> Result<ManagedController> {
@@ -228,7 +264,7 @@ impl ManagedActorAuthoringService {
     }
 
     /// Author or recover the exact Station-signed request using durable private custody.
-    pub(crate) async fn author_with_archive_key(
+    async fn author_with_archive_key(
         &self,
         request: &AppletManagedActorAuthoringRequest,
         content_backup_public_key: &[u8; 32],
@@ -620,7 +656,6 @@ impl ManagedActorAuthoringService {
 }
 
 mod identity;
-use identity::*;
 
 /// Prepare one keyless Realm-scoped Ghost using `ak.realm.ghost.create`
 /// under the standing Bridge installation Grant.

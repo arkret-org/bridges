@@ -56,7 +56,14 @@ fn app_message_for_event_preserves_channel_and_message_id() {
     let realm = "ak:realm:AfF-hFqRoMbajXkPapH-xaq0xwK-UKt2ph2zTs9JZRAO";
     for _ in 0..2 {
         store
-            .record_message(&channel, "9876", "sender-1", event, realm, None)
+            .record_message(
+                &channel,
+                &crate::AppMessageRef::Single("9876".into()),
+                "sender-1",
+                event,
+                realm,
+                None,
+            )
             .unwrap();
     }
     let mapping = store
@@ -213,4 +220,41 @@ fn persisted_creation_cannot_change_realms() {
             .ghost_actor_for_app_user(&realm, "p", "t", "user")
             .is_err()
     );
+}
+
+#[test]
+fn album_replay_preserves_order_and_each_reply_target() {
+    let db = sqlite_store("album").unwrap().db;
+    let store = MessageStore::new(db, "telegram".into(), "tenant".into()).unwrap();
+    let channel = MessageChannel::new("telegram".into(), "tenant".into(), "123").unwrap();
+    let (_, realm, ..) = identity(9);
+    let realm = realm.as_str();
+    let event = "ak:event:AcuTkvesoi9I-a82lRObr46_TuorpNOfeSLt8XCCajYY";
+    store.upsert_channel_realm("123", realm, None).unwrap();
+    let album = crate::AppMessageRef::Media(vec!["91".into(), "82".into()]);
+    for _ in 0..2 {
+        store
+            .record_message(&channel, &album, "sender", event, realm, None)
+            .unwrap();
+    }
+    let rows = store
+        .db
+        .block_on(store.mutation_target(realm, event))
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.app_message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["91", "82"]
+    );
+    for row in rows {
+        assert!(row.media_caption);
+        assert_eq!(
+            store
+                .event_for_channel_message_target(&channel, realm, &row.app_message_id)
+                .unwrap()
+                .as_deref(),
+            Some(event)
+        );
+    }
 }

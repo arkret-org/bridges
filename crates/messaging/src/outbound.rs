@@ -1,6 +1,37 @@
 use super::*;
 
 impl<M: MessageBridge> MessageAdapter<M> {
+    async fn vendor_call<T>(
+        &self,
+        channel: &str,
+        method: &str,
+        send: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let cfg = &self.ctx.core().config;
+        let scope = match M::QUOTA {
+            VendorQuota::Instance => ("", ""),
+            VendorQuota::Method => (method, ""),
+            VendorQuota::ChannelMethod => (method, channel),
+        };
+        let key = arkret_canonical::canonical::sha256_digest(serde_json::to_vec(&(
+            bridge_protocol(cfg),
+            bridge_tenant(cfg),
+            scope,
+        ))?);
+        let db = &self.ctx.core().db;
+        db.vendor_ready(std::slice::from_ref(&key))
+            .await
+            .map_err(BridgeError::before_send)?;
+        let result = send.await;
+        if let Err(BridgeError::RateLimited(delay)) = &result {
+            let delay = delay.unwrap_or(Duration::from_secs(1));
+            if let Err(error) = db.defer_vendor(&key, delay).await {
+                tracing::warn!(%error,"could not persist provider cooldown");
+            }
+        }
+        result
+    }
+
     async fn apply_outbound_capability_guard(
         &self,
         realm_id: &str,
@@ -12,9 +43,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
             return;
         }
         let omitted = out.attachments.len() - limit;
-        while out.attachments.len() > limit {
-            out.downgrade_attachment_to_text(limit);
-        }
+        out.attachments.truncate(limit);
         let error = BridgeError::App(format!(
             "{omitted} attachment(s) downgraded to text due to vendor capacity"
         ));
@@ -81,60 +110,102 @@ impl<M: MessageBridge> MessageAdapter<M> {
                 }
                 _ => return Ok(()),
             };
-            let Some(mapping) = self
+            let targets = self
                 .ctx
                 .store
                 .mutation_target(&realm_id, target.event_id().as_str())
-                .await?
-            else {
+                .await?;
+            let Some(mapping) = targets.first() else {
                 return Ok(());
             };
             let channel = mapping.app_channel_id.clone();
             if echo(&channel) {
                 return Ok(());
             }
+            let Some(bound) = channels
+                .iter()
+                .find(|row| row.app_channel_id == channel)
+                .and_then(|row| row.portal_strand_id.as_deref())
+            else {
+                return Ok(());
+            };
+            let location = portal_location_ref(&self.ctx.core().config, &channel);
+            self.ctx
+                .managed_devices
+                .find_portal_strand(
+                    &gateway,
+                    realm,
+                    &location,
+                    Some(bound),
+                    runtime::managed_device::PortalAccess::Read,
+                )
+                .await?;
+            // Redaction may already withhold the original. It removes content
+            // from the exact recorded destination and discloses no new body.
+            if event.kind != EventKind::MessageRedact {
+                recipient.check_discussion_target(&target, bound).await?;
+            }
             let id = &mapping.app_message_id;
-            let result = match event.kind {
-                EventKind::MessageRedact => {
-                    self.user
-                        .redact_in_app(self.ctx.clone(), &channel, id)
-                        .await
-                }
-                EventKind::MessageRevise => {
-                    let Some(body) = native.revised_body() else {
-                        return Ok(());
-                    };
-                    let msg = OutboundAppMessage {
-                        mentioned_users: Vec::new(),
-                        reply_to_id: None,
-                        event_id: event.event_id.to_string(),
-                        app_channel: channel.clone(),
-                        sender_display: sender_display_for_event(
-                            self.ctx.store.clone(),
-                            event.actor_id.clone(),
-                            event.executed_by.clone(),
-                        )
-                        .await?,
-                        body: body.to_owned(),
-                        attachments: Vec::new(),
-                    };
-                    self.user.revise_in_app(self.ctx.clone(), id, msg).await
-                }
-                _ => {
-                    match recipient
-                        .reaction_change(native, self.user.single_reaction_per_message())
-                        .await
-                    {
-                        Ok(Some(change)) => {
+            let method = match event.kind {
+                EventKind::MessageRedact => "delete",
+                EventKind::MessageRevise => "edit",
+                _ => "reaction",
+            };
+            let result = self
+                .vendor_call(&channel, method, async {
+                    match event.kind {
+                        EventKind::MessageRedact => {
                             self.user
-                                .react_in_app(self.ctx.clone(), &channel, id, change)
+                                .redact_group_in_app(
+                                    self.ctx.clone(),
+                                    &channel,
+                                    &targets
+                                        .iter()
+                                        .map(|target| target.app_message_id.clone())
+                                        .collect::<Vec<_>>(),
+                                )
                                 .await
                         }
-                        Ok(None) => return Ok(()),
-                        Err(error) => Err(error),
+                        EventKind::MessageRevise => {
+                            let Some(content) = native.revised_content() else {
+                                return Ok(());
+                            };
+                            let msg = OutboundAppMessage {
+                                media_caption: mapping.media_caption,
+                                parts: content::display_parts(content)?,
+                                // §9.4.2 requires proof of a newly added target relative to
+                                // the previous visible revision before an edit may notify.
+                                mentioned_users: Vec::new(),
+                                reply_to_id: None,
+                                event_id: event.event_id.to_string(),
+                                app_channel: channel.clone(),
+                                sender_display: sender_display_for_event(
+                                    self.ctx.store.clone(),
+                                    event.actor_id.clone(),
+                                    event.executed_by.clone(),
+                                )
+                                .await?,
+                                attachments: Vec::new(),
+                            };
+                            self.user.revise_in_app(self.ctx.clone(), id, msg).await
+                        }
+                        _ => {
+                            match recipient
+                                .reaction_change(native, self.user.single_reaction_per_message())
+                                .await
+                            {
+                                Ok(Some(change)) => {
+                                    self.user
+                                        .react_in_app(self.ctx.clone(), &channel, id, change)
+                                        .await
+                                }
+                                Ok(None) => return Ok(()),
+                                Err(error) => Err(error),
+                            }
+                        }
                     }
-                }
-            };
+                })
+                .await;
             if let Err(error) = &result {
                 if !error.is_retriable() {
                     // A deterministic vendor refusal must have a durable
@@ -165,14 +236,29 @@ impl<M: MessageBridge> MessageAdapter<M> {
         let payload = native
             .message()
             .ok_or_else(|| BridgeError::Arkret("verified native message body is absent".into()))?;
-        let Some(strand) = extract_strand_id(payload) else {
-            return Ok(());
-        };
+        if payload.track_name != PORTAL_STRAND_TRACK {
+            return Err(BridgeError::Arkret(
+                "unsupported portal Message track".into(),
+            ));
+        }
+        let strand = payload.strand_id.as_str();
         let mut selected = channels
             .iter()
             .find(|row| row.portal_strand_id.as_deref() == Some(strand))
             .map(|row| row.app_channel_id.clone());
-        if selected.is_none() {
+        if let Some(channel) = &selected {
+            let location = portal_location_ref(&self.ctx.core().config, channel);
+            self.ctx
+                .managed_devices
+                .find_portal_strand(
+                    &gateway,
+                    realm,
+                    &location,
+                    Some(strand),
+                    runtime::managed_device::PortalAccess::Read,
+                )
+                .await?;
+        } else {
             // Discovery is read-only here. Receiving unrelated Realm traffic
             // must never create a portal or implicitly bind a missing channel.
             for row in channels
@@ -184,7 +270,13 @@ impl<M: MessageBridge> MessageAdapter<M> {
                 let Some(found) = self
                     .ctx
                     .managed_devices
-                    .find_portal_strand(&gateway, realm, &location)
+                    .find_portal_strand(
+                        &gateway,
+                        realm,
+                        &location,
+                        None,
+                        runtime::managed_device::PortalAccess::Read,
+                    )
                     .await?
                 else {
                     continue;
@@ -226,7 +318,12 @@ impl<M: MessageBridge> MessageAdapter<M> {
         {
             return Ok(());
         }
-        let body = extract_plain_body(payload)?;
+        let parts = content::display_parts(
+            payload
+                .content
+                .as_ref()
+                .ok_or_else(|| BridgeError::Rejected("no verified message content".into()))?,
+        )?;
         let mut attachments = extract_attachments(payload)?;
         for attachment in attachments
             .iter_mut()
@@ -286,12 +383,13 @@ impl<M: MessageBridge> MessageAdapter<M> {
             Vec::new()
         };
         let mut out = OutboundAppMessage {
+            media_caption: false,
+            parts,
             mentioned_users,
             reply_to_id: reply_to_id.clone(),
             event_id: event.event_id.to_string(),
             app_channel: channel.clone(),
             sender_display,
-            body,
             attachments,
         };
         self.apply_outbound_capability_guard(&realm_id, &event_id, &mut out)
@@ -311,19 +409,23 @@ impl<M: MessageBridge> MessageAdapter<M> {
             Claim::Send(attempt) => {
                 let result = tokio::time::timeout(
                     store::SEND_TIMEOUT,
-                    self.user.send_to_app(self.ctx.clone(), out),
+                    self.vendor_call(
+                        &channel,
+                        "send",
+                        self.user.send_to_app(self.ctx.clone(), out),
+                    ),
                 )
                 .await
                 .unwrap_or_else(|_| Err(BridgeError::Runtime("outbound send timed out".into())));
                 let (state, receipt, decision) = match result {
-                    Ok(sent) if sent.app_message_id.trim().is_empty() => {
+                    Ok(AppMessageRef::Single(id)) if id.trim().is_empty() => {
                         ("unmapped", None, Claim::Unmapped)
                     }
-                    Ok(sent) => (
-                        "accepted",
-                        Some(sent.app_message_id.clone()),
-                        Claim::Accepted(sent.app_message_id),
-                    ),
+                    Ok(sent) if sent.valid() => {
+                        let encoded = serde_json::to_string(&sent)?;
+                        ("accepted", Some(encoded.clone()), Claim::Accepted(encoded))
+                    }
+                    Ok(_) => ("unknown", None, Claim::Unknown),
                     Err(error @ (BridgeError::NotSent(_) | BridgeError::RateLimited(_))) => {
                         store
                             .complete_outbound(&message_channel, &event_id, attempt, "retry", None)
@@ -394,7 +496,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
             .clone()
             .record_message_async(
                 message_channel,
-                app_message_id,
+                serde_json::from_str(&app_message_id)?,
                 event.actor_id.to_string(),
                 event.event_id.to_string(),
                 realm_id,
