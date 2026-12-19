@@ -677,10 +677,10 @@ mod tests {
         let method = DidUrl::new(format!("{did}#managed-controller")).unwrap();
         let event = arkret::EventId::from_digest(crate::PRODUCER_DIGEST_SUITE, [1; 32]);
         let realm = arkret::RealmId::from_event_id(&event);
-        let actor = ActorId::realm(arkret::RealmActorId {
-            realm_id: realm.clone(),
-            principal_id: project_did_to_core_id(&did).unwrap(),
-        });
+        let actor = ActorId::realm(arkret::RealmActorId::new(
+            realm.clone(),
+            project_did_to_core_id(&did).unwrap(),
+        ).unwrap());
         let reference = arkret::CommittedEventRef {
             event_id: event.clone(),
             commit_id: arkret::StreamCommitId::from_digest([2; 32]),

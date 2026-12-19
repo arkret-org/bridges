@@ -632,6 +632,26 @@ pub async fn submit(
     }
 }
 
+/// Acknowledge only after the change is durably submitted or classified.
+pub async fn submit_change(
+    ctx: &MessageContext,
+    label: &str,
+    change: crate::InboundAppChange,
+) -> SubmitResponseBody {
+    if let Err(error) = ctx.submit_app_change(change.clone()).await {
+        let source = InboundAppMessage {
+            app_channel: change.app_channel,
+            app_user: change.app_user,
+            app_message_id: change.source_event_id.unwrap_or(change.app_message_id),
+            body: String::new(),
+        };
+        if ctx.report_inbound_failure(label, &source, &error).await {
+            return SubmitResponseBody::Retry;
+        }
+    }
+    SubmitResponseBody::Accepted
+}
+
 /// Submit one inbound message behind a replay guard. The replay key is claimed
 /// before submit so concurrent duplicate deliveries cannot both enter the
 /// bridge; retriable downstream failures release the claim so the vendor

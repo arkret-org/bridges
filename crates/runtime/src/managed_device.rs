@@ -33,6 +33,7 @@ use crate::{ArkretEdge, AuthoringStore, BridgeError, Result, run_blocking};
 mod attachment;
 mod authorization;
 mod business;
+pub use business::{ReactionChange, ReactionEmoji};
 mod content;
 mod content_roots;
 mod control;

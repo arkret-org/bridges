@@ -352,7 +352,7 @@ impl MessageStore {
                 .select(dsl::arkret_event_id)
                 .load::<String>(&mut conn)
                 .await?;
-            // A recall lacks a sender. Never choose an arbitrary message
+            // The acting user may differ from the sender. Never guess
             // when the platform reused an ID for different senders.
             Ok(if targets.len() == 1 {
                 targets.pop()

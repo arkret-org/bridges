@@ -6,10 +6,8 @@ Rust 实现的 **arkret ⇄ Slack** 桥接。基于共享核心 [`arkret-bridge-
 
 ## 架构
 
-- **入站(Slack → arkret)**:先 POST `apps.connections.open` 用 `app_token`(`xapp-`)
-  换取一次性 wss URL → 连接 socket mode → 读循环解析 `message` 事件 →
-  `MessageContext::submit_app_message` → 核心签名 `ak.message.create` 提交 arkret。
-  socket mode 要求对每个带 `envelope_id` 的 envelope 回 ack。
+- **入站（Slack → Arkret）** 使用 Socket Mode 订阅消息、[添加表态](https://docs.slack.dev/reference/events/reaction_added/)与[移除表态](https://docs.slack.dev/reference/events/reaction_removed/)，表态需要 `reactions:read`。仅转发[原作者的文本编辑](https://docs.slack.dev/reference/events/message/message_changed/)与可映射为 Unicode 的表情，按 `event_id` 识别重投。
+- 网关及其上级授权需覆盖对应频道和 `ak.message.revise`、`ak.reaction.add`、`ak.reaction.remove`。按键移除仅作用于当前小时及 MLS 周期。
 - **出站(arkret → Slack)**:arkret server 经 applet 端点
   `POST /_arkret/edge/applet/transactions` 推送事件 → 核心入站队列 → `send_to_app`
   用 `ctx.http` POST `https://slack.com/api/chat.postMessage`(`bot_token` `xoxb-`)。

@@ -9,20 +9,22 @@ pub struct InboundAppMessage {
     pub body: String,
 }
 
-/// An inbound app-side deletion/recall signal.
+/// An external action on an existing mapped message.
 #[derive(Clone, Debug)]
-pub struct InboundAppDelete {
+pub struct InboundAppChange {
     pub app_channel: String,
-    /// External actor that performed the explicit delete/recall. Expiry and
-    /// retention signals are ignored before actor mapping is required.
     pub app_user: String,
-    /// The external app message being deleted.
     pub app_message_id: String,
-    /// Optional external transaction id for the delete event itself. When absent,
-    /// the bridge still records target provenance without inventing a Arkret
-    /// deletion event for expiry-style signals.
+    /// Identity of the change itself, independent of the target.
     pub source_event_id: Option<String>,
-    pub reason: AppDeleteReason,
+    pub change: AppMessageChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppMessageChange {
+    Redact(AppDeleteReason),
+    Revise(String),
+    Reaction(crate::ReactionChange),
 }
 
 /// App deletion causes split by whether they are user-visible recalls.
@@ -64,23 +66,10 @@ impl AppDeleteReason {
             }
         }
     }
-
-    pub fn as_external_ref_reason(self) -> &'static str {
-        match self {
-            Self::UserDeleted => "user_deleted",
-            Self::ModeratorDeleted => "moderator_deleted",
-            Self::AppRecall => "app_recall",
-            Self::DisappearingExpiry => "disappearing_expiry",
-            Self::RetentionExpiry => "retention_expiry",
-            Self::SystemExpiry => "system_expiry",
-            Self::DroppedByBridge => "dropped_by_bridge",
-            Self::Unknown => "unknown",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AppDeleteOutcome {
+pub enum AppChangeOutcome {
     Submitted {
         event_id: String,
         target_event_id: String,

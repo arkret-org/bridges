@@ -514,13 +514,13 @@ mod tests {
     use super::*;
 
     fn actor(byte: u8) -> RealmActorId {
-        RealmActorId {
-            realm_id: arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
+        RealmActorId::new(
+            arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
                 arkret::DigestSuite::Sha256,
                 [byte; 32],
             )),
-            principal_id: arkret::DidCoreId::new("ak:did_core:web:archive.invalid").unwrap(),
-        }
+            arkret::DidCoreId::new("ak:did_core:web:archive.invalid").unwrap(),
+        ).unwrap()
     }
 
     fn path() -> std::path::PathBuf {

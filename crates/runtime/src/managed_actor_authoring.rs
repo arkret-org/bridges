@@ -421,10 +421,10 @@ impl ManagedActorAuthoringService {
         let realm = crate::managed_authoring::authoring_scope(request)
             .realm_id()
             .ok_or_else(|| BridgeError::App("creation requires a Realm".into()))?;
-        let actor = arkret::ActorId::realm(arkret::RealmActorId {
-            realm_id: realm.clone(),
-            principal_id: identity.actor_id.clone(),
-        });
+        let actor = arkret::ActorId::realm(arkret::RealmActorId::new(
+            realm.clone(),
+            identity.actor_id.clone(),
+        ).map_err(|e| BridgeError::App(e.to_string()))?);
         arkret::identity::validate_realm_actor_content_backup_recipient_for_actor(
             &actor,
             &self.archive_descriptor(identity, public)?,
@@ -903,10 +903,10 @@ impl ManagedActorAuthoringService {
         .map_err(|e| BridgeError::App(e.into()))?;
         let transcript = arkret::RealmActorCreationTranscript {
             schema: arkret::RealmActorCreatePayload::SCHEMA.to_owned(),
-            actor_id: arkret::ActorId::realm(arkret::RealmActorId {
-                realm_id: realm.clone(),
-                principal_id: identity.actor_id.clone(),
-            }),
+            actor_id: arkret::ActorId::realm(arkret::RealmActorId::new(
+                realm.clone(),
+                identity.actor_id.clone(),
+            ).map_err(|e| BridgeError::App(e.to_string()))?),
             applet_id: applet,
             service_id: request.basis.service_id().clone(),
             actor_role: role,

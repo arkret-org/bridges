@@ -5,9 +5,8 @@ Rust 实现的 **arkret ⇄ Telegram** 桥接。基于共享核心 [`arkret-brid
 
 ## 架构
 
-- **入站(Telegram → arkret)**:`teloxide::repl` 长轮询收到文本消息 →
-  `MessageContext::submit_app_message` → 核心构造并签名 `ak.message.create` 事件 →
-  `events_submit` 提交到 arkret。
+- **入站（Telegram → Arkret）** 使用 `getUpdates` 订阅 `message`、`edited_message` 与 `message_reaction`。机器人需要管理员权限才能收到[用户表态变化](https://core.telegram.org/bots/api#messagereactionupdated)。仅同步可识别用户的文本编辑与标准表情，按新旧表情差集先移除再添加。
+- 网关及其上级授权需覆盖对应频道和 `ak.message.revise`、`ak.reaction.add`、`ak.reaction.remove`。按键移除仅作用于当前小时及 MLS 周期。
 - **出站(arkret → Telegram)**:arkret server 经 applet 端点
   `POST /_arkret/edge/applet/transactions` 推送事件 → 核心入站队列 → `send_to_app`
   用 `Bot::send_message`(媒体则 `send_document`)发到对应 chat。

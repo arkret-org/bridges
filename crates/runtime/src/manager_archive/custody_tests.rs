@@ -49,13 +49,13 @@ impl Drop for TemporaryArchive {
 }
 
 fn subject() -> RealmActorId {
-    RealmActorId {
-        realm_id: arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
+    RealmActorId::new(
+        arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
             arkret::DigestSuite::Sha256,
             [41; 32],
         )),
-        principal_id: arkret::DidCoreId::new("ak:did_core:web:manager-custody.invalid").unwrap(),
-    }
+        arkret::DidCoreId::new("ak:did_core:web:manager-custody.invalid").unwrap(),
+    ).unwrap()
 }
 
 fn local_reference(byte: u8) -> CommittedEventRef {

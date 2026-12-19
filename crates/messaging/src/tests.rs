@@ -5,7 +5,7 @@ use crate::content::{
     build_message_create_payload, extract_attachment, extract_plain_body, extract_strand_id,
     media_content_block, media_content_kind, text_content_block,
 };
-use crate::types::{AppDeleteOutcome, AppDeleteReason, Attachment};
+use crate::types::{AppChangeOutcome, AppDeleteReason, Attachment};
 use crate::{
     ChannelRealmMappingConfig, PORTAL_STRAND_TRACK, json_scalar_id_string,
     redaction_payload_for_app_delete,
@@ -214,10 +214,10 @@ fn app_delete_expiry_is_not_a_redaction() {
         "app_delete_disappearing_expiry_not_redaction"
     );
     assert_eq!(
-        AppDeleteOutcome::Ignored {
+        AppChangeOutcome::Ignored {
             reason_code: AppDeleteReason::RetentionExpiry.ignored_reason_code(),
         },
-        AppDeleteOutcome::Ignored {
+        AppChangeOutcome::Ignored {
             reason_code: "app_delete_retention_expiry_not_redaction",
         }
     );

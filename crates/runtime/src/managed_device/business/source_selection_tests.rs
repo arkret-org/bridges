@@ -86,7 +86,7 @@ fn realm_self_join_payload_binds_realm_id_and_rejects_mismatched_scope() {
     let principal = arkret::project_did_to_core_id(&did).unwrap();
     let device = arkret::DeviceId::new("ak:device:0196419b-0000-7000-8000-000000000007").unwrap();
     let method = arkret::DidUrl::new(format!("{did}#{device}")).unwrap();
-    let actor = ActorId::realm(arkret::RealmActorId::new(realm.clone(), principal));
+    let actor = ActorId::realm(arkret::RealmActorId::new(realm.clone(), principal).unwrap());
     let payload = arkret::MembershipPayload::join_realm(realm.clone(), actor.clone());
     let draft = TypedEventDraft::<event_spec::MemberState>::new(
         ScopeRef::Realm {

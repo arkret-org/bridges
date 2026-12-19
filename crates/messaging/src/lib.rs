@@ -39,24 +39,24 @@ use content::{
     text_content_block,
 };
 use ghost::{
-    GhostProvisionRequestProvider, MessageChannel, bridge_error_class, bridge_error_code,
-    bridge_protocol, bridge_tenant, external_id_object_ref_digest, external_ref_for_delete,
-    external_ref_for_message, portal_location_ref, provision_ghost_actor,
-    require_ghost_provision_provider,
+    MessageChannel, bridge_error_class, bridge_error_code, bridge_protocol, bridge_tenant,
+    external_id_object_ref_digest, external_ref_for_change, external_ref_for_message,
+    portal_location_ref, provision_ghost_actor,
 };
 pub use media::InboundMediaAuthorization;
 use media::{
     HttpInboundMediaFetcher, InboundMediaFetchPolicy, InboundMediaFetcher, InboundMediaReference,
 };
 use runtime::managed_actor_authoring::ManagedActorManagerService;
+pub use runtime::managed_device::{ReactionChange, ReactionEmoji};
 pub use runtime::salvo;
 use serde_json::{Value, json};
 use store::{MessageResolver, MessageStore};
 pub use token::{VendorTokenCheck, fetch_vendor_token};
 pub use types::{
-    AppDeleteOutcome, AppDeleteReason, AppMessageRef, Attachment, DEFAULT_GRAPH_API_VERSION,
-    InboundAppDelete, InboundAppMessage, MessageBridgeCapabilities, OutboundAppMessage,
-    SenderRenderStyle,
+    AppChangeOutcome, AppDeleteReason, AppMessageChange, AppMessageRef, Attachment,
+    DEFAULT_GRAPH_API_VERSION, InboundAppChange, InboundAppMessage, MessageBridgeCapabilities,
+    OutboundAppMessage, SenderRenderStyle,
 };
 use types::{DEFAULT_MEDIA_MIME, DownloadedMedia};
 
@@ -188,7 +188,6 @@ pub struct MessageContext {
     /// (one live vendor token across replicas).
     token_store: Arc<dyn TokenStore>,
     managed_actor_authoring: Arc<ManagedActorManagerService>,
-    ghost_provision_provider: Arc<dyn GhostProvisionRequestProvider>,
     managed_devices: Arc<runtime::managed_device::ManagedDeviceRuntime>,
     pub http: reqwest::Client,
 }
@@ -202,8 +201,6 @@ impl MessageContext {
         let managed_actor_authoring = Arc::new(ManagedActorManagerService::open_deployment(
             inner.edge.clone(),
         )?);
-        let ghost_provision_provider: Arc<dyn GhostProvisionRequestProvider> =
-            managed_actor_authoring.clone();
         let managed_devices = Arc::new(runtime::managed_device::ManagedDeviceRuntime::new(
             inner.edge.clone(),
         )?);
@@ -213,7 +210,6 @@ impl MessageContext {
             replay_guard,
             token_store,
             managed_actor_authoring,
-            ghost_provision_provider,
             managed_devices,
             http,
         })
@@ -576,55 +572,108 @@ impl MessageContext {
         result
     }
 
-    /// Submit an inbound app-side explicit delete/recall as a Arkret message
-    /// redaction. Expiry, retention and bridge-drop signals are not redactions
-    /// and are returned as ignored outcomes without minting protocol events.
-    ///
-    /// Platform adapters construct this only for explicit user/moderator recalls
-    /// that identify the deleting actor. Expiry and retention events are kept out
-    /// of the durable redaction path by [`AppDeleteReason::redaction_reason`].
-    pub async fn submit_app_delete(&self, delete: InboundAppDelete) -> Result<AppDeleteOutcome> {
-        if delete.reason.redaction_reason().is_none() {
-            return Ok(AppDeleteOutcome::Ignored {
-                reason_code: delete.reason.ignored_reason_code(),
-            });
-        }
-        let external_target_event_id = delete.app_message_id.clone();
-        if external_target_event_id.is_empty() {
+    async fn ghost_for_sender(
+        &self,
+        realm: &RealmId,
+        user: &str,
+    ) -> Result<arkret_wire::GhostActorId> {
+        let config = &self.inner.config;
+        let applet = AppletId::new(config.arkret.applet_id.clone())?;
+        let protocol = bridge_protocol(config);
+        let tenant = bridge_tenant(config);
+        let lookup = || {
+            self.store.clone().ghost_actor_for_app_user_async(
+                applet.clone(),
+                realm.clone(),
+                protocol.clone(),
+                tenant.clone(),
+                user.to_owned(),
+            )
+        };
+        let mapping = if let Some(mapping) = lookup().await? {
+            mapping
+        } else {
+            let provisioned = provision_ghost_actor(
+                &self.inner.edge,
+                self.store.clone(),
+                self.managed_actor_authoring.as_ref(),
+                applet.clone(),
+                realm.clone(),
+                arkret_models_applet::GhostExternalTuple {
+                    protocol: protocol.clone(),
+                    instance_id: tenant.clone(),
+                    external_id: user.to_owned(),
+                },
+            )
+            .await?;
+            self.store
+                .clone()
+                .upsert_user_async(
+                    applet.clone(),
+                    realm.clone(),
+                    protocol.clone(),
+                    tenant.clone(),
+                    user.to_owned(),
+                    provisioned.actor_id,
+                    provisioned.creation_ref,
+                    Some(provisioned.display_name),
+                )
+                .await?;
+            lookup()
+                .await?
+                .ok_or_else(|| BridgeError::Database("Ghost mapping was not persisted".into()))?
+        };
+        if &mapping.arkret_actor_id.realm_ghost_id().realm_id != realm {
             return Err(BridgeError::App(
-                "inbound app_message_id is required for delete target lookup".into(),
+                "Ghost mapping belongs to another Realm".into(),
             ));
         }
-        let external_actor_id = delete.app_user.clone();
+        Ok(mapping.arkret_actor_id)
+    }
+
+    /// Serialize all mutations with creates on the same signed channel.
+    pub async fn submit_app_change(&self, change: InboundAppChange) -> Result<AppChangeOutcome> {
+        if let AppMessageChange::Redact(reason) = &change.change {
+            if reason.redaction_reason().is_none() {
+                return Ok(AppChangeOutcome::Ignored {
+                    reason_code: reason.ignored_reason_code(),
+                });
+            }
+        } else if change.source_event_id.as_deref().is_none_or(str::is_empty) {
+            return Err(BridgeError::App("missing external change identity".into()));
+        }
+        let external_target_event_id = change.app_message_id.clone();
+        if external_target_event_id.is_empty() {
+            return Err(BridgeError::App(
+                "inbound app_message_id is required for change target lookup".into(),
+            ));
+        }
+        let external_actor_id = change.app_user.clone();
         arkret_wire::validate_bounded_non_typed_identifier(&external_actor_id, 256)
             .map_err(|reason| BridgeError::App(reason.into()))?;
         let realm = self
             .store
             .clone()
-            .portal_for_channel_async(delete.app_channel.clone())
+            .portal_for_channel_async(change.app_channel.clone())
             .await?
             .map(|row| row.arkret_realm_id)
             .ok_or_else(|| {
                 BridgeError::App(format!(
-                    "channel {} has no realm mapping; cannot forward app delete",
-                    delete.app_channel
+                    "channel {} has no realm mapping; cannot forward app change",
+                    change.app_channel
                 ))
             })?;
-        let message_channel = MessageChannel::configured(&self.inner.config, &delete.app_channel)?;
-        let ghost_provision_provider = self.ghost_provision_provider.clone();
+        let message_channel = MessageChannel::configured(&self.inner.config, &change.app_channel)?;
         self.inner
             .queue
             .run(&message_channel.queue_key("message")?, || {
-                let edge = self.inner.edge.clone();
                 let managed_devices = self.managed_devices.clone();
                 let store = self.store.clone();
-                let config = self.inner.config.clone();
                 let message_channel = message_channel.clone();
                 let external_target_event_id = external_target_event_id.clone();
                 let external_actor_id = external_actor_id.clone();
                 let realm_for_submit = realm.clone();
-                let delete = delete.clone();
-                let ghost_provision_provider = ghost_provision_provider.clone();
+                let change = change.clone();
                 async move {
                     let Some(target_event_id) = store
                         .clone()
@@ -635,93 +684,77 @@ impl MessageContext {
                         )
                         .await?
                     else {
-                        return Ok::<AppDeleteOutcome, BridgeError>(AppDeleteOutcome::Ignored {
-                            reason_code: "app_delete_unmapped_target",
+                        return Ok::<AppChangeOutcome, BridgeError>(AppChangeOutcome::Ignored {
+                            reason_code: "app_change_unmapped_target",
                         });
                     };
-                    let protocol = bridge_protocol(&config);
-                    let tenant = bridge_tenant(&config);
-                    let mapping = match store
-                        .clone()
-                        .ghost_actor_for_app_user_async(
-                            arkret::AppletId::new(config.arkret.applet_id.clone())?,
-                            arkret::RealmId::new(realm_for_submit.clone())?,
-                            protocol.clone(),
-                            tenant.clone(),
-                            external_actor_id.clone(),
-                        )
-                        .await?
-                    {
-                        Some(mapping) => mapping,
-                        None => {
-                            let provider =
-                                require_ghost_provision_provider(Some(&ghost_provision_provider))?;
-                            let provisioned = provision_ghost_actor(
-                                &edge,
-                                store.clone(),
-                                provider,
-                                &config,
-                                &protocol,
-                                &tenant,
-                                &external_actor_id,
-                                Some(&external_actor_id),
-                                &realm_for_submit,
-                            )
-                            .await?;
-                            store
-                                .clone()
-                                .upsert_user_async(
-                                    arkret::AppletId::new(config.arkret.applet_id.clone())?,
-                                    arkret::RealmId::new(realm_for_submit.clone())?,
-                                    protocol.clone(),
-                                    tenant.clone(),
-                                    external_actor_id.clone(),
-                                    provisioned.actor_id,
-                                    provisioned.creation_ref,
-                                    Some(provisioned.display_name),
-                                )
-                                .await?;
-                            store
-                                .clone()
-                                .ghost_actor_for_app_user_async(
-                                    arkret::AppletId::new(config.arkret.applet_id.clone())?,
-                                    arkret::RealmId::new(realm_for_submit.clone())?,
-                                    protocol.clone(),
-                                    tenant.clone(),
-                                    external_actor_id.clone(),
+                    let realm = RealmId::new(realm_for_submit.clone())?;
+                    let ghost = self.ghost_for_sender(&realm, &external_actor_id).await?;
+                    let gateway_actor = managed_devices.gateway_for_realm(&realm).await?;
+                    let scope = arkret::ScopeRef::Realm { realm_id: realm };
+                    let origin = external_ref_for_change(&self.inner.config, &change)?;
+                    let delivery_id = change
+                        .source_event_id
+                        .as_deref()
+                        .unwrap_or(&change.app_message_id);
+                    let target = || {
+                        arkret_wire::EventId::new(target_event_id.clone())
+                            .map(|id| MessageId::from_event_id(&id))
+                    };
+                    let event_id = match change.change {
+                        AppMessageChange::Redact(reason) => {
+                            let payload =
+                                redaction_payload_for_app_delete(&target_event_id, reason)?
+                                    .expect("redaction reason checked before queue submission");
+                            managed_devices
+                                .submit_ghost_redaction(
+                                    &gateway_actor,
+                                    &ghost,
+                                    &scope,
+                                    payload,
+                                    origin,
+                                    delivery_id,
                                 )
                                 .await?
-                                .ok_or_else(|| {
-                                    BridgeError::Database(
-                                        "ghost actor provisioning row was not persisted".into(),
-                                    )
-                                })?
+                        }
+                        AppMessageChange::Revise(body) => {
+                            let payload = arkret::MessageRevisePayload {
+                                message_id: target()?,
+                                content: Some(text_content_block(&body)?),
+                                track_name: None,
+                                encrypted_content: None,
+                                metadata: None,
+                                encrypted_metadata: None,
+                                reason: None,
+                                participant_authority_digest: None,
+                                audience_revision: None,
+                            };
+                            managed_devices
+                                .submit_ghost_revision(
+                                    &gateway_actor,
+                                    &ghost,
+                                    &scope,
+                                    payload,
+                                    origin,
+                                    delivery_id,
+                                )
+                                .await?
+                        }
+                        AppMessageChange::Reaction(reaction) => {
+                            managed_devices
+                                .submit_ghost_reaction(
+                                    &gateway_actor,
+                                    &ghost,
+                                    &scope,
+                                    target()?,
+                                    reaction,
+                                    origin,
+                                    delivery_id,
+                                )
+                                .await?
                         }
                     };
-                    let realm = arkret::RealmId::new(realm_for_submit.clone())?;
-                    if mapping.arkret_actor_id.realm_ghost_id().realm_id != realm {
-                        return Err(BridgeError::App(
-                            "Ghost mapping belongs to another Realm".into(),
-                        ));
-                    }
-                    let gateway_actor = managed_devices.gateway_for_realm(&realm).await?;
-                    let payload =
-                        redaction_payload_for_app_delete(&target_event_id, delete.reason)?
-                            .expect("delete reason was checked before queue submission");
-                    let event_id = managed_devices
-                        .submit_ghost_redaction(
-                            &gateway_actor,
-                            &mapping.arkret_actor_id,
-                            &arkret::ScopeRef::Realm { realm_id: realm },
-                            payload,
-                            external_ref_for_delete(&config, &delete)?,
-                            delete
-                                .source_event_id
-                                .as_deref()
-                                .unwrap_or(&delete.app_message_id),
-                        )
-                        .await?;
-                    Ok(AppDeleteOutcome::Submitted {
+                    Ok(AppChangeOutcome::Submitted {
                         event_id,
                         target_event_id,
                     })
@@ -758,31 +791,23 @@ impl MessageContext {
                     msg.app_channel
                 ))
             })?;
-        let protocol = bridge_protocol(&self.inner.config);
-        let tenant = bridge_tenant(&self.inner.config);
         let external_user_id = msg.app_user.clone();
         arkret_wire::validate_bounded_non_typed_identifier(&external_user_id, 256)
             .map_err(|reason| BridgeError::App(reason.into()))?;
 
         let message_channel = MessageChannel::configured(&self.inner.config, &msg.app_channel)?;
-        let ghost_provision_provider = self.ghost_provision_provider.clone();
         let event_id = self
             .inner
             .queue
             .run(&message_channel.queue_key("message")?, || {
-                let edge = self.inner.edge.clone();
                 let managed_devices = self.managed_devices.clone();
                 let store = self.store.clone();
-                let config = self.inner.config.clone();
-                let external_ref = external_ref_for_message(&config, msg);
+                let external_ref = external_ref_for_message(&self.inner.config, msg);
                 let message_channel = message_channel.clone();
                 let external_event_id = external_event_id.clone();
-                let protocol = protocol.clone();
-                let tenant = tenant.clone();
                 let external_user_id = external_user_id.clone();
                 let realm_for_submit = realm.clone();
                 let realm_for_record = realm.clone();
-                let ghost_provision_provider = ghost_provision_provider.clone();
                 async move {
                     if let Some(existing_event_id) = store
                         .clone()
@@ -796,69 +821,8 @@ impl MessageContext {
                         return Ok::<String, BridgeError>(existing_event_id);
                     }
                     let external_ref = external_ref?;
-                    let mapping = match store
-                        .clone()
-                        .ghost_actor_for_app_user_async(
-                            arkret::AppletId::new(config.arkret.applet_id.clone())?,
-                            arkret::RealmId::new(realm_for_submit.clone())?,
-                            protocol.clone(),
-                            tenant.clone(),
-                            external_user_id.clone(),
-                        )
-                        .await?
-                    {
-                        Some(mapping) => mapping,
-                        None => {
-                            let provider =
-                                require_ghost_provision_provider(Some(&ghost_provision_provider))?;
-                            let provisioned = provision_ghost_actor(
-                                &edge,
-                                store.clone(),
-                                provider,
-                                &config,
-                                &protocol,
-                                &tenant,
-                                &external_user_id,
-                                Some(&external_user_id),
-                                &realm_for_submit,
-                            )
-                            .await?;
-                            store
-                                .clone()
-                                .upsert_user_async(
-                                    arkret::AppletId::new(config.arkret.applet_id.clone())?,
-                                    arkret::RealmId::new(realm_for_submit.clone())?,
-                                    protocol.clone(),
-                                    tenant.clone(),
-                                    external_user_id.clone(),
-                                    provisioned.actor_id,
-                                    provisioned.creation_ref,
-                                    Some(provisioned.display_name),
-                                )
-                                .await?;
-                            store
-                                .clone()
-                                .ghost_actor_for_app_user_async(
-                                    arkret::AppletId::new(config.arkret.applet_id.clone())?,
-                                    arkret::RealmId::new(realm_for_submit.clone())?,
-                                    protocol.clone(),
-                                    tenant.clone(),
-                                    external_user_id.clone(),
-                                )
-                                .await?
-                                .ok_or_else(|| {
-                                    BridgeError::Database(
-                                        "ghost actor provisioning row was not persisted".into(),
-                                    )
-                                })?
-                        }
-                    };
-                    let realm = arkret::RealmId::new(realm_for_submit.clone())?;
-                    if mapping.arkret_actor_id.realm_ghost_id().realm_id != realm {
-                        return Err(BridgeError::App(
-                            "Ghost mapping belongs to another Realm".into(),
-                        ));
-                    }
+                    let realm = RealmId::new(realm_for_submit.clone())?;
+                    let ghost = self.ghost_for_sender(&realm, &external_user_id).await?;
                     let gateway_actor = managed_devices.gateway_for_realm(&realm).await?;
                     // Resolve custody first: first contact must not depend on
                     // a Service identity being able to read native history.
@@ -875,7 +839,7 @@ impl MessageContext {
                             .upload_attachment(
                                 &gateway_actor,
                                 &scope,
-                                &serde_json::to_string(&(&mapping.arkret_actor_id, &external_ref))?,
+                                &serde_json::to_string(&(&ghost, &external_ref))?,
                                 &bytes,
                                 &mime,
                             )
@@ -903,7 +867,7 @@ impl MessageContext {
                     let event_id = managed_devices
                         .submit_ghost_message(
                             &gateway_actor,
-                            &mapping.arkret_actor_id,
+                            &ghost,
                             &scope,
                             payload,
                             external_ref,

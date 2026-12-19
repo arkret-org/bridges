@@ -11,9 +11,9 @@ use std::time::Duration;
 use arkret_bridge_messaging::runtime::cache::TokenCache;
 use arkret_bridge_messaging::runtime::{BridgeError, Result, redact_sensitive_url_values};
 use arkret_bridge_messaging::{
-    AppDeleteReason, AppMessageRef, InboundAppDelete, InboundAppMessage, MessageBridge,
-    MessageContext, OutboundAppMessage, SenderRenderStyle, VendorTokenCheck, fetch_vendor_token,
-    send_json_expect_status, webhook,
+    AppDeleteReason, AppMessageChange, AppMessageRef, InboundAppChange, InboundAppMessage,
+    MessageBridge, MessageContext, OutboundAppMessage, SenderRenderStyle, VendorTokenCheck,
+    fetch_vendor_token, send_json_expect_status, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
@@ -259,7 +259,7 @@ async fn teams_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response
                 return;
             }
         }
-        match state.ctx.submit_app_delete(delete).await {
+        match state.ctx.submit_app_change(delete).await {
             Ok(_) => webhook::ok_json(res, json!({ "ok": true })),
             Err(error) if error.is_retriable() => {
                 state.replay.forget(replay_key).await;
@@ -328,7 +328,7 @@ fn teams_activity_url(
 
 fn teams_inbound_delete(
     body: &Value,
-) -> std::result::Result<Option<InboundAppDelete>, &'static str> {
+) -> std::result::Result<Option<InboundAppChange>, &'static str> {
     if body.get("type").and_then(Value::as_str) != Some("messageDelete") {
         return Ok(None);
     }
@@ -341,12 +341,12 @@ fn teams_inbound_delete(
     let Some(app_user) = webhook::non_empty_string_at(body, "/from/id") else {
         return Err("Teams messageDelete sender id missing");
     };
-    Ok(Some(InboundAppDelete {
+    Ok(Some(InboundAppChange {
         app_channel,
         app_user,
         app_message_id,
         source_event_id: webhook::non_empty_string_at(body, "/id"),
-        reason: AppDeleteReason::AppRecall,
+        change: AppMessageChange::Redact(AppDeleteReason::AppRecall),
     }))
 }
 
@@ -435,7 +435,10 @@ mod tests {
             delete.source_event_id.as_deref(),
             Some("delete-activity-id")
         );
-        assert_eq!(delete.reason, AppDeleteReason::AppRecall);
+        assert_eq!(
+            delete.change,
+            AppMessageChange::Redact(AppDeleteReason::AppRecall)
+        );
     }
 
     #[test]

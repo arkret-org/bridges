@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::store::MessageStore;
-use crate::types::{InboundAppDelete, InboundAppMessage};
+use crate::types::{InboundAppChange, InboundAppMessage};
 use crate::{EXTERNAL_REF_SCHEMA, runtime};
 
 static GHOST_PROVISION_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -123,7 +123,7 @@ pub(crate) struct ProvisionedGhostActor {
 
 /// Local authoring input. The Ghost identity belongs to its Realm and holds no keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GhostProvisionAuthoringRequest {
+struct GhostProvisionAuthoringRequest {
     pub applet_id: AppletId,
     pub service_id: DidCoreId,
     pub realm_id: RealmId,
@@ -131,39 +131,13 @@ pub struct GhostProvisionAuthoringRequest {
     pub display_name: Option<String>,
 }
 
-/// The provider owns preparation of the standing-grant `ak.realm.ghost.create` Event.
-#[async_trait::async_trait]
-pub trait GhostProvisionRequestProvider: Send + Sync {
-    async fn author_request(
-        &self,
-        request: &GhostProvisionAuthoringRequest,
-    ) -> Result<PreparedGhost>;
-}
-
-pub(crate) fn require_ghost_provision_provider(
-    provider: Option<&Arc<dyn GhostProvisionRequestProvider>>,
-) -> Result<&dyn GhostProvisionRequestProvider> {
-    provider.map(AsRef::as_ref).ok_or_else(|| {
-        BridgeError::Config(
-            "Ghost provisioning requires an Applet-managed authoring provider".to_owned(),
-        )
-    })
-}
-
-// Ghost provisioning threads one distinct external-identity field per
-// parameter; bundling them into a struct would let two of them be swapped
-// at a call site without a type error.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn provision_ghost_actor(
     edge: &Arc<runtime::ArkretEdge>,
-    store: std::sync::Arc<MessageStore>,
-    provider: &dyn GhostProvisionRequestProvider,
-    config: &runtime::Config,
-    protocol: &str,
-    tenant: &str,
-    external_user_id: &str,
-    display_name: Option<&str>,
-    realm_id: &str,
+    store: Arc<MessageStore>,
+    manager: &runtime::managed_actor_authoring::ManagedActorManagerService,
+    applet_id: AppletId,
+    realm_id: RealmId,
+    external_ref: GhostExternalTuple,
 ) -> Result<ProvisionedGhostActor> {
     // Provisioning a first-seen external user is a multi-step unit: prepare the
     // request in the durable ledger, author it, then submit. Serialize it so two
@@ -173,11 +147,6 @@ pub(crate) async fn provision_ghost_actor(
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
         .await;
-    let external_ref = GhostExternalTuple {
-        protocol: protocol.to_owned(),
-        instance_id: tenant.to_owned(),
-        external_id: external_user_id.to_owned(),
-    };
     if external_ref.protocol.is_empty()
         || external_ref.instance_id.is_empty()
         || external_ref.external_id.is_empty()
@@ -187,15 +156,15 @@ pub(crate) async fn provision_ghost_actor(
         ));
     }
     let authoring_request = GhostProvisionAuthoringRequest {
-        applet_id: AppletId::new(config.arkret.applet_id.clone())?,
+        applet_id,
         service_id: edge.service_actor_id().clone(),
-        realm_id: RealmId::new(realm_id.to_owned())?,
+        realm_id,
+        display_name: Some(external_ref.external_id.clone()),
         external_ref,
-        display_name: display_name.map(ToOwned::to_owned),
     };
     let idempotency_key = ghost_provision_idempotency_key(
-        &config.arkret.applet_id,
-        realm_id,
+        authoring_request.applet_id.as_str(),
+        authoring_request.realm_id.as_str(),
         &authoring_request.external_ref.protocol,
         &authoring_request.external_ref.instance_id,
         &authoring_request.external_ref.external_id,
@@ -207,7 +176,14 @@ pub(crate) async fn provision_ghost_actor(
     {
         Some(request_json) => request_json,
         None => {
-            let request = provider.author_request(&authoring_request).await?;
+            let request = manager
+                .prepare_ghost(
+                    &authoring_request.applet_id,
+                    &authoring_request.realm_id,
+                    &authoring_request.external_ref,
+                    authoring_request.display_name.clone(),
+                )
+                .await?;
             let _ = validate_authored_ghost_request(&authoring_request, &request)?;
             let request_json = serde_json::to_string(&request).map_err(|error| {
                 BridgeError::App(format!("Ghost provision encode failed: {error}"))
@@ -316,15 +292,15 @@ pub(crate) fn external_ref_for_message(
     )
 }
 
-pub(crate) fn external_ref_for_delete(
+pub(crate) fn external_ref_for_change(
     config: &runtime::Config,
-    delete: &InboundAppDelete,
+    change: &InboundAppChange,
 ) -> Result<ChannelOrigin> {
     ChannelOrigin::new(
         bridge_protocol(config),
         bridge_tenant(config),
-        &delete.app_channel,
-        delete.source_event_id.as_deref(),
+        &change.app_channel,
+        change.source_event_id.as_deref(),
     )
 }
 
@@ -365,24 +341,6 @@ pub(crate) fn portal_location_ref(config: &runtime::Config, app_channel: &str) -
     })
 }
 
-#[async_trait::async_trait]
-impl GhostProvisionRequestProvider
-    for runtime::managed_actor_authoring::ManagedActorManagerService
-{
-    async fn author_request(
-        &self,
-        request: &GhostProvisionAuthoringRequest,
-    ) -> Result<PreparedGhost> {
-        self.prepare_ghost(
-            &request.applet_id,
-            &request.realm_id,
-            &request.external_ref,
-            request.display_name.clone(),
-        )
-        .await
-    }
-}
-
 #[cfg(test)]
 mod provider_tests {
     use super::*;
@@ -404,46 +362,5 @@ mod provider_tests {
             ghost_provision_idempotency_key("a", "r", "p\u{1f}t", "x", "u"),
             ghost_provision_idempotency_key("a", "r", "p", "t\u{1f}x", "u")
         );
-    }
-
-    struct RejectingProvider;
-
-    #[async_trait::async_trait]
-    impl GhostProvisionRequestProvider for RejectingProvider {
-        async fn author_request(
-            &self,
-            _request: &GhostProvisionAuthoringRequest,
-        ) -> Result<PreparedGhost> {
-            Err(BridgeError::Config("fixture provider invoked".to_owned()))
-        }
-    }
-
-    #[test]
-    fn missing_authoring_provider_fails_closed() {
-        assert!(require_ghost_provision_provider(None).is_err());
-    }
-
-    #[tokio::test]
-    async fn installed_authoring_provider_is_the_only_request_source() {
-        let provider: Arc<dyn GhostProvisionRequestProvider> = Arc::new(RejectingProvider);
-        let selected = require_ghost_provision_provider(Some(&provider)).unwrap();
-        let request = GhostProvisionAuthoringRequest {
-            applet_id: AppletId::new("ak:applet:01904100-0000-7000-8000-000000000001".to_owned())
-                .unwrap(),
-            service_id: DidCoreId::new("ak:did_core:webvh:z6mkservice").unwrap(),
-            realm_id: RealmId::new(
-                "ak:realm:AdkQ-RmB1a8zyc52yl9GWAsodQ_EUle1WAVZqbO7pc19".to_owned(),
-            )
-            .unwrap(),
-            external_ref: GhostExternalTuple {
-                protocol: "fixture".to_owned(),
-                instance_id: "tenant-1".to_owned(),
-                external_id: "user-1".to_owned(),
-            },
-            display_name: None,
-        };
-
-        let error = selected.author_request(&request).await.unwrap_err();
-        assert!(error.to_string().contains("fixture provider invoked"));
     }
 }

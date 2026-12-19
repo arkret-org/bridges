@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use arkret_bridge_messaging::runtime::{BridgeError, Result, bridge_retry_delay};
 use arkret_bridge_messaging::{
-    AppMessageRef, ExternalMediaRequest, InboundAppMessage, InboundMediaAuthorization,
-    MessageBridge, MessageContext, OutboundAppMessage, SenderRenderStyle, send_json_expect,
+    AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange, InboundAppMessage,
+    InboundMediaAuthorization, MessageBridge, MessageContext, OutboundAppMessage, ReactionChange,
+    ReactionEmoji, SenderRenderStyle, send_json_expect, webhook,
 };
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
@@ -66,9 +67,15 @@ impl SlackApp {
     /// acked back to Slack. Retriable submit failures deliberately withhold the
     /// ack so Slack redelivers the envelope instead of silently dropping it.
     async fn handle_envelope(&self, ctx: &Arc<MessageContext>, envelope: &Value) -> bool {
-        // Only care about the events_api type whose inner event is a message.
+        if envelope["type"] != "events_api" {
+            return true;
+        }
         let event = envelope.pointer("/payload/event");
         let Some(event) = event else { return true };
+        if let Some(change) = slack_change(&envelope["payload"]) {
+            return webhook::submit_change(ctx, "slack", change).await
+                != webhook::SubmitResponseBody::Retry;
+        }
         let media = slack_media(event);
         if !media.is_empty() {
             let mut accepted = true;
@@ -114,6 +121,56 @@ impl SlackApp {
 /// Slack Web API success flag: top-level `ok == true`.
 fn slack_ok(resp: &Value) -> bool {
     resp.get("ok").and_then(Value::as_bool) == Some(true)
+}
+
+fn slack_change(payload: &Value) -> Option<InboundAppChange> {
+    let event = &payload["event"];
+    let delivery = payload["event_id"].as_str().filter(|id| !id.is_empty())?;
+    let (channel, ts, user, change) = match event["type"].as_str()? {
+        "message" if event["subtype"] == "message_changed" => {
+            let message = &event["message"];
+            let user = message["user"].as_str()?;
+            let text = message["text"].as_str()?;
+            // Ignore link unfurls and metadata refreshes, and never attribute
+            // an edit made by a different principal to the original sender.
+            if message["edited"]["user"].as_str()? != user
+                || message.get("bot_id").is_some()
+                || message.get("subtype").is_some()
+                || message.get("files").is_some()
+                || event["previous_message"]["text"].as_str() == Some(text)
+            {
+                return None;
+            }
+            (
+                event["channel"].as_str()?,
+                message["ts"].as_str()?,
+                user,
+                AppMessageChange::Revise(text.to_owned()),
+            )
+        }
+        kind @ ("reaction_added" | "reaction_removed") if event["item"]["type"] == "message" => {
+            let emoji = ReactionEmoji::shortcode(event["reaction"].as_str()?)?;
+            let reaction = if kind == "reaction_added" {
+                ReactionChange::Add(emoji)
+            } else {
+                ReactionChange::Remove(emoji)
+            };
+            (
+                event["item"]["channel"].as_str()?,
+                event["item"]["ts"].as_str()?,
+                event["user"].as_str()?,
+                AppMessageChange::Reaction(reaction),
+            )
+        }
+        _ => return None,
+    };
+    Some(InboundAppChange {
+        app_channel: channel.to_owned(),
+        app_message_id: ts.to_owned(),
+        app_user: user.to_owned(),
+        source_event_id: Some(delivery.to_owned()),
+        change,
+    })
 }
 
 fn slack_inbound_message(event: &Value) -> Option<InboundAppMessage> {
@@ -346,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn slack_inbound_message_ignores_bot_and_subtype_events() {
+    fn slack_inbound_message_ignores_bot_echo() {
         assert!(
             slack_inbound_message(&json!({
                 "type": "message",
@@ -356,23 +413,33 @@ mod tests {
             }))
             .is_none()
         );
-        assert!(
-            slack_inbound_message(&json!({
-                "type": "message",
-                "subtype": "message_changed",
-                "channel": "C123",
-                "text": "edited"
-            }))
-            .is_none()
-        );
-        assert!(
-            slack_inbound_message(&json!({
-                "type": "reaction_added",
-                "channel": "C123",
-                "text": "ignored"
-            }))
-            .is_none()
-        );
+    }
+
+    #[test]
+    fn slack_changes_keep_source_target_and_acting_user_distinct() {
+        let edit = slack_change(&json!({"event_id":"Ev1","event":{
+            "type":"message","subtype":"message_changed","channel":"C1",
+            "message":{"user":"U1","ts":"10.1","edited":{"user":"U1"},"text":"updated"}
+        }}))
+        .unwrap();
+        assert_eq!(edit.app_message_id, "10.1");
+        assert_eq!(edit.source_event_id.as_deref(), Some("Ev1"));
+        assert_eq!(edit.change, AppMessageChange::Revise("updated".into()));
+
+        let emoji = ReactionEmoji::unicode("👍").unwrap();
+        for (kind, expected) in [
+            ("reaction_added", ReactionChange::Add(emoji)),
+            ("reaction_removed", ReactionChange::Remove(emoji)),
+        ] {
+            let change = slack_change(&json!({"event_id":"Ev2","event":{
+                "type":kind,"user":"U2","item_user":"U1","reaction":"thumbsup",
+                "item":{"type":"message","channel":"C1","ts":"10.1"}
+            }}))
+            .unwrap();
+            assert_eq!(change.app_user, "U2");
+            assert_eq!(change.app_message_id, "10.1");
+            assert_eq!(change.change, AppMessageChange::Reaction(expected));
+        }
     }
 
     #[test]

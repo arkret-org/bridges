@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
-    AppDeleteReason, AppMessageRef, ExternalMediaRequest, InboundAppDelete, InboundAppMessage,
-    InboundMediaAuthorization, MessageBridge, MessageContext, OutboundAppMessage,
-    SenderRenderStyle, webhook,
+    AppDeleteReason, AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange,
+    InboundAppMessage, InboundMediaAuthorization, MessageBridge, MessageContext,
+    OutboundAppMessage, SenderRenderStyle, webhook,
 };
 use async_trait::async_trait;
 use salvo::affix_state;
@@ -168,7 +168,7 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
                     continue;
                 }
             }
-            if let Err(error) = state.ctx.submit_app_delete(delete).await
+            if let Err(error) = state.ctx.submit_app_change(delete).await
                 && error.is_retriable()
             {
                 state.replay.forget(replay_key).await;
@@ -262,7 +262,7 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
     }
 }
 
-fn line_unsend(event: &Value) -> Option<InboundAppDelete> {
+fn line_unsend(event: &Value) -> Option<InboundAppChange> {
     if webhook::str_at(event, "/type") != Some("unsend") {
         return None;
     }
@@ -271,12 +271,12 @@ fn line_unsend(event: &Value) -> Option<InboundAppDelete> {
         &["/source/groupId", "/source/roomId", "/source/userId"],
     )?;
     let user = webhook::non_empty_string_at(event, "/source/userId")?;
-    Some(InboundAppDelete {
+    Some(InboundAppChange {
         app_channel: channel,
         app_user: user,
         app_message_id: webhook::non_empty_string_at(event, "/unsend/messageId")?,
         source_event_id: webhook::non_empty_string_at(event, "/webhookEventId"),
-        reason: AppDeleteReason::AppRecall,
+        change: AppMessageChange::Redact(AppDeleteReason::AppRecall),
     })
 }
 
@@ -354,7 +354,10 @@ mod tests {
         assert_eq!(delete.app_user, "user-1");
         assert_eq!(delete.app_message_id, "message-1");
         assert_eq!(delete.source_event_id.as_deref(), Some("evt-1"));
-        assert_eq!(delete.reason, AppDeleteReason::AppRecall);
+        assert_eq!(
+            delete.change,
+            AppMessageChange::Redact(AppDeleteReason::AppRecall)
+        );
     }
 }
 

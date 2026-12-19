@@ -3,7 +3,8 @@
 use arkret_event_draft::EventSpec;
 use arkret_models_collaboration::events_payloads::{
     MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE, MESSAGE_METADATA_MLS_CONTENT_TYPE,
-    MessageCreatePayload, MessageRedactPayload, StrandCreatePayload,
+    MessageCreatePayload, MessageRedactPayload, MessageRevisePayload,
+    ReactionEncryptedPayloadPlaintext, ReactionPayload, ReactionRemovePayload, StrandCreatePayload,
 };
 use arkret_models_kernel::events_payloads::capability::{
     CapabilityGrantCreateBody, CapabilityGrantPayload,
@@ -16,6 +17,8 @@ use arkret_models_kernel::governance::grant_constraint::{
 use super::*;
 
 mod gateway;
+mod reaction;
+pub use reaction::{ReactionChange, ReactionEmoji};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -544,6 +547,9 @@ impl ManagedDeviceRuntime {
                 saved.event.kind,
                 arkret::EventKind::MessageCreate
                     | arkret::EventKind::MessageRedact
+                    | arkret::EventKind::MessageRevise
+                    | arkret::EventKind::ReactionAdd
+                    | arkret::EventKind::ReactionRemove
                     | arkret::EventKind::StrandCreate
             )
         {
@@ -737,7 +743,7 @@ impl ManagedDeviceRuntime {
         payload: MessageCreatePayload,
         external: E,
     ) -> Result<String> {
-        Self::validate_message(scope, &payload)?;
+        Self::validate_message(scope, payload.content.as_ref())?;
         self.submit_content::<event_spec::MessageCreate, _>(actor, scope, payload, external, None)
             .await
     }
@@ -760,8 +766,8 @@ impl ManagedDeviceRuntime {
         .await
     }
 
-    fn validate_message(scope: &ScopeRef, payload: &MessageCreatePayload) -> Result<()> {
-        if let Some(content) = &payload.content {
+    fn validate_message(scope: &ScopeRef, content: Option<&arkret::ContentBlock>) -> Result<()> {
+        if let Some(content) = content {
             let value = content.to_value()?;
             arkret_models_collaboration::events_payloads::validate_content_block(&value)
                 .map_err(|error| invalid(error.to_string()))?;
@@ -848,10 +854,30 @@ impl ManagedDeviceRuntime {
                     "delivery identity differs from signed external provenance",
                 ));
             }
-            format!(
-                "ghost-content/{}",
-                canonical_sha256(&(actor, &author, scope, K::KIND, &external, delivery_id))?
-            )
+            // One delivery may add or remove several distinct emoji.
+            if matches!(
+                K::KIND,
+                arkret::EventKind::ReactionAdd | arkret::EventKind::ReactionRemove
+            ) {
+                let key = serde_json::to_value(&content)?["key"].clone();
+                format!(
+                    "ghost-reaction/{}",
+                    canonical_sha256(&(
+                        actor,
+                        &author,
+                        scope,
+                        K::KIND,
+                        &external,
+                        delivery_id,
+                        key
+                    ))?
+                )
+            } else {
+                format!(
+                    "ghost-content/{}",
+                    canonical_sha256(&(actor, &author, scope, K::KIND, &external, delivery_id))?
+                )
+            }
         } else {
             format!(
                 "content/{}",
@@ -945,12 +971,20 @@ impl ManagedDeviceRuntime {
                     let payload: MessageCreatePayload = serde_json::from_value(value)?;
                     gateway::gateway_binding(&external_map, payload.strand_id)?
                 }
-                arkret::EventKind::MessageRedact => {
-                    let payload: MessageRedactPayload = serde_json::from_value(value)?;
+                arkret::EventKind::MessageRedact
+                | arkret::EventKind::MessageRevise
+                | arkret::EventKind::ReactionAdd
+                | arkret::EventKind::ReactionRemove => {
+                    let reaction = matches!(
+                        K::KIND,
+                        arkret::EventKind::ReactionAdd | arkret::EventKind::ReactionRemove
+                    );
+                    let field = if reaction { "target_ref" } else { "message_id" };
+                    let message: arkret::MessageId = serde_json::from_value(value[field].clone())?;
                     self.ghost_target_binding(
                         device,
-                        &author,
-                        &payload.message_id.event_id(),
+                        (!reaction).then_some(&author),
+                        &message.event_id(),
                         &external_map,
                     )
                     .await?
@@ -1071,9 +1105,13 @@ impl ManagedDeviceRuntime {
                     &device.actor_id,
                     &endpoint,
                 );
+                let routing = reaction::routing_context(&group, scope, K::KIND, at, &value)?;
                 let mut seal = async |content_type: &str, bytes: &[u8]| -> Result<_> {
                     let path = if content_type == MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE {
                         "/payload/encrypted_content"
+                    } else if matches!(routing, arkret::EventContentRoutingContext::Reaction { .. })
+                    {
+                        "/payload/encrypted_payload"
                     } else if K::KIND == arkret::EventKind::StrandCreate {
                         "/payload/object/encrypted_metadata"
                     } else {
@@ -1128,7 +1166,7 @@ impl ManagedDeviceRuntime {
                         group
                             .local_content_sender_domain()
                             .map_err(|e| invalid(e.to_string()))?,
-                        arkret::EventContentRoutingContext::None,
+                        routing.clone(),
                         material,
                     )?;
                     let encrypted = group
@@ -1138,34 +1176,54 @@ impl ManagedDeviceRuntime {
                         .map_err(|e| invalid(e.to_string()))
                 };
                 value = match K::KIND {
-                    arkret::EventKind::MessageCreate => {
-                        let mut message: MessageCreatePayload = serde_json::from_value(value)?;
-                        if message.encrypted_content.is_some()
-                            || message.encrypted_metadata.is_some()
+                    arkret::EventKind::MessageCreate | arkret::EventKind::MessageRevise => {
+                        if value.get("encrypted_content").is_some()
+                            || value.get("encrypted_metadata").is_some()
                         {
                             return Err(invalid("host must supply plaintext for native MLS"));
                         }
-                        let plaintext = message
-                            .content
-                            .take()
+                        let fields = value
+                            .as_object_mut()
+                            .ok_or_else(|| invalid("invalid message payload"))?;
+                        let plaintext = fields
+                            .remove("content")
                             .ok_or_else(|| invalid("message content missing"))?;
-                        message.encrypted_content = Some(
-                            seal(
-                                MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE,
-                                &canonical_json_bytes(&plaintext)?,
+                        let encrypted = seal(
+                            MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE,
+                            &canonical_json_bytes(&plaintext)?,
+                        )
+                        .await?;
+                        fields.insert("encrypted_content".into(), serde_json::to_value(encrypted)?);
+                        if let Some(metadata) = fields.remove("metadata") {
+                            let encrypted = seal(
+                                MESSAGE_METADATA_MLS_CONTENT_TYPE,
+                                &canonical_json_bytes(&metadata)?,
                             )
-                            .await?,
-                        );
-                        if let Some(metadata) = message.metadata.take() {
-                            message.encrypted_metadata = Some(
-                                seal(
-                                    MESSAGE_METADATA_MLS_CONTENT_TYPE,
-                                    &canonical_json_bytes(&metadata)?,
-                                )
-                                .await?,
+                            .await?;
+                            fields.insert(
+                                "encrypted_metadata".into(),
+                                serde_json::to_value(encrypted)?,
                             );
                         }
-                        serde_json::to_value(message)?
+                        value
+                    }
+                    arkret::EventKind::ReactionAdd | arkret::EventKind::ReactionRemove => {
+                        let arkret::EventContentRoutingContext::Reaction { routing_tag, .. } =
+                            &routing
+                        else {
+                            return Err(invalid("missing reaction routing context"));
+                        };
+                        let plaintext = ReactionEncryptedPayloadPlaintext {
+                            key: serde_json::from_value(value["key"].take())?,
+                            annotation: None,
+                            remove_add_event_ids: None,
+                        };
+                        plaintext.validate_for_event_kind(&K::KIND, routing_tag)?;
+                        value["key"] = serde_json::Value::String(routing_tag.clone());
+                        value["encrypted_payload"] = serde_json::to_value(
+                            seal("application/json", &canonical_json_bytes(&plaintext)?).await?,
+                        )?;
+                        value
                     }
                     arkret::EventKind::StrandCreate => {
                         let mut strand: StrandCreatePayload = serde_json::from_value(value)?;

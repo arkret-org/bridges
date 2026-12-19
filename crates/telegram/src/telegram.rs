@@ -9,12 +9,15 @@ use std::sync::Arc;
 
 use arkret_bridge_messaging::runtime::{BridgeError, Result, redact_sensitive_url_values};
 use arkret_bridge_messaging::{
-    AppMessageRef, ExternalMediaRequest, InboundAppMessage, MessageBridge,
-    MessageBridgeCapabilities, MessageContext, OutboundAppMessage, SenderRenderStyle, webhook,
+    AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange, InboundAppMessage,
+    MessageBridge, MessageBridgeCapabilities, MessageContext, OutboundAppMessage, ReactionChange,
+    ReactionEmoji, SenderRenderStyle, webhook,
 };
 use async_trait::async_trait;
 use teloxide_core::prelude::*;
-use teloxide_core::types::{ChatId, FileId, InputFile, Message, Update, UpdateKind};
+use teloxide_core::types::{
+    AllowedUpdate, ChatId, FileId, InputFile, Message, ReactionType, Update, UpdateKind,
+};
 
 /// Telegram bridge adapter.
 pub struct TelegramApp {
@@ -49,7 +52,11 @@ impl MessageBridge for TelegramApp {
         let mut poll_failures = 0_u8;
 
         loop {
-            let mut request = bot.get_updates().timeout(30);
+            let mut request = bot.get_updates().timeout(30).allowed_updates([
+                AllowedUpdate::Message,
+                AllowedUpdate::EditedMessage,
+                AllowedUpdate::MessageReaction,
+            ]);
             if let Some(offset) = offset {
                 request = request.offset(offset);
             }
@@ -60,10 +67,13 @@ impl MessageBridge for TelegramApp {
                     }
                     for update in updates {
                         let next = next_update_offset(&update)?;
-                        if let UpdateKind::Message(message) = update.kind
-                            && process_message(&bot, &ctx, &token, message).await
-                                == webhook::SubmitResponseBody::Retry
-                        {
+                        let outcome = match update.kind {
+                            UpdateKind::Message(message) => {
+                                process_message(&bot, &ctx, &token, message).await
+                            }
+                            kind => process_change(&ctx, update.id.0, &kind).await,
+                        };
+                        if outcome == webhook::SubmitResponseBody::Retry {
                             poll_failures = poll_failures.saturating_add(1);
                             tokio::time::sleep(poll_retry_delay(poll_failures)).await;
                             break;
@@ -174,6 +184,75 @@ async fn process_message(
     webhook::SubmitResponseBody::Accepted
 }
 
+fn reaction_delta(old: &[ReactionType], new: &[ReactionType]) -> Vec<ReactionChange> {
+    let emoji = |list: &[ReactionType]| {
+        list.iter()
+            .filter_map(|r| ReactionEmoji::unicode(r.emoji()?))
+            .collect::<Vec<_>>()
+    };
+    let old = emoji(old);
+    let new = emoji(new);
+    old.iter()
+        .filter(|e| !new.contains(e))
+        .copied()
+        .map(ReactionChange::Remove)
+        .chain(
+            new.iter()
+                .filter(|e| !old.contains(e))
+                .copied()
+                .map(ReactionChange::Add),
+        )
+        .collect()
+}
+
+async fn process_change(
+    ctx: &MessageContext,
+    update_id: u32,
+    kind: &UpdateKind,
+) -> webhook::SubmitResponseBody {
+    use webhook::SubmitResponseBody::{Accepted, Retry};
+    let (channel, target, user, changes) = match kind {
+        UpdateKind::EditedMessage(message) if message.sender_chat.is_none() => {
+            let Some(user) = message.from.as_ref().filter(|u| !u.is_bot) else {
+                return Accepted;
+            };
+            let Some(body) = message.text() else {
+                return Accepted;
+            };
+            (
+                message.chat.id,
+                message.id,
+                user,
+                vec![AppMessageChange::Revise(body.to_owned())],
+            )
+        }
+        UpdateKind::MessageReaction(reaction) => {
+            let Some(user) = reaction.user().filter(|u| !u.is_bot) else {
+                return Accepted;
+            };
+            let changes = reaction_delta(&reaction.old_reaction, &reaction.new_reaction)
+                .into_iter()
+                .map(AppMessageChange::Reaction)
+                .collect();
+            (reaction.chat.id, reaction.message_id, user, changes)
+        }
+        _ => return Accepted,
+    };
+    for change in changes {
+        let action = InboundAppChange {
+            app_channel: channel.0.to_string(),
+            app_user: user.id.0.to_string(),
+            app_message_id: target.0.to_string(),
+            source_event_id: Some(update_id.to_string()),
+            change,
+        };
+        if webhook::submit_change(ctx, "telegram", action).await == Retry {
+            return Retry;
+        }
+    }
+    Accepted
+}
+
 fn next_update_offset(update: &Update) -> Result<i32> {
     let update_id = i32::try_from(update.id.0).map_err(|_| {
         BridgeError::App("Telegram update id exceeds the Bot API offset range".into())
@@ -271,6 +350,25 @@ fn telegram_file_download_url(token: &str, file_path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_reaction_delta_preserves_unchanged_entries_and_orders_replacement() {
+        let emoji = |s: &str| ReactionType::Emoji {
+            emoji: s.to_owned(),
+        };
+        let delta = reaction_delta(
+            &[emoji("👍"), emoji("🔥")],
+            &[emoji("🔥"), emoji("🎉"), emoji("👀")],
+        );
+        assert_eq!(
+            delta,
+            [
+                ReactionChange::Remove(ReactionEmoji::unicode("👍").unwrap()),
+                ReactionChange::Add(ReactionEmoji::unicode("🎉").unwrap()),
+                ReactionChange::Add(ReactionEmoji::unicode("👀").unwrap()),
+            ]
+        );
+    }
 
     #[test]
     fn telegram_chat_id_parser_accepts_signed_numeric_ids() {
