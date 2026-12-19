@@ -6,14 +6,8 @@ Rust 实现的 **arkret ⇄ 微信(企业微信 / 公众号)** 桥接。基于�
 
 ## 架构
 
-- **入站(微信 → arkret)**:微信经平台后台配置的「接收消息服务器」回调推送消息
-  (plaintext XML),由 `MessageBridge::webhook_router` 暴露的路由接收
-  (含 URL 校验 echostr 与 plaintext `signature` 校验),再经 `webhook::submit` 入站;`run` 为保活循环。
-  加密(安全)模式已实现:配置 `app.encoding_aes_key`(43 字符 EncodingAESKey)即启用
-  `msg_signature` 校验 + AES-256-CBC 解密 + receiveid 绑定;未配置时回退 plaintext 模式;
-  企业微信(`agent_id`)入站强制要求安全模式,缺 `encoding_aes_key` 则启动即 fail closed。
-- **出站(arkret → 微信)**:arkret server 经 applet 端点
-  `POST /_arkret/edge/applet/transactions` 推送事件 → 核心入站队列 → `send_to_app`
+- **入站** 公众号与企业微信都必须配置 43 字符的 `app.encoding_aes_key`。桥接服务先验证回调的 `msg_signature`，再解密消息并核对接收方。企业微信还需设置 `agent_id`。
+- **出站** 受管设备读取消息后调用 `send_to_app`，
   用 `ctx.http` 先用 corp_id/corp_secret(或 app_id/app_secret)换 `access_token`,
   再 POST 企业微信应用消息 / 公众号客服消息接口。
 - **映射**:频道↔realm、消息↔event、用户↔actor 存于 diesel 数据库(默认 sqlite)。
@@ -28,18 +22,10 @@ cargo run -p arkret-bridge-wechat -- --config config.yaml
 
 ## 配置要点
 
-- `arkret.*`:arkret 接入(server_url、service_did、applet_id、access_token、签名种子)。
+- `arkret.*`:arkret 接入(server_url、service_did、applet_id、签名种子)。
 - `app.credential_id` / `app.credential_secret` / `app.agent_id`:企业微信应用凭证;
   公众号场景使用同一组 canonical 配置字段，并省略 `agent_id`。
-- `app.webhook_token`:微信回调 Token,必填;GET/POST 均校验 plaintext `signature`。
-- `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。
-
-## 待完善(TODO)
-
-- 入站回调 webhook 已接入(`webhook_router`,含 echostr 与 plaintext `signature` 校验;
-  加密(安全)模式亦已实现:`msg_signature` 校验 + AES-256-CBC 解密 + receiveid 绑定,企业微信入站强制启用)。
-- `access_token` 经 `TokenCache` 缓存,按 `expires_in` 提前 60s 刷新(不再每次现取)。
-- 出站 URL 与消息体当前按**企业微信应用消息**实现;公众号客服消息需切换
-  `https://api.weixin.qq.com` 基址、`message/custom/send` 路径与不同消息体结构。
+- `app.webhook_token` 和 `app.encoding_aes_key` 必填。公众号 URL 校验使用 `signature`，企业微信使用 `msg_signature` 校验并解密 `echostr`。两种账号的消息回调均需加密并验证 `msg_signature`。
+- `database.url` 可配置 SQLite 或 PostgreSQL，与编译时启用的数据库类型一致。
 
 契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

@@ -157,11 +157,8 @@ async fn imessage_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         webhook::unauthorized(res, "iMessage webhook signature mismatch");
         return;
     }
-    match state
-        .replay
-        .check_and_record(format!("{timestamp}\u{1f}{signature}"))
-        .await
-    {
+    let replay_key = format!("{timestamp}\u{1f}{signature}");
+    match state.replay.check_and_record(replay_key.clone()).await {
         Ok(webhook::ReplayGuardVerdict::Fresh) => {}
         Ok(webhook::ReplayGuardVerdict::Replay) => {
             webhook::unauthorized(res, "iMessage webhook replay");
@@ -201,6 +198,9 @@ async fn imessage_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }
     };
     let outcome = webhook::submit(state.ctx.clone(), "imessage", inbound).await;
+    if outcome == webhook::SubmitResponseBody::Retry {
+        state.replay.forget(replay_key).await;
+    }
     webhook::respond_submit(res, outcome);
 }
 

@@ -46,10 +46,10 @@ pub struct WechatApp {
     /// Callback Token used to verify the `signature` of inbound calls
     /// (`sha1(sort(token, timestamp, nonce))`). Required (fail closed).
     webhook_token: String,
-    /// Optional EncodingAESKey (43-char base64). When set, inbound callbacks run
+    /// Required EncodingAESKey (43-char base64). Inbound callbacks run
     /// in **safe mode**: the body is AES-256-CBC encrypted and authenticated by
     /// `msg_signature = sha1(sort(token, timestamp, nonce, encrypt))`.
-    aes_key: Option<WechatAesKey>,
+    aes_key: WechatAesKey,
     token_cache: TokenCache,
 }
 
@@ -83,21 +83,14 @@ impl WechatApp {
         cred_secret: impl Into<String>,
         agent_id: Option<i64>,
         webhook_token: impl Into<String>,
-        encoding_aes_key: Option<String>,
+        encoding_aes_key: String,
         token_cache: TokenCache,
     ) -> Result<Self> {
-        let aes_key = match encoding_aes_key
-            .map(|k| k.trim().to_owned())
-            .filter(|k| !k.is_empty())
-        {
-            Some(key) => Some(WechatAesKey::from_encoding_key(&key).ok_or_else(|| {
-                BridgeError::Config(
-                    "WeChat encoding_aes_key must be a 43-character base64 EncodingAESKey"
-                        .to_owned(),
-                )
-            })?),
-            None => None,
-        };
+        let aes_key = WechatAesKey::from_encoding_key(&encoding_aes_key).ok_or_else(|| {
+            BridgeError::Config(
+                "WeChat encoding_aes_key must be a 43-character base64 EncodingAESKey".to_owned(),
+            )
+        })?;
         Ok(Self {
             cred_id: cred_id.into(),
             cred_secret: cred_secret.into(),
@@ -215,6 +208,7 @@ impl MessageBridge for WechatApp {
                     ctx,
                     webhook_token,
                     aes_key: self.aes_key.clone(),
+                    work_account: self.agent_id.is_some(),
                     cred_id: self.cred_id.clone(),
                     replay_window,
                 }))
@@ -235,10 +229,8 @@ struct WechatWebhookState {
     ctx: Arc<MessageContext>,
     /// Callback Token for `signature` verification.
     webhook_token: String,
-    /// EncodingAESKey-derived key for safe mode. `None` means plaintext mode, in
-    /// which inbound POST deliveries are rejected (no body-bound signature); only
-    /// the GET handshake echo is served in plaintext mode.
-    aes_key: Option<WechatAesKey>,
+    work_account: bool,
+    aes_key: WechatAesKey,
     /// Configured corp_id / app_id, checked against the receiveid trailer of a
     /// safe-mode decrypted body.
     cred_id: String,
@@ -350,18 +342,6 @@ fn wechat_decrypt_safe_mode(
     String::from_utf8(plain[msg_start..msg_end].to_vec()).ok()
 }
 
-/// Security invariant for inbound POST deliveries: a delivery may only be
-/// accepted when WeChat **safe mode** is configured (an EncodingAESKey is
-/// present), because only `msg_signature` covers the request body. In plaintext
-/// mode (`aes_key == None`) the `signature` query parameter authenticates the
-/// `(token, timestamp, nonce)` triple but NOT the body, so a forged or replayed
-/// body cannot be detected. Returns `true` when the delivery MUST be rejected
-/// (fail closed). The GET subscription handshake is intentionally not gated by
-/// this — it only echoes a challenge and submits nothing into the ingress.
-fn plaintext_delivery_must_be_rejected(aes_key: Option<&WechatAesKey>) -> bool {
-    aes_key.is_none()
-}
-
 /// Build the safe-mode signature input from a request: in safe mode the
 /// authenticating query parameter is `msg_signature` (not `signature`).
 fn wechat_msg_signature_input(req: &Request) -> WechatSignatureInput {
@@ -385,7 +365,7 @@ async fn wechat_verify(req: &mut Request, depot: &mut Depot, res: &mut Response)
     // Safe mode: `echostr` is the encrypted payload, authenticated by
     // `msg_signature = sha1(sort(token, timestamp, nonce, echostr))`. Echo the
     // decrypted plaintext after verifying.
-    if let Some(aes_key) = state.aes_key.as_ref() {
+    if state.work_account {
         let sig_input = wechat_msg_signature_input(req);
         if !wechat_msg_signature_ok(
             &state.webhook_token,
@@ -396,13 +376,14 @@ async fn wechat_verify(req: &mut Request, depot: &mut Depot, res: &mut Response)
             webhook::unauthorized(res, "WeChat msg_signature mismatch");
             return;
         }
-        match wechat_decrypt_safe_mode(aes_key, &state.cred_id, &echostr) {
+        match wechat_decrypt_safe_mode(&state.aes_key, &state.cred_id, &echostr) {
             Some(plain) => webhook::ok_text(res, plain),
             None => webhook::unauthorized(res, "WeChat echostr decryption failed"),
         }
         return;
     }
-    // Plaintext mode: only echo `echostr` after the server-verification signature checks out.
+    // Official Account subscription: only echo `echostr` after the server-verification signature
+    // checks out.
     let signature_input = wechat_signature_input(req);
     if !wechat_signature_ok(&state.webhook_token, &signature_input) {
         webhook::unauthorized(res, "WeChat signature mismatch");
@@ -429,36 +410,6 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         }
     };
 
-    // Per-delivery source verification REQUIRES a platform signature that covers
-    // the POST body. Only WeChat safe mode provides that: the body carries an
-    // `<Encrypt>` element authenticated by
-    // `msg_signature = sha1(sort(token, timestamp, nonce, encrypt))`.
-    //
-    // Plaintext mode (`aes_key == None`) only has `signature`, which covers the
-    // query triple but NOT the body — an attacker with a valid `(timestamp, nonce,
-    // signature)` triple (or a replay inside the window) could swap the XML body
-    // and inject forged messages into the applet ingress. There is no body-bound
-    // platform signature to fall back on, so we fail closed and refuse plaintext
-    // POST deliveries entirely. EncodingAESKey / safe mode is mandatory for
-    // inbound delivery; the GET handshake echo is unaffected.
-    // Fail closed: plaintext mode has no body-bound platform signature, so a
-    // POST delivery cannot be source-verified per delivery. Reject it. See
-    // `plaintext_delivery_must_be_rejected` for the security invariant under test.
-    let Some(aes_key) = state.aes_key.as_ref() else {
-        debug_assert!(plaintext_delivery_must_be_rejected(state.aes_key.as_ref()));
-        tracing::warn!(
-            target: "wechat",
-            "rejecting WeChat webhook delivery: plaintext mode has no body-bound \
-             signature; configure EncodingAESKey (safe mode) to accept inbound messages"
-        );
-        webhook::unauthorized(
-            res,
-            "WeChat plaintext webhook delivery is rejected: EncodingAESKey (safe mode) \
-             is required for body-bound source verification",
-        );
-        return;
-    };
-
     let sig_input = wechat_msg_signature_input(req);
     let envelope = parse_wechat_xml(xml);
     let Some(encrypt) = envelope.encrypt else {
@@ -475,9 +426,10 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         return;
     }
     // Replay-bind the authenticated (timestamp, nonce, msg_signature) triple.
+    let replay_key = wechat_replay_key(&sig_input);
     match state
         .replay_window
-        .check_and_record(wechat_replay_key(&sig_input))
+        .check_and_record(replay_key.clone())
         .await
     {
         Ok(webhook::ReplayGuardVerdict::Fresh) => {}
@@ -490,7 +442,7 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
             return;
         }
     }
-    let inner_xml = match wechat_decrypt_safe_mode(aes_key, &state.cred_id, &encrypt) {
+    let inner_xml = match wechat_decrypt_safe_mode(&state.aes_key, &state.cred_id, &encrypt) {
         Some(plain) => plain,
         None => {
             webhook::unauthorized(res, "WeChat safe-mode decryption failed");
@@ -536,6 +488,9 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         },
     )
     .await;
+    if outcome == webhook::SubmitResponseBody::Retry {
+        state.replay_window.forget(replay_key).await;
+    }
     match outcome {
         // WeChat treats the literal body "success" as acknowledgement.
         webhook::SubmitResponseBody::Accepted => webhook::ok_text(res, "success"),
@@ -696,17 +651,6 @@ mod tests {
             "OTHER",
             WECHAT_TIMESTAMP_WINDOW_SECS
         ));
-    }
-
-    #[test]
-    fn plaintext_delivery_is_rejected_safe_mode_is_accepted() {
-        // BRIDGES-01: plaintext mode (no EncodingAESKey) has no body-bound
-        // signature, so inbound POST deliveries MUST be rejected fail-closed.
-        assert!(plaintext_delivery_must_be_rejected(None));
-        // Safe mode (EncodingAESKey configured) authenticates the body via
-        // `msg_signature` and is accepted.
-        let key = sample_aes_key();
-        assert!(!plaintext_delivery_must_be_rejected(Some(&key)));
     }
 
     #[test]

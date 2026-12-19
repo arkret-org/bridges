@@ -391,9 +391,10 @@ async fn dingtalk_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         webhook::unauthorized(res, "DingTalk body signature mismatch");
         return;
     }
+    let replay_key = format!("{body_timestamp}\u{1f}{body_signature}");
     match state
         .replay_window
-        .check_and_record(format!("{body_timestamp}\u{1f}{body_signature}"))
+        .check_and_record(replay_key.clone())
         .await
     {
         Ok(webhook::ReplayGuardVerdict::Fresh) => {}
@@ -440,6 +441,9 @@ async fn dingtalk_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }
     };
     let outcome = webhook::submit(state.ctx.clone(), "dingtalk", inbound).await;
+    if outcome == webhook::SubmitResponseBody::Retry {
+        state.replay_window.forget(replay_key).await;
+    }
     webhook::respond_submit(res, outcome);
 }
 

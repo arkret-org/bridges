@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arkret_bridge_messaging::runtime::{BridgeError, Result, redact_sensitive_url_values};
 use arkret_bridge_messaging::{
     AppMessageRef, ExternalMediaRequest, InboundAppMessage, MessageBridge,
-    MessageBridgeCapabilities, MessageContext, OutboundAppMessage, SenderRenderStyle,
+    MessageBridgeCapabilities, MessageContext, OutboundAppMessage, SenderRenderStyle, webhook,
 };
 use async_trait::async_trait;
 use teloxide_core::prelude::*;
@@ -55,12 +55,21 @@ impl MessageBridge for TelegramApp {
             }
             match request.await {
                 Ok(updates) => {
-                    poll_failures = 0;
+                    if updates.is_empty() {
+                        poll_failures = 0;
+                    }
                     for update in updates {
-                        offset = Some(next_update_offset(&update)?);
-                        if let UpdateKind::Message(message) = update.kind {
-                            process_message(&bot, &ctx, &token, message).await;
+                        let next = next_update_offset(&update)?;
+                        if let UpdateKind::Message(message) = update.kind
+                            && process_message(&bot, &ctx, &token, message).await
+                                == webhook::SubmitResponseBody::Retry
+                        {
+                            poll_failures = poll_failures.saturating_add(1);
+                            tokio::time::sleep(poll_retry_delay(poll_failures)).await;
+                            break;
                         }
+                        offset = Some(next);
+                        poll_failures = 0;
                     }
                 }
                 Err(error) => {
@@ -120,7 +129,12 @@ impl MessageBridge for TelegramApp {
     }
 }
 
-async fn process_message(bot: &Bot, ctx: &Arc<MessageContext>, token: &str, msg: Message) {
+async fn process_message(
+    bot: &Bot,
+    ctx: &Arc<MessageContext>,
+    token: &str,
+    msg: Message,
+) -> webhook::SubmitResponseBody {
     // Defense-in-depth loop guard, aligning with the other gateway
     // bridges (Discord `author.bot`, Slack `bot_id`, Zulip
     // `sender_email`): skip messages authored by any bot, including
@@ -129,7 +143,7 @@ async fn process_message(bot: &Bot, ctx: &Arc<MessageContext>, token: &str, msg:
     // surface them. The authoritative loop guard remains in the
     // shared layer (`on_native_content`).
     if msg.from.as_ref().map(|user| user.is_bot).unwrap_or(false) {
-        return;
+        return webhook::SubmitResponseBody::Accepted;
     }
     let channel = msg.chat.id.0.to_string();
     let user = msg
@@ -145,18 +159,19 @@ async fn process_message(bot: &Bot, ctx: &Arc<MessageContext>, token: &str, msg:
             app_message_id: msg.id.0.to_string(),
             body: text.to_owned(),
         };
-        if let Err(error) = ctx.submit_app_message(inbound.clone()).await {
-            ctx.report_inbound_failure("telegram", &inbound, &error)
-                .await;
-        }
+        return webhook::submit(ctx.clone(), "telegram", inbound).await;
     }
 
-    if let Some((file_id, filename, mime)) = telegram_media(&msg) {
-        let _ = forward_media(
+    if let Some((file_id, filename, mime)) = telegram_media(&msg)
+        && let Err(error) = forward_media(
             bot, ctx, token, &channel, &user, &msg, file_id, filename, mime,
         )
-        .await;
+        .await
+        && error.is_retriable()
+    {
+        return webhook::SubmitResponseBody::Retry;
     }
+    webhook::SubmitResponseBody::Accepted
 }
 
 fn next_update_offset(update: &Update) -> Result<i32> {

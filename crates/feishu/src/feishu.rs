@@ -277,11 +277,8 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
     // Replay guard: a validly signed delivery is accepted at most once inside the
     // freshness window. Keyed on the signature (which covers timestamp+nonce+body)
     // so two distinct deliveries are never conflated.
-    match state
-        .replay
-        .check_and_record(format!("{timestamp}:{nonce}:{signature}"))
-        .await
-    {
+    let replay_key = format!("{timestamp}:{nonce}:{signature}");
+    match state.replay.check_and_record(replay_key.clone()).await {
         Ok(webhook::ReplayGuardVerdict::Fresh) => {}
         Ok(webhook::ReplayGuardVerdict::Replay) => {
             webhook::unauthorized(res, "Feishu delivery replayed");
@@ -360,6 +357,9 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         },
     )
     .await;
+    if outcome == webhook::SubmitResponseBody::Retry {
+        state.replay.forget(replay_key).await;
+    }
     webhook::respond_submit(res, outcome);
 }
 
