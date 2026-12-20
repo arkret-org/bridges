@@ -532,15 +532,8 @@ impl ManagedDeviceRuntime {
         key.verifying_key()
             .verify_strict(&pbytes, &signature)
             .map_err(|e| invalid(e.to_string()))?;
-        arkret::signatures::verify_ed25519_detached_jws_proof_with_digest_suite(
-            record
-                .authorization
-                .producer_proof
-                .as_ref()
-                .ok_or_else(|| invalid("managed Device authorizer proof is absent"))?,
-            &arkret::signatures::EventProofBuilder::new()
-                .envelope_bytes(record.authorization.event())?,
-            &record.authorization.actor_id,
+        arkret::signatures::verify_event_producer_proof(
+            record.authorization.event(),
             &record.controller_public_key,
             crate::PRODUCER_DIGEST_SUITE,
         )

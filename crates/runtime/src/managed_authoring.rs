@@ -550,8 +550,7 @@ pub(crate) fn verify_creation_service(
             "creation Service signer differs from frozen custody",
         ));
     }
-    let bytes = canonical_json_bytes(&event.digest_payload()?)?;
-    arkret::signatures::verify_ed25519_detached_jws_proof(proof, &bytes, &event.actor_id, key)
+    arkret::signatures::verify_event_producer_proof(event, key, crate::PRODUCER_DIGEST_SUITE)
         .map_err(invalid)
 }
 
