@@ -13,6 +13,7 @@ use arkret::{
 use super::*;
 
 const CAS_ATTEMPTS: usize = 8;
+const MAX_RECIPIENT_PAGES: usize = 16;
 const MAX_ROSTER_PAGES: usize = 4096;
 
 /// Keep only the public, verified routing material from Device construction.
@@ -224,49 +225,47 @@ fn page_digest(page: &DeviceMessagesGetResponseBody) -> Result<String> {
     Ok(canonical_sha256(page)?)
 }
 
+impl ScopeInbox {
+    fn require_checkpoint(&self, expected: &str) -> Result<()> {
+        if self.page.as_ref().map(page_digest).transpose()?.as_deref() != Some(expected) {
+            return Err(invalid("durable recipient page changed on another branch"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn recipient_checkpoint_requires_the_exact_page_even_at_the_same_cursor() {
+    let page = DeviceMessagesGetResponseBody {
+        deliveries: Vec::new(),
+        acknowledgement_token: Some("original".to_owned()),
+        next_cursor: None,
+        has_more: false,
+        lost: None,
+    };
+    let digest = page_digest(&page).unwrap();
+    let mut inbox = ScopeInbox::default();
+    assert!(inbox.require_checkpoint(&digest).is_err());
+    inbox.page = Some(page);
+    inbox.require_checkpoint(&digest).unwrap();
+    inbox.page.as_mut().unwrap().acknowledgement_token = Some("parallel".to_owned());
+    assert!(inbox.require_checkpoint(&digest).is_err());
+}
+
 fn check_page(page: &DeviceMessagesGetResponseBody, device: &ManagedDevice) -> Result<()> {
+    page.validate()?;
     page.validate_realm_device_recipient(
         &device.actor_id,
         &device.device_id,
         &device.effective_scope,
     )?;
-    if page.deliveries.len() > 100
-        || page.lost == Some(true)
-        || (!page.deliveries.is_empty()
-            && page
-                .acknowledgement_token
-                .as_ref()
-                .is_none_or(|token| token.is_empty()))
-        || (page.has_more
-            && page
-                .next_cursor
-                .as_ref()
-                .is_none_or(|cursor| cursor.is_empty()))
-    {
+    if page.deliveries.len() > 100 || page.lost == Some(true) {
         return Err(invalid(
-            "recipient queue page is incomplete or has lost items",
+            "recipient queue page is oversized or has lost items",
         ));
     }
-    let mut welcomes = BTreeSet::new();
-    for delivery in &page.deliveries {
-        if let RecipientDelivery::MlsWelcome { mls_welcome } = delivery {
-            garth::mls::admit_welcome(
-                mls_welcome,
-                &garth::LocalMlsEndpoint::device(
-                    mls_welcome.effective_scope.clone(),
-                    device.actor_id.clone(),
-                    device.device_id.clone(),
-                ),
-                &mls_welcome.commit_event_ref,
-            )
-            .map_err(|error| invalid(error.to_string()))?;
-            if mls_welcome.effective_scope != device.effective_scope
-                || !welcomes.insert(mls_welcome.welcome_id.clone())
-            {
-                return Err(invalid("recipient queue repeats a Welcome or mixes scopes"));
-            }
-        }
-    }
+    // The per-item install compares the complete original in custody. A
+    // repeated id alone cannot distinguish a redelivery from a conflict.
     Ok(())
 }
 
@@ -632,135 +631,147 @@ impl ManagedDeviceRuntime {
                 "consume transport does not match current Realm authority",
             ));
         }
+        let mut failure = None;
         for (id, welcome) in pending {
-            use arkret::identity::RealmAuthorityKeyDirectory;
-            let request = welcome.consume.clone();
-            let claim = &welcome.claim.claim_attestation;
-            if !route.fresh()
-                || request.welcome_digest != welcome.delivery.durable_receipt_digest()?
-                || request.claim_id != welcome.delivery.keypackage_claim_ref
-                || request.claim_id != claim.claim_id
-                || request.claim_request_id != claim.claim_request_id
-                || request.recipient_id != claim.issuer_station_id
-                || request.keypackage_ref != claim.keypackage_ref
-                || request.effective_scope != claim.intended_scope
-                || claim.authorization_event_ref != device.authorization_event_id
-                || !route.authority.authorizes_issuer_at(
-                    &claim.issuer_station_id,
-                    claim.claim_authority_ref.as_ref(),
-                    claim.claimed_at,
-                )
+            if let Err(error) = self
+                .consume_durable_welcome(device, route, &id, welcome)
+                .await
             {
-                return Err(invalid(
-                    "consume original is outside its frozen claim or current lease",
-                ));
+                failure.get_or_insert(error);
             }
-            let RecipientMlsDurableSigner::RealmDevice {
-                recipient_actor_id,
-                recipient_device_id,
-                device_verification_method,
-            } = &request.recipient
-            else {
-                return Err(invalid("managed consume requires a Realm Device"));
-            };
-            if recipient_actor_id != &device.actor_id
-                || recipient_device_id != &device.device_id
-                || device_verification_method.as_str() != device.signer().verification_method()
-                || request.effective_scope != device.effective_scope
-                || request.welcome_ref.as_str() != id
-            {
-                return Err(invalid(
-                    "durable consume belongs to a different Device or Welcome",
-                ));
-            }
-            arkret_signatures::keypackages::verify_keypackage_signing_input(
-                device.signer().verifying_key().as_bytes(),
-                device_verification_method.as_str(),
-                &request.canonical_signing_bytes().map_err(invalid)?,
-                &request.signature,
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn consume_durable_welcome(
+        &self,
+        device: &ManagedDevice,
+        route: &ConsumeRoute,
+        id: &str,
+        welcome: &DurableWelcome,
+    ) -> Result<()> {
+        use arkret::identity::RealmAuthorityKeyDirectory;
+        let request = welcome.consume.clone();
+        let claim = &welcome.claim.claim_attestation;
+        if !route.fresh()
+            || request.welcome_digest != welcome.delivery.durable_receipt_digest()?
+            || request.claim_id != welcome.delivery.keypackage_claim_ref
+            || request.claim_id != claim.claim_id
+            || request.claim_request_id != claim.claim_request_id
+            || request.recipient_id != claim.issuer_station_id
+            || request.keypackage_ref != claim.keypackage_ref
+            || request.effective_scope != claim.intended_scope
+            || claim.authorization_event_ref != device.authorization_event_id
+            || !route.authority.authorizes_issuer_at(
+                &claim.issuer_station_id,
+                claim.claim_authority_ref.as_ref(),
+                claim.claimed_at,
+            )
+        {
+            return Err(invalid(
+                "consume original is outside its frozen claim or current lease",
+            ));
+        }
+        let RecipientMlsDurableSigner::RealmDevice {
+            recipient_actor_id,
+            recipient_device_id,
+            device_verification_method,
+        } = &request.recipient
+        else {
+            return Err(invalid("managed consume requires a Realm Device"));
+        };
+        if recipient_actor_id != &device.actor_id
+            || recipient_device_id != &device.device_id
+            || device_verification_method.as_str() != device.signer().verification_method()
+            || request.effective_scope != device.effective_scope
+            || request.welcome_ref.as_str() != id
+        {
+            return Err(invalid(
+                "durable consume belongs to a different Device or Welcome",
+            ));
+        }
+        arkret_signatures::keypackages::verify_keypackage_signing_input(
+            device.signer().verifying_key().as_bytes(),
+            device_verification_method.as_str(),
+            &request.canonical_signing_bytes().map_err(invalid)?,
+            &request.signature,
+        )
+        .map_err(invalid)?;
+        let outcome = device.client().keypackages_consume(&request).await?;
+        let receipt = outcome
+            .consume_receipt
+            .reconstruct(request.clone())
+            .map_err(invalid)?;
+        let method = &outcome.consume_signing_key.verification_method;
+        let issuer_did = arkret::verification_method_did(method.as_str()).map_err(invalid)?;
+        let issuer = arkret::project_did_to_core_id(&issuer_did)?;
+        if !route.fresh()
+            || method.as_str() != receipt.signature.kid.as_str()
+            || !route
+                .authority
+                .authorizes_issuer_at(&issuer, None, receipt.consumed_at)
+        {
+            return Err(invalid(
+                "consume method is outside the accepted Realm tenure",
+            ));
+        }
+        let known = if issuer == *route.authority.current_service_id() {
+            let document = arkret::identity::authenticated_service_document_at(
+                &route.resolution,
+                &issuer,
+                receipt.consumed_at,
             )
             .map_err(invalid)?;
-            let outcome = device.client().keypackages_consume(&request).await?;
-            let receipt = outcome
-                .consume_receipt
-                .reconstruct(request.clone())
-                .map_err(invalid)?;
-            let method = &outcome.consume_signing_key.verification_method;
-            let issuer_did = arkret::verification_method_did(method.as_str()).map_err(invalid)?;
-            let issuer = arkret::project_did_to_core_id(&issuer_did)?;
-            if !route.fresh()
-                || method.as_str() != receipt.signature.kid.as_str()
-                || !route
-                    .authority
-                    .authorizes_issuer_at(&issuer, None, receipt.consumed_at)
-            {
-                return Err(invalid(
-                    "consume method is outside the accepted Realm tenure",
-                ));
-            }
-            let known = if issuer == *route.authority.current_service_id() {
-                let document = arkret::identity::authenticated_service_document_at(
-                    &route.resolution,
-                    &issuer,
-                    receipt.consumed_at,
-                )
-                .map_err(invalid)?;
-                arkret::identity::validate_verification_method_relationship(
-                    &document,
-                    method,
-                    &document.id,
-                    arkret::identity::DidVerificationRelationship::AssertionMethod,
-                )
-                .map_err(invalid)?;
-                Some(
-                    arkret::identity::public_key_material_from_document(&document, method)
-                        .map_err(invalid)?,
-                )
-            } else {
-                route.keys.public_key_at(method, receipt.consumed_at)
-            };
-            let key = consume_public_key(
-                outcome.consume_signing_key.public_key_base64url.as_str(),
-                known,
-            )?;
-            arkret_signatures::keypackages::verify_keypackage_signing_input(
-                &key,
-                method.as_str(),
-                &receipt.canonical_signing_bytes().map_err(invalid)?,
-                &receipt.signature,
+            arkret::identity::validate_verification_method_relationship(
+                &document,
+                method,
+                &document.id,
+                arkret::identity::DidVerificationRelationship::AssertionMethod,
             )
             .map_err(invalid)?;
-            for attempt in 0..CAS_ATTEMPTS {
-                let (key, previous, mut record) = self.accepted_device_record(device).await?;
-                let state = inbox_mut(&mut record, device)?;
-                let welcome = state
-                    .welcomes
-                    .get_mut(&id)
-                    .ok_or_else(|| invalid("durable Welcome disappeared"))?;
-                if canonical_json_bytes(&welcome.consume)? != canonical_json_bytes(&request)? {
-                    return Err(invalid("durable consume original changed"));
+            Some(
+                arkret::identity::public_key_material_from_document(&document, method)
+                    .map_err(invalid)?,
+            )
+        } else {
+            route.keys.public_key_at(method, receipt.consumed_at)
+        };
+        let key = consume_public_key(
+            outcome.consume_signing_key.public_key_base64url.as_str(),
+            known,
+        )?;
+        arkret_signatures::keypackages::verify_keypackage_signing_input(
+            &key,
+            method.as_str(),
+            &receipt.canonical_signing_bytes().map_err(invalid)?,
+            &receipt.signature,
+        )
+        .map_err(invalid)?;
+        for attempt in 0..CAS_ATTEMPTS {
+            let (key, previous, mut record) = self.accepted_device_record(device).await?;
+            let state = inbox_mut(&mut record, device)?;
+            let welcome = state
+                .welcomes
+                .get_mut(id)
+                .ok_or_else(|| invalid("durable Welcome disappeared"))?;
+            if canonical_json_bytes(&welcome.consume)? != canonical_json_bytes(&request)? {
+                return Err(invalid("durable consume original changed"));
+            }
+            if let Some(winner) = &welcome.outcome {
+                if canonical_json_bytes(winner)? != canonical_json_bytes(&outcome)? {
+                    return Err(invalid("consume terminal receipt changed"));
                 }
-                if let Some(winner) = &welcome.outcome {
-                    if canonical_json_bytes(winner)? != canonical_json_bytes(&outcome)? {
-                        return Err(invalid("consume terminal receipt changed"));
-                    }
-                    break;
-                }
-                let claim = welcome.claim.clone();
-                welcome.outcome = Some(outcome.clone());
-                super::mls::mark_welcome_package(
-                    &mut record,
-                    &device.effective_scope,
-                    &claim,
-                    true,
-                )?;
-                let next = self.store.seal(&key, &record)?;
-                if self.cas(&key, Some(previous), next).await? {
-                    break;
-                }
-                if attempt + 1 == CAS_ATTEMPTS {
-                    return Err(invalid("consume outcome contended; retry original command"));
-                }
+                break;
+            }
+            let claim = welcome.claim.clone();
+            welcome.outcome = Some(outcome.clone());
+            super::mls::mark_welcome_package(&mut record, &device.effective_scope, &claim, true)?;
+            let next = self.store.seal(&key, &record)?;
+            if self.cas(&key, Some(previous), next).await? {
+                break;
+            }
+            if attempt + 1 == CAS_ATTEMPTS {
+                return Err(invalid("consume outcome contended; retry original command"));
             }
         }
         Ok(())
@@ -772,28 +783,125 @@ impl ManagedDeviceRuntime {
         reader: &ManagedDeviceReader,
     ) -> Result<ManagedQueueProgress> {
         reader.check_device(device)?;
-        self.drain_durable_welcome_consumes(device).await?;
-        let page = self.durable_recipient_page(device, reader).await?;
-        let mut progress = ManagedQueueProgress {
-            has_more: page.has_more,
-            ..Default::default()
-        };
-        for item in &page.deliveries {
-            match item {
-                RecipientDelivery::MlsWelcome { mls_welcome } => {
-                    self.install_received_welcome(device, reader, mls_welcome)
-                        .await?;
-                    progress.durable_welcomes += 1;
+        // Installation commits the original and signed pending consume together.
+        // ACK and consume can then fail or retry independently.
+        let delivery = self.receive_welcome_window(device, reader).await;
+        let consume = self.drain_durable_welcome_consumes(device).await;
+        let progress = delivery?;
+        consume?;
+        Ok(progress)
+    }
+
+    async fn receive_welcome_window(
+        &self,
+        device: &ManagedDevice,
+        reader: &ManagedDeviceReader,
+    ) -> Result<ManagedQueueProgress> {
+        let mut page = self.durable_recipient_page(device, reader).await?;
+        let mut progress = ManagedQueueProgress::default();
+        let mut window = garth::device_delivery::DurableWindow::default();
+        let mut failure = None;
+        let mut checkpoint = page_digest(&page)?;
+        for index in 0..MAX_RECIPIENT_PAGES {
+            reader.check_device(device)?;
+            let after = window.next_cursor().map(str::to_owned);
+            let mut durable = true;
+            progress.has_more = page.has_more;
+            for item in &page.deliveries {
+                let result = match item {
+                    RecipientDelivery::MlsWelcome { mls_welcome } => {
+                        self.install_received_welcome(device, reader, mls_welcome)
+                            .await
+                    }
+                    RecipientDelivery::DeviceMessage { .. } => {
+                        Err(invalid("Realm Device queue cannot process DeviceMessage"))
+                    }
+                };
+                match result {
+                    Ok(()) => progress.durable_welcomes += 1,
+                    Err(error) => {
+                        durable = false;
+                        failure.get_or_insert(error);
+                    }
                 }
-                RecipientDelivery::DeviceMessage { .. } => {
-                    return Err(invalid("Realm Device queue cannot process DeviceMessage"));
+            }
+            // Continue scanning after an item failure, but never enlarge the
+            // durable prefix across a hole. Each later Welcome has its own CAS.
+            let recorded = if durable {
+                window.record(after.as_deref(), &page)
+            } else {
+                window.defer(after.as_deref(), &page)
+            };
+            if let Err(error) = recorded {
+                failure.get_or_insert_with(|| invalid(error.to_string()));
+                break;
+            }
+            if !window.deferred() && index > 0 && !page.deliveries.is_empty() {
+                match self
+                    .advance_recipient_checkpoint(device, reader, &checkpoint, &page)
+                    .await
+                {
+                    Ok(digest) => checkpoint = digest,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            if window.complete() || index + 1 == MAX_RECIPIENT_PAGES {
+                break;
+            }
+            let fetched = async {
+                reader.check_device(device)?;
+                let response = reader
+                    .client()
+                    .receive_device_messages(window.next_cursor(), Some(100))
+                    .await?;
+                let page = response.value()?.clone();
+                check_page(&page, device)?;
+                Ok(page)
+            }
+            .await;
+            match fetched {
+                Ok(next) => page = next,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    break;
                 }
             }
         }
-        self.drain_durable_welcome_consumes(device).await?;
-        progress.acknowledged = self.complete_durable_recipient_page(device).await?
-            && page.acknowledgement_token.is_some();
+        if window.token().is_some() || failure.is_none() {
+            progress.acknowledged = self
+                .finish_recipient_checkpoint(device, Some((reader, &checkpoint)))
+                .await?
+                && window.token().is_some();
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
         Ok(progress)
+    }
+
+    async fn advance_recipient_checkpoint(
+        &self,
+        device: &ManagedDevice,
+        reader: &ManagedDeviceReader,
+        expected: &str,
+        page: &DeviceMessagesGetResponseBody,
+    ) -> Result<String> {
+        let digest = page_digest(page)?;
+        for _ in 0..CAS_ATTEMPTS {
+            let (key, previous, mut record) = self.accepted_device_record(device).await?;
+            let state = inbox_mut(&mut record, device)?;
+            state.require_checkpoint(expected)?;
+            state.page = Some(page.clone());
+            let next = self.store.seal(&key, &record)?;
+            reader.check_device(device)?;
+            if self.cas(&key, Some(previous), next).await? {
+                return Ok(digest);
+            }
+        }
+        Err(invalid("recipient prefix persistence contended"))
     }
 }
 
@@ -897,9 +1005,24 @@ impl ManagedDeviceRuntime {
 }
 
 impl ManagedDeviceRuntime {
+    pub(super) async fn settle_recipient_work(&self, device: &ManagedDevice) -> Result<()> {
+        let delivery = self.complete_durable_recipient_page(device).await;
+        let consume = self.drain_durable_welcome_consumes(device).await;
+        delivery?;
+        consume
+    }
+
     /// Complete only an already stored page whose every item was made durable.
     /// This cleanup path never performs a queue list or reads new key material.
     pub async fn complete_durable_recipient_page(&self, device: &ManagedDevice) -> Result<bool> {
+        self.finish_recipient_checkpoint(device, None).await
+    }
+
+    async fn finish_recipient_checkpoint(
+        &self,
+        device: &ManagedDevice,
+        active: Option<(&ManagedDeviceReader, &str)>,
+    ) -> Result<bool> {
         let (_, _, record) = self.accepted_device_record(device).await?;
         let Some(state) = inbox(&record, device)? else {
             return Ok(false);
@@ -921,35 +1044,47 @@ impl ManagedDeviceRuntime {
                     "durable recipient page differs from its completed Welcome",
                 ));
             }
-            if welcome.outcome.is_none() {
-                return Ok(false);
+        }
+        let digest = page_digest(&page)?;
+        if let Some((reader, expected)) = active {
+            reader.check_device(device)?;
+            if digest != expected {
+                return Err(invalid("recipient prefix changed before acknowledgement"));
             }
         }
-        if let Some(token) = &page.acknowledgement_token {
-            device
+        let mut acknowledged = false;
+        if !page.deliveries.is_empty()
+            && let Some(token) = &page.acknowledgement_token
+        {
+            match device
                 .client()
                 .ack_device_messages(&DeviceMessagesAcknowledgementRequestBody {
                     acknowledgement_token: token.clone(),
                 })
-                .await?;
+                .await
+            {
+                Ok(_) => acknowledged = true,
+                // Retire only the rejected token. The next scan rereads the
+                // queue head and compares originals against durable custody.
+                Err(error)
+                    if error.reason_code() == Some(arkret_wire::ReasonCode::InvalidAckToken) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
-        let digest = page_digest(&page)?;
         for _ in 0..CAS_ATTEMPTS {
             let (key, previous, mut record) = self.accepted_device_record(device).await?;
             let state = inbox_mut(&mut record, device)?;
-            let Some(actual) = &state.page else {
-                return Ok(true);
-            };
-            if page_digest(actual)? != digest {
-                return Err(invalid("recipient page changed before cursor checkpoint"));
+            if state.page.is_none() {
+                return Ok(acknowledged);
             }
-            if let Some(cursor) = &page.next_cursor {
-                state.cursor = Some(cursor.clone());
-            }
+            state.require_checkpoint(&digest)?;
+            // The acknowledged positions have been pruned. A new scan must
+            // not resume a cumulative chain left by an earlier reader.
+            state.cursor = None;
             state.page = None;
             let next = self.store.seal(&key, &record)?;
             if self.cas(&key, Some(previous), next).await? {
-                return Ok(true);
+                return Ok(acknowledged);
             }
         }
         Err(invalid(

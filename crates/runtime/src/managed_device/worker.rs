@@ -217,9 +217,7 @@ impl ManagedDeviceWorkers {
 }
 
 async fn cleanup(runtime: &ManagedDeviceRuntime, device: &ManagedDevice) -> Result<()> {
-    runtime.drain_durable_welcome_consumes(device).await?;
-    runtime.complete_durable_recipient_page(device).await?;
-    Ok(())
+    runtime.settle_recipient_work(device).await
 }
 
 struct WorkerLimits {

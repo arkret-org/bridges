@@ -616,8 +616,7 @@ impl ManagedDeviceRuntime {
         let Some(terminal) = terminal else {
             return Ok(false);
         };
-        self.drain_durable_welcome_consumes(device).await?;
-        self.complete_durable_recipient_page(device).await?;
+        self.settle_recipient_work(device).await?;
         if self.has_pending_recipient_work(device).await? {
             return Ok(false);
         }
