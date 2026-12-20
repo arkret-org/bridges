@@ -30,7 +30,7 @@ managed-authoring = [ "dep:tempfile", "dep:tokio-util", "tokio/fs", "dep:arkret-
 db       = ["dep:diesel", "dep:diesel_migrations", "dep:horme", "dep:diesel-async", "dep:deadpool"]
 sqlite   = ["db", "diesel/sqlite", "horme/sqlite", "dep:libsqlite3-sys"]
 postgres = ["arkret-canonical/postgres", "db", "diesel/postgres", "horme/postgres"]
-web      = ["arkret/server", "dep:metrics", "dep:metrics-exporter-prometheus", "dep:salvo"]
+web      = ["arkret/server-salvo", "dep:metrics", "dep:metrics-exporter-prometheus", "dep:salvo"]
 runtime  = ["db", "web", "dep:arkret-egress-reqwest"]
 
 [dependencies]

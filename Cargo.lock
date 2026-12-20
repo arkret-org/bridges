@@ -365,10 +365,14 @@ dependencies = [
 name = "arkret-bridge-manager-archive"
 version = "0.3.0"
 dependencies = [
- "arkret",
+ "arkret-canonical",
+ "arkret-crypto",
+ "arkret-identity",
+ "arkret-keystore",
  "arkret-models-applet",
  "arkret-models-crypto",
  "arkret-signatures",
+ "arkret-wire",
  "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -838,7 +842,6 @@ dependencies = [
  "arkret-models-crypto",
  "arkret-models-identity",
  "arkret-models-kernel",
- "arkret-schema",
  "arkret-wire",
  "hmac 0.13.0",
  "jiff",
@@ -905,7 +908,6 @@ dependencies = [
  "arkret-identifiers",
  "arkret-models-crypto",
  "arkret-models-identity",
- "arkret-schema",
  "arkret-wire",
  "jiff",
  "regex",
@@ -926,7 +928,6 @@ dependencies = [
  "arkret-event-draft",
  "arkret-identifiers",
  "arkret-models-kernel",
- "arkret-schema",
  "arkret-wire",
  "jiff",
  "serde",
@@ -976,8 +977,11 @@ dependencies = [
  "arkret-models-discovery",
  "arkret-signatures",
  "arkret-wire",
+ "getrandom 0.4.3",
+ "salvo_core",
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]

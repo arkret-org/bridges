@@ -6,8 +6,9 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use arkret::identity::RealmAuthorityKeyDirectory;
-use arkret::{CommittedEventRef, KeyBytes, RealmActorId};
+use arkret_identity::RealmAuthorityKeyDirectory;
+use arkret_keystore::KeyBytes;
+use arkret_wire::{CommittedEventRef, RealmActorId};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
@@ -140,12 +141,12 @@ impl ManagerArchiveVault {
 
     pub fn bind_manager(
         &self,
-        applet: &arkret::AppletId,
-        service: &arkret::DidCoreId,
+        applet: &arkret_wire::AppletId,
+        service: &arkret_wire::DidCoreId,
     ) -> Result<()> {
         let key = "manager-archive/v1/deployment-owner";
         let expected =
-            arkret::canonical::canonical_json_bytes(&(applet, service)).map_err(invalid)?;
+            arkret_canonical::canonical_json_bytes(&(applet, service)).map_err(invalid)?;
         self.compare_exchange_record(key, None, &expected)?;
         let owner = self
             .read_record(key)?
@@ -161,7 +162,7 @@ impl ManagerArchiveVault {
     fn key(actor: &RealmActorId, kind: &str, identity: &impl serde::Serialize) -> Result<String> {
         Ok(format!(
             "manager-archive/v1/{kind}/{}",
-            arkret::canonical::canonical_sha256(&(actor, identity)).map_err(invalid)?
+            arkret_canonical::canonical_sha256(&(actor, identity)).map_err(invalid)?
         ))
     }
 
@@ -323,9 +324,9 @@ impl ManagerArchiveVault {
                     .map(|value| value.value().to_vec());
                 if let Some(existing) = existing {
                     let private = self.decrypt(key, &existing)?;
-                    arkret::crypto::hpke::x25519_public_key(private.as_slice()).map_err(invalid)?
+                    arkret_crypto::hpke::x25519_public_key(private.as_slice()).map_err(invalid)?
                 } else {
-                    let pair = arkret::crypto::hpke::generate_x25519_keypair().map_err(invalid)?;
+                    let pair = arkret_crypto::hpke::generate_x25519_keypair().map_err(invalid)?;
                     let encrypted = self.encrypt(key, pair.private_key())?;
                     table.insert(key, encrypted.as_slice()).map_err(invalid)?;
                     *pair.public_key()
@@ -378,7 +379,7 @@ impl ManagerArchiveVault {
                     .value()
                     .to_vec();
                 let private = self.decrypt(prepared, &raw)?;
-                if arkret::crypto::hpke::x25519_public_key(private.as_slice()).map_err(invalid)?
+                if arkret_crypto::hpke::x25519_public_key(private.as_slice()).map_err(invalid)?
                     != *expected_public
                 {
                     return Err(invalid(
@@ -427,8 +428,8 @@ impl ManagerArchiveVault {
                 for entry in keys {
                     entry.content_backup_recipient.validate().map_err(invalid)?;
                     let private = entry.private_key_base64url.expose();
-                    if arkret::base64url_encode(
-                        arkret::crypto::hpke::x25519_public_key(private).map_err(invalid)?,
+                    if arkret_canonical::base64url_encode(
+                        arkret_crypto::hpke::x25519_public_key(private).map_err(invalid)?,
                     ) != entry.content_backup_recipient.public_key_base64url
                     {
                         return Err(invalid(
@@ -519,16 +520,17 @@ impl ManagerArchiveVault {
 /// verification. Apply it before fetching histories or mutating a vault.
 pub fn validate_archive_commit_tenures(
     manifest: &arkret_models_applet::RealmActorArchiveInventoryManifest,
-    authority: &arkret::identity::VerifiedRealmAuthority,
+    authority: &arkret_identity::VerifiedRealmAuthority,
 ) -> Result<()> {
     if &manifest.realm_actor_id.realm_id != authority.realm_id() {
         return Err(invalid("archive belongs to another verified Realm"));
     }
     for commit in archive_commits(manifest) {
         commit.validate_shape().map_err(invalid)?;
-        let did = arkret::verification_method_did(commit.signature.verification_method.as_str())
-            .map_err(invalid)?;
-        let station = arkret::project_did_to_core_id(&did).map_err(invalid)?;
+        let did =
+            arkret_identity::verification_method_did(commit.signature.verification_method.as_str())
+                .map_err(invalid)?;
+        let station = arkret_wire::project_did_to_core_id(&did).map_err(invalid)?;
         if commit.realm_id() != Some(authority.realm_id())
             || authority.authority_service_at(commit.governance_generation) != Some(&station)
             || !authority.authorizes_issuer_at(
@@ -547,7 +549,7 @@ pub fn validate_archive_commit_tenures(
 
 fn archive_commits(
     manifest: &arkret_models_applet::RealmActorArchiveInventoryManifest,
-) -> Vec<&arkret::StreamCommit> {
+) -> Vec<&arkret_wire::StreamCommit> {
     use arkret_models_applet::RealmActorArchiveInventoryEntry;
 
     let mut commits = Vec::new();
@@ -570,7 +572,7 @@ fn archive_commits(
 /// while the SDK addresses that key by the original signature coordinate.
 pub fn validate_archive_commit_coordinates(
     manifest: &arkret_models_applet::RealmActorArchiveInventoryManifest,
-    authority: &arkret::identity::VerifiedRealmAuthority,
+    authority: &arkret_identity::VerifiedRealmAuthority,
     keys: &dyn RealmAuthorityKeyDirectory,
 ) -> Result<()> {
     validate_archive_commit_tenures(manifest, authority)?;
@@ -581,7 +583,7 @@ pub fn validate_archive_commit_coordinates(
 }
 
 pub fn validate_commit_key_times(
-    commit: &arkret::StreamCommit,
+    commit: &arkret_wire::StreamCommit,
     keys: &dyn RealmAuthorityKeyDirectory,
 ) -> Result<()> {
     let method = &commit.signature.verification_method;
@@ -609,11 +611,11 @@ mod tests {
 
     fn actor(byte: u8) -> RealmActorId {
         RealmActorId::new(
-            arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
-                arkret::DigestSuite::Sha256,
+            arkret_wire::RealmId::from_event_id(&arkret_wire::EventId::from_digest(
+                arkret_canonical::DigestSuite::Sha256,
                 [byte; 32],
             )),
-            arkret::DidCoreId::new("ak:did_core:webvh:zarchive").unwrap(),
+            arkret_wire::DidCoreId::new("ak:did_core:webvh:zarchive").unwrap(),
         )
         .unwrap()
     }
@@ -663,25 +665,28 @@ mod tests {
     #[test]
     fn candidate_archive_key_precedes_actor_identity_and_binds_exact_original_after_cold_open() {
         let path = path();
-        let subject = arkret::canonical::canonical_sha256(&(
+        let subject = arkret_canonical::canonical_sha256(&(
             "managed-candidate",
-            actor(1).realm_id,
+            &actor(1).realm_id,
             "applet",
             "creation",
         ))
         .unwrap();
-        let other = arkret::canonical::canonical_sha256(&(
+        let other = arkret_canonical::canonical_sha256(&(
             "managed-candidate",
-            actor(2).realm_id,
+            &actor(2).realm_id,
             "applet",
             "creation",
         ))
         .unwrap();
         let reference = CommittedEventRef {
-            event_id: arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [4; 32]),
-            commit_id: arkret::StreamCommitId::from_digest([5; 32]),
-            stream_ref: arkret::StreamRef::RealmControl {
-                realm_id: actor(1).realm_id,
+            event_id: arkret_wire::EventId::from_digest(
+                arkret_canonical::DigestSuite::Sha256,
+                [4; 32],
+            ),
+            commit_id: arkret_wire::StreamCommitId::from_digest([5; 32]),
+            stream_ref: arkret_wire::StreamRef::RealmControl {
+                realm_id: actor(1).realm_id.clone(),
             },
             stream_position: 1,
         };
@@ -707,7 +712,7 @@ mod tests {
         vault
             .with_accepted_key(&actor(1), &reference, |private| {
                 assert_eq!(
-                    arkret::crypto::hpke::x25519_public_key(private).unwrap(),
+                    arkret_crypto::hpke::x25519_public_key(private).unwrap(),
                     public
                 );
                 Ok(())

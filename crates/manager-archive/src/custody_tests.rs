@@ -50,21 +50,24 @@ impl Drop for TemporaryArchive {
 
 fn subject() -> RealmActorId {
     RealmActorId::new(
-        arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
-            arkret::DigestSuite::Sha256,
+        arkret_wire::RealmId::from_event_id(&arkret_wire::EventId::from_digest(
+            arkret_canonical::DigestSuite::Sha256,
             [41; 32],
         )),
-        arkret::DidCoreId::new("ak:did_core:webvh:zmanagercustody").unwrap(),
+        arkret_wire::DidCoreId::new("ak:did_core:webvh:zmanagercustody").unwrap(),
     )
     .unwrap()
 }
 
 fn local_reference(byte: u8) -> CommittedEventRef {
     CommittedEventRef {
-        event_id: arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [byte; 32]),
-        commit_id: arkret::StreamCommitId::from_digest([byte.wrapping_add(1); 32]),
-        stream_ref: arkret::StreamRef::RealmControl {
-            realm_id: subject().realm_id,
+        event_id: arkret_wire::EventId::from_digest(
+            arkret_canonical::DigestSuite::Sha256,
+            [byte; 32],
+        ),
+        commit_id: arkret_wire::StreamCommitId::from_digest([byte.wrapping_add(1); 32]),
+        stream_ref: arkret_wire::StreamRef::RealmControl {
+            realm_id: subject().realm_id.clone(),
         },
         stream_position: u64::from(byte),
     }
@@ -72,16 +75,16 @@ fn local_reference(byte: u8) -> CommittedEventRef {
 
 fn import_key(byte: u8) -> RealmActorContentBackupPrivateRecipientKey {
     let private = [byte; 32];
-    let public = arkret::crypto::hpke::x25519_public_key(&private).unwrap();
+    let public = arkret_crypto::hpke::x25519_public_key(&private).unwrap();
     RealmActorContentBackupPrivateRecipientKey {
         recipient_ref: local_reference(byte),
         content_backup_recipient: RealmActorContentBackupRecipient {
-            key_agreement_ref: arkret::DidUrl::new(format!(
+            key_agreement_ref: arkret_wire::DidUrl::new(format!(
                 "did:web:manager-custody.invalid#archive-{byte}"
             ))
             .unwrap(),
             hpke_suite: ContentBackupRecipientHpkeSuite::AkHpkeX25519AeadChacha20poly1305V1,
-            public_key_base64url: arkret::base64url_encode(public),
+            public_key_base64url: arkret_canonical::base64url_encode(public),
         },
         private_key_base64url: SecretBytes::new(private),
     }
@@ -113,15 +116,15 @@ fn raw_tables(vault: &ManagerArchiveVault) -> (RawTable, RawTable) {
 fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write() {
     use std::cell::Cell;
 
-    use arkret::identity::{RealmAuthorityFreshness, RealmAuthorityKeyMap};
-    use arkret::signatures::detached_object::sign_detached_object;
-    use arkret::{
-        CommitStreamHead, DetachedSignatureContext, RealmAuthorityBundle,
-        RealmAuthorityCurrentAssertion,
-    };
+    use arkret_identity::{RealmAuthorityFreshness, RealmAuthorityKeyMap};
     use arkret_models_applet::{
         RealmActorArchiveInventoryEntry, RealmActorArchiveInventoryManifest,
         RealmActorContentBackupHandoverOfferSignatureInput,
+    };
+    use arkret_signatures::detached_object::sign_detached_object;
+    use arkret_wire::{
+        CommitStreamHead, DetachedSignatureContext, RealmAuthorityBundle,
+        RealmAuthorityCurrentAssertion,
     };
 
     // A Series-only formal cut isolates the SDK crypto/HPKE/durable callback
@@ -142,10 +145,11 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
     };
     let series_commit = series.source.commit.clone();
     let genesis = &fixture["native_source"]["governance_history"]["genesis"];
-    let genesis_event: arkret::Event = serde_json::from_value(genesis["event"].clone()).unwrap();
-    let original_commit: arkret::StreamCommit =
+    let genesis_event: arkret_wire::Event =
+        serde_json::from_value(genesis["event"].clone()).unwrap();
+    let original_commit: arkret_wire::StreamCommit =
         serde_json::from_value(genesis["commit"].clone()).unwrap();
-    let resolution: arkret::AuthenticatedServiceResolution = serde_json::from_value(
+    let resolution: arkret_wire::AuthenticatedServiceResolution = serde_json::from_value(
         fixture["native_source"]["governance_history"]["genesis_resolution"].clone(),
     )
     .unwrap();
@@ -177,7 +181,8 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
             .try_into()
             .unwrap()
     };
-    let did = arkret::Did::new(entries.last().unwrap()["state"]["id"].as_str().unwrap()).unwrap();
+    let did =
+        arkret_wire::Did::new(entries.last().unwrap()["state"]["id"].as_str().unwrap()).unwrap();
     let mut state = entries.last().unwrap()["state"].clone();
     state["assertionMethod"] = serde_json::json!([original_commit.signature.verification_method]);
     let rotated = arkret_signatures::webvh::prepare_service_rotation(
@@ -187,7 +192,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
             state: &state,
             current_update_seed: &seed(&history["root_test_seeds_hex"][1]),
             next_update_public_key_multibase:
-                &arkret::canonical::ed25519_pubkey_to_did_key_multibase(
+                &arkret_canonical::ed25519_pubkey_to_did_key_multibase(
                     ed25519_dalek::SigningKey::from_bytes(&seed(
                         &history["root_test_seeds_hex"][2],
                     ))
@@ -205,7 +210,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
     );
     witnesses.push(serde_json::json!({"versionId":rotated.version_id,"proof":[proof]}));
     entries.push(rotated.log_entry);
-    let resolution = arkret::identity::build_authenticated_webvh_service_resolution(
+    let resolution = arkret_identity::build_authenticated_webvh_service_resolution(
         resolution.service_id,
         resolution.service_kind,
         serde_json::from_value(entries.last().unwrap()["state"].clone()).unwrap(),
@@ -214,7 +219,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
         first_at,
     )
     .unwrap();
-    arkret::identity::authenticated_service_document_at(
+    arkret_identity::authenticated_service_document_at(
         &resolution,
         &resolution.service_id,
         series_commit.committed_at,
@@ -224,11 +229,11 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
     let authorities = |genesis_at| {
         let mut commit = original_commit.clone();
         commit.committed_at = genesis_at;
-        commit.commit_id = arkret::StreamCommitId::from_digest(arkret::canonical::sha256_bytes(
-            commit.canonical_id_bytes().unwrap(),
-        ));
+        commit.commit_id = arkret_wire::StreamCommitId::from_digest(
+            arkret_canonical::sha256_bytes(commit.canonical_id_bytes().unwrap()),
+        );
         commit.signature = sign_detached_object(
-            &arkret::canonical::unsigned_value(&commit, &["signature"]).unwrap(),
+            &arkret_canonical::unsigned_value(&commit, &["signature"]).unwrap(),
             DetachedSignatureContext::StreamCommit,
             original_commit.signature.verification_method.clone(),
             genesis_at,
@@ -241,7 +246,8 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
             stream_position: 0,
             commit_id: commit.commit_id.clone(),
         };
-        let nonce = arkret::Base64UrlString::new(arkret::base64url_encode([31; 32])).unwrap();
+        let nonce = arkret_wire::Base64UrlString::new(arkret_canonical::base64url_encode([31; 32]))
+            .unwrap();
         let mut assertion = RealmAuthorityCurrentAssertion {
             realm_id: genesis_event.require_realm_id().unwrap(),
             current_generation: 0,
@@ -253,7 +259,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
             signature: commit.signature.clone(),
         };
         assertion.signature = sign_detached_object(
-            &arkret::canonical::unsigned_value(&assertion, &["signature"]).unwrap(),
+            &arkret_canonical::unsigned_value(&assertion, &["signature"]).unwrap(),
             DetachedSignatureContext::RealmAuthorityCurrentAssertion,
             original_commit.signature.verification_method.clone(),
             first_at,
@@ -288,31 +294,31 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
                 series_commit.committed_at,
             ),
         ] {
-            let document = arkret::identity::authenticated_service_document_at(
+            let document = arkret_identity::authenticated_service_document_at(
                 &resolution,
                 &resolution.service_id,
                 at,
             )
             .unwrap();
-            arkret::identity::validate_verification_method_relationship(
+            arkret_identity::validate_verification_method_relationship(
                 &document,
                 method,
                 &document.id,
-                arkret::identity::DidVerificationRelationship::AssertionMethod,
+                arkret_identity::DidVerificationRelationship::AssertionMethod,
             )
             .unwrap();
             let key =
-                arkret::identity::public_key_material_from_document(&document, method).unwrap();
+                arkret_identity::public_key_material_from_document(&document, method).unwrap();
             keys.insert_at(method, at, key);
         }
-        let authority = arkret::identity::verify_realm_authority_bundle(
+        let authority = arkret_identity::verify_realm_authority_bundle(
             &bundle,
             &RealmAuthorityFreshness::new(first_at, nonce),
             &keys,
         )
         .unwrap();
         // Both variants reach the original SDK's complete Series crypto check.
-        arkret::identity::verify_realm_actor_archive_inventory(&manifest, &authority, &keys)
+        arkret_identity::verify_realm_actor_archive_inventory(&manifest, &authority, &keys)
             .unwrap();
         (authority, keys)
     };
@@ -339,15 +345,15 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
         .unwrap(),
     );
     let method = original_offer.signature.verification_method.clone();
-    let did = arkret::verification_method_did(method.as_str()).unwrap();
+    let did = arkret_identity::verification_method_did(method.as_str()).unwrap();
     // These leaf relationship inputs have the SDK's existing test boundary;
     // they do not claim native Service registration or HTTP authentication.
-    let document: arkret::W3cDidDocument = serde_json::from_value(serde_json::json!({
+    let document: arkret_wire::W3cDidDocument = serde_json::from_value(serde_json::json!({
         "id":did,"verificationMethod":[{"id":method,"controller":did,"type":"Multikey",
-        "publicKeyMultibase":arkret::canonical::ed25519_pubkey_to_did_key_multibase(offer_key.verifying_key().as_bytes())}],
+        "publicKeyMultibase":arkret_canonical::ed25519_pubkey_to_did_key_multibase(offer_key.verifying_key().as_bytes())}],
         "assertionMethod":[method]
     })).unwrap();
-    let offer = arkret::identity::sign_realm_actor_backup_handover_offer(
+    let offer = arkret_identity::sign_realm_actor_backup_handover_offer(
         RealmActorContentBackupHandoverOfferSignatureInput {
             realm_actor_id: manifest.realm_actor_id.clone(),
             manager_ref: manifest.manager_ref.clone(),
@@ -363,7 +369,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
         &offer_key,
     )
     .unwrap();
-    let pending = arkret::identity::seal_realm_actor_backup_handover(
+    let pending = arkret_identity::seal_realm_actor_backup_handover(
         offer,
         &document,
         manifest,
@@ -383,27 +389,27 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
     );
     let record_key = "accepted-time-import";
     let run = |vault: &ManagerArchiveVault,
-               authority: &arkret::identity::VerifiedRealmAuthority,
+               authority: &arkret_identity::VerifiedRealmAuthority,
                keys: &RealmAuthorityKeyMap,
                at| {
         let reached = Cell::new(false);
-        let context = arkret::identity::RealmActorBackupHandoverImportContext {
+        let context = arkret_identity::RealmActorBackupHandoverImportContext {
             offer_original_document: &document,
             confirmation_current_document: &document,
             confirmation_method: method.clone(),
             confirmation_signing_key: &offer_key,
             confirmed_at: at,
         };
-        let result = arkret::identity::import_realm_actor_backup_handover(
+        let result = arkret_identity::import_realm_actor_backup_handover(
             pending.sealed(),
             &private,
             authority,
             keys,
             &context,
             |identity| {
-                let prior = vault.read_record(record_key).map_err(|error| {
-                    arkret::identity::IdentityError::Protocol(error.to_string())
-                })?;
+                let prior = vault
+                    .read_record(record_key)
+                    .map_err(|error| arkret_identity::IdentityError::Protocol(error.to_string()))?;
                 let Some(prior) = prior else { return Ok(None) };
                 let prior: serde_json::Value = serde_json::from_slice(prior.as_slice())?;
                 assert_eq!(
@@ -419,10 +425,8 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
             |identity, plaintext, imported_at| {
                 reached.set(true);
                 validate_archive_commit_coordinates(&plaintext.inventory_manifest, authority, keys)
-                    .map_err(|error| {
-                        arkret::identity::IdentityError::Protocol(error.to_string())
-                    })?;
-                let record = arkret::canonical::canonical_json_bytes(&serde_json::json!({
+                    .map_err(|error| arkret_identity::IdentityError::Protocol(error.to_string()))?;
+                let record = arkret_canonical::canonical_json_bytes(&serde_json::json!({
                     "sealed_digest":identity.sealed_digest,"inventory_digest":identity.inventory_digest,
                     "imported_at":imported_at,"plaintext":plaintext,
                 }))?;
@@ -433,7 +437,7 @@ fn real_sdk_handover_rechecks_acceptance_time_before_first_or_cold_vault_write()
                         record_key,
                         &record,
                     )
-                    .map_err(|error| arkret::identity::IdentityError::Protocol(error.to_string()))
+                    .map_err(|error| arkret_identity::IdentityError::Protocol(error.to_string()))
             },
         );
         (result, reached.get())
@@ -531,8 +535,7 @@ fn manager_private_record_cold_reopen_and_losing_cas_preserve_original_ciphertex
 fn committed_unknown_manager_outcome_poison_requires_reopen_without_recipient_regeneration() {
     let directory = TemporaryArchive::new();
     let subject = subject();
-    let digest =
-        arkret::canonical::canonical_sha256(&("candidate custody test", &subject)).unwrap();
+    let digest = arkret_canonical::canonical_sha256(&("candidate custody test", &subject)).unwrap();
     let record_key = ManagerArchiveVault::key(&subject, "custody-test", &"unknown-commit").unwrap();
     let original_bytes = b"committed private operation; caller did not receive its success";
     let vault = directory.open();
@@ -541,7 +544,7 @@ fn committed_unknown_manager_outcome_poison_requires_reopen_without_recipient_re
         .prepare_recipient(&subject, "prepared-for-unknown")
         .unwrap();
     let keys_before = raw_tables(&vault).0;
-    let sealed = arkret::crypto::hpke::seal_x25519_chacha20poly1305(
+    let sealed = arkret_crypto::hpke::seal_x25519_chacha20poly1305(
         &prepared_public,
         b"prepared private key remains usable",
         b"custody test info",
@@ -619,7 +622,7 @@ fn committed_unknown_manager_outcome_poison_requires_reopen_without_recipient_re
     );
     reopened
         .with_prepared_key(&subject, "prepared-for-unknown", |private| {
-            let opened = arkret::crypto::hpke::open_x25519_chacha20poly1305(
+            let opened = arkret_crypto::hpke::open_x25519_chacha20poly1305(
                 private,
                 &sealed,
                 b"custody test info",
@@ -713,9 +716,9 @@ fn imported_recipient_private_material_survives_cold_reopen_and_actually_opens_s
         .iter()
         .map(|entry| {
             let public =
-                arkret::crypto::hpke::x25519_public_key(entry.private_key_base64url.expose())
+                arkret_crypto::hpke::x25519_public_key(entry.private_key_base64url.expose())
                     .unwrap();
-            arkret::crypto::hpke::seal_x25519_chacha20poly1305(
+            arkret_crypto::hpke::seal_x25519_chacha20poly1305(
                 &public,
                 b"actual imported root material",
                 b"imported key test info",
@@ -751,7 +754,7 @@ fn imported_recipient_private_material_survives_cold_reopen_and_actually_opens_s
         reopened
             .with_accepted_key(&subject, &entry.recipient_ref, |private| {
                 assert_eq!(private, entry.private_key_base64url.expose());
-                let opened = arkret::crypto::hpke::open_x25519_chacha20poly1305(
+                let opened = arkret_crypto::hpke::open_x25519_chacha20poly1305(
                     private,
                     ciphertext,
                     b"imported key test info",
@@ -760,7 +763,7 @@ fn imported_recipient_private_material_survives_cold_reopen_and_actually_opens_s
                 .map_err(invalid)?;
                 assert_eq!(opened, b"actual imported root material");
                 assert!(
-                    arkret::crypto::hpke::open_x25519_chacha20poly1305(
+                    arkret_crypto::hpke::open_x25519_chacha20poly1305(
                         private,
                         ciphertext,
                         b"wrong info",
@@ -769,7 +772,7 @@ fn imported_recipient_private_material_survives_cold_reopen_and_actually_opens_s
                     .is_err()
                 );
                 assert!(
-                    arkret::crypto::hpke::open_x25519_chacha20poly1305(
+                    arkret_crypto::hpke::open_x25519_chacha20poly1305(
                         private,
                         ciphertext,
                         b"imported key test info",
@@ -787,13 +790,15 @@ fn imported_recipient_private_material_survives_cold_reopen_and_actually_opens_s
 #[test]
 fn manager_owner_binding_survives_cold_reopen_and_foreign_deployments_do_not_poison_it() {
     let directory = TemporaryArchive::new();
-    let applet = arkret::AppletId::new("ak:applet:019a0000-0000-7000-8000-000000000031").unwrap();
+    let applet =
+        arkret_wire::AppletId::new("ak:applet:019a0000-0000-7000-8000-000000000031").unwrap();
     let other_applet =
-        arkret::AppletId::new("ak:applet:019a0000-0000-7000-8000-000000000032").unwrap();
-    let service = arkret::DidCoreId::new("ak:did_core:web:original-manager.invalid").unwrap();
-    let other_service = arkret::DidCoreId::new("ak:did_core:web:next-manager.invalid").unwrap();
+        arkret_wire::AppletId::new("ak:applet:019a0000-0000-7000-8000-000000000032").unwrap();
+    let service = arkret_wire::DidCoreId::new("ak:did_core:web:original-manager.invalid").unwrap();
+    let other_service =
+        arkret_wire::DidCoreId::new("ak:did_core:web:next-manager.invalid").unwrap();
     let owner_key = "manager-archive/v1/deployment-owner";
-    let owner = arkret::canonical::canonical_json_bytes(&(&applet, &service)).unwrap();
+    let owner = arkret_canonical::canonical_json_bytes(&(&applet, &service)).unwrap();
     let record_key =
         ManagerArchiveVault::key(&subject(), "custody-test", &"owner-private-outcome").unwrap();
     let original_bytes = b"original manager private operation";

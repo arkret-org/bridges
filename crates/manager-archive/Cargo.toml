@@ -8,7 +8,11 @@ license.workspace = true
 description = "Independent encrypted manager custody and archive acceptance"
 
 [dependencies]
-arkret = { path = "../../../arkret-rust-sdk/crates/sdk", version = "0.3.0", default-features = false, features = ["signer", "extension-realm-actor"] }
+arkret-canonical.workspace = true
+arkret-crypto = { path = "../../../arkret-rust-sdk/crates/crypto", version = "0.3.0", default-features = false, features = ["hpke"] }
+arkret-identity = { path = "../../../arkret-rust-sdk/crates/identity", version = "0.3.0", default-features = false }
+arkret-keystore = { path = "../../../arkret-rust-sdk/crates/keystore", version = "0.3.0", default-features = false }
+arkret-wire.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 arkret-models-applet.workspace = true
@@ -17,7 +21,7 @@ getrandom.workspace = true
 redb = "4.2.0"
 
 [dev-dependencies]
-arkret = { path = "../../../arkret-rust-sdk/crates/sdk", version = "0.3.0", default-features = false, features = ["signer", "native-backup"] }
+arkret-identity = { path = "../../../arkret-rust-sdk/crates/identity", version = "0.3.0", default-features = false, features = ["native-backup"] }
 arkret-models-crypto = { path = "../../../arkret-rust-sdk/crates/models-crypto", version = "0.3.0" }
 arkret-signatures.workspace = true
 ed25519-dalek.workspace = true

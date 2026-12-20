@@ -961,21 +961,7 @@ pub(crate) fn applet_error(
 ) {
     let envelope = arkret_wire::Problem::from_code(code, message)
         .with_instance(arkret_wire::new_prefixed_uuid7("ak:request:"));
-    let problem = envelope.with_status(status.as_u16());
-    let mut output = salvo::http::Problem::new(status)
-        .kind(problem.problem_type)
-        .title(problem.title)
-        .detail(problem.detail)
-        .with_extensions(
-            problem
-                .extensions
-                .into_iter()
-                .collect::<serde_json::Map<_, _>>(),
-        );
-    if let Some(instance) = problem.instance {
-        output = output.instance(instance);
-    }
-    res.render(output);
+    arkret::server::salvo::render_problem(res, status, envelope);
 }
 
 fn bad_request(res: &mut Response, message: impl Into<String>) {
