@@ -6,7 +6,7 @@ pub(super) fn verify_http_applet_get_request(
     bindings: &AcceptedDidBindings,
 ) -> std::result::Result<(), HttpSignatureReject> {
     let headers = collect_headers(req);
-    verify_http_applet_request(req, &headers, &[], config, bindings, false, None).map(|_| ())
+    verify_http_applet_request(req, &headers, &[], config, bindings, None, &[])
 }
 
 pub(super) fn verify_http_applet_request(
@@ -15,43 +15,38 @@ pub(super) fn verify_http_applet_request(
     body: &[u8],
     config: &Config,
     bindings: &AcceptedDidBindings,
-    require_content_digest: bool,
     realm_route: Option<&crate::realm_governance::RealmRoute>,
-) -> std::result::Result<(), HttpSignatureReject> {
-    verify_http_applet_request_with_scenario(
-        req,
-        headers,
-        body,
-        config,
-        bindings,
-        realm_route,
-        HttpSignatureScenario::ServiceToServiceV1,
-        if require_content_digest {
-            &["content-digest", "idempotency-key"]
-        } else {
-            &[]
-        },
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "HTTP verification binds the complete request bytes, scenario and accepted authority context."
-)]
-pub(super) fn verify_http_applet_request_with_scenario(
-    req: &Request,
-    headers: &[(String, String)],
-    body: &[u8],
-    config: &Config,
-    bindings: &AcceptedDidBindings,
-    realm_route: Option<&crate::realm_governance::RealmRoute>,
-    scenario: HttpSignatureScenario,
     additional_required: &[&str],
 ) -> std::result::Result<(), HttpSignatureReject> {
+    if req.headers().iter().any(|(name, value)| {
+        matches!(
+            name.as_str(),
+            "source-trust-domain"
+                | "destination-trust-domain"
+                | "source-service-id"
+                | "destination-service-id"
+                | "destination-service-endpoint-digest"
+                | "signature"
+                | "signature-input"
+                | "idempotency-key"
+                | "content-digest"
+        ) && value.to_str().is_err()
+    }) {
+        return Err(http_signature_invalid("non-text Applet signature header"));
+    }
     let signature_input_header = header_value_from(headers, "signature-input")
         .ok_or_else(|| http_signature_required("Signature-Input header is required"))?;
     let signature_input = parse_signature_input(&signature_input_header)
         .map_err(|err| http_signature_invalid(err.to_string()))?;
+    let crate::applet_ingress::AppletTarget {
+        target_uri,
+        authority,
+        path,
+    } = request_target(req, &config.arkret.applet_base_url)?;
+    let mut required = additional_required.to_vec();
+    if req.headers().contains_key("idempotency-key") && !required.contains(&"idempotency-key") {
+        required.push("idempotency-key");
+    }
     let now = arkret_canonical::Timestamp::now();
     let now_unix_seconds = now.as_second();
     let key_id_url = DidUrl::new(signature_input.key_id.clone()).map_err(|err| {
@@ -103,6 +98,23 @@ pub(super) fn verify_http_applet_request_with_scenario(
         ));
     }
 
+    let source_domain = config
+        .arkret
+        .station_domain(&signer_id)
+        .map_err(|error| http_signature_invalid(error.to_string()))?;
+    required.extend_from_slice(
+        crate::applet_ingress::domain_components(
+            headers,
+            source_domain,
+            &config.arkret.trust_domain,
+        )
+        .map_err(http_signature_invalid)?,
+    );
+    let policy = SignatureVerificationPolicy::for_scenario(
+        HttpSignatureScenario::ServiceToServiceV1,
+        &required,
+    )
+    .map_err(|error| map_http_signature_error(HttpMessageVerificationError::Policy(error)))?;
     // The HTTP Message Signature is authenticated against the accepted
     // **source service** binding — the only purpose a bridge accepts. The
     // binding came from configuration at startup, so this is a pure in-memory
@@ -132,15 +144,6 @@ pub(super) fn verify_http_applet_request_with_scenario(
     };
     let public_key = public_key_from_bytes(&public_key_bytes)
         .map_err(|err| http_signature_invalid(err.to_string()))?;
-    let authority = request_authority(req, headers)?;
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|value| value.as_str().to_owned())
-        .unwrap_or_else(|| "/".to_owned());
-    let target_uri = request_target_uri(req, headers, &authority, &path);
-    let policy = SignatureVerificationPolicy::for_scenario(scenario, additional_required)
-        .map_err(|error| map_http_signature_error(HttpMessageVerificationError::Policy(error)))?;
     let pairs = headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()));
@@ -233,34 +236,34 @@ fn header_value_from(headers: &[(String, String)], name: &str) -> Option<String>
     }
 }
 
-pub(super) fn request_authority(
+pub(super) fn request_target(
     req: &Request,
-    headers: &[(String, String)],
-) -> std::result::Result<String, HttpSignatureReject> {
-    header_value_from(headers, "host")
-        .or_else(|| {
-            req.uri()
-                .authority()
-                .map(|authority| authority.as_str().to_owned())
-        })
-        .ok_or_else(|| http_signature_invalid("request authority/Host is required"))
-}
-
-pub(super) fn request_target_uri(
-    req: &Request,
-    headers: &[(String, String)],
-    authority: &str,
-    path: &str,
-) -> String {
+    base: &str,
+) -> std::result::Result<crate::applet_ingress::AppletTarget, HttpSignatureReject> {
     let uri = req.uri();
-    if uri.scheme().is_some() && uri.authority().is_some() {
-        return uri.to_string();
+    let target = crate::applet_ingress::AppletTarget::new(base, uri.path(), uri.query())
+        .map_err(http_signature_invalid)?;
+    // Salvo can synthesize an absolute URI with the cleartext listener scheme
+    // after TLS termination. Only the configured external scheme is evidence.
+    let mut hosts = req.headers().get_all("host").iter();
+    let host = hosts
+        .next()
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| http_signature_invalid("invalid Host"))?;
+    let authority = uri.authority().map(|value| value.as_str());
+    if hosts.next().is_some()
+        || (host.is_none() && authority.is_none())
+        || [host, authority]
+            .into_iter()
+            .flatten()
+            .any(|value| !value.eq_ignore_ascii_case(&target.authority))
+    {
+        return Err(http_signature_invalid(
+            "request authority differs from the Applet public base",
+        ));
     }
-    let scheme = header_value_from(headers, "x-forwarded-proto")
-        .and_then(|value| value.split(',').next().map(str::trim).map(str::to_owned))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "http".to_owned());
-    format!("{scheme}://{authority}{path}")
+    Ok(target)
 }
 
 fn http_signature_required(message: impl Into<String>) -> HttpSignatureReject {

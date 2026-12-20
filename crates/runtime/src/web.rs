@@ -198,14 +198,13 @@ impl Handler for OperationBinding {
                     return;
                 }
             };
-            if let Err(error) = verify_http_applet_request_with_scenario(
+            if let Err(error) = verify_http_applet_request(
                 req,
                 &collect_headers(req),
                 &bytes,
                 config,
                 authority.bindings(),
                 None,
-                HttpSignatureScenario::ServiceToServiceV1,
                 if command {
                     &["content-digest", "idempotency-key"]
                 } else {
@@ -432,14 +431,13 @@ async fn applet_configuration(req: &mut Request, depot: &mut Depot, res: &mut Re
             return;
         }
     };
-    if let Err(error) = verify_http_applet_request_with_scenario(
+    if let Err(error) = verify_http_applet_request(
         req,
         &headers,
         bytes,
         &state.config,
         state.did_authority.bindings(),
         Some(&route),
-        HttpSignatureScenario::ServiceToServiceV1,
         &["content-digest", "idempotency-key"],
     ) {
         unauthorized_code(res, error.code, error.message);
@@ -551,23 +549,18 @@ async fn applet_transactions(req: &mut Request, depot: &mut Depot, res: &mut Res
         );
         return;
     };
-    let authority = match request_authority(req, &headers) {
-        Ok(authority) => authority,
+    let target = match request_target(req, &state.edge.config().arkret.applet_base_url) {
+        Ok(target) => target,
         Err(error) => {
             unauthorized_code(res, error.code, error.message);
             return;
         }
     };
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|value| value.as_str().to_owned())
-        .unwrap_or_else(|| "/".to_owned());
     let request = arkret::signatures::http_signature::SignedRequestParts {
         method: req.method().as_str().to_owned(),
-        target_uri: request_target_uri(req, &headers, &authority, &path),
-        authority,
-        path,
+        target_uri: target.target_uri,
+        authority: target.authority,
+        path: target.path,
         headers,
         body_digest: None,
     };
@@ -674,14 +667,13 @@ async fn managed_actor_view(
         return Err(BridgeError::App("unknown managed actor".into()));
     }
     let route = state.edge.realm_route(&id.realm_id).await?;
-    verify_http_applet_request_with_scenario(
+    verify_http_applet_request(
         req,
         &collect_headers(req),
         bytes,
         &state.config,
         state.did_authority.bindings(),
         Some(&route),
-        HttpSignatureScenario::ServiceToServiceV1,
         &["content-digest"],
     )
     .map_err(|error| BridgeError::App(error.message))?;
@@ -800,8 +792,8 @@ async fn render_portal(
             &[],
             &state.config,
             state.did_authority.bindings(),
-            false,
             Some(&route),
+            &[],
         )
         .map_err(|error| BridgeError::App(error.message))?;
         Ok(view)

@@ -145,8 +145,22 @@ impl ArkretEdge {
         body: &AppletAuthoringTransactionRequestBody,
     ) -> Result<VerifiedManagedCompletion, CompletionAdmissionError> {
         precheck_applet_completion_envelope(&request.headers, raw_body)?;
+        crate::applet_ingress::AppletTarget::check_delivery(
+            &self.config().arkret.applet_base_url,
+            request,
+        )
+        .map_err(CompletionAdmissionError::invalid)?;
         let mut completion = self.verify_managed_completion(body).await?;
-        let record = authenticate_http_delivery(request, raw_body, &completion)?;
+        let config = &self.config().arkret;
+        let source_domain =
+            config.station_domain(completion.route.authority.current_service_id())?;
+        let domains = crate::applet_ingress::domain_components(
+            &request.headers,
+            source_domain,
+            &config.trust_domain,
+        )
+        .map_err(CompletionAdmissionError::invalid)?;
+        let record = authenticate_http_delivery(request, raw_body, &completion, domains)?;
         completion.retained_outcome = match self
             .journal
             .managed_delivery_admission(body, &record)?
@@ -169,6 +183,7 @@ fn authenticate_http_delivery(
     request: &SignedRequestParts,
     raw_body: &[u8],
     completion: &VerifiedManagedCompletion,
+    domains: &[&str],
 ) -> Result<AppletDeliveryAuthenticationRecord, CompletionAdmissionError> {
     let expected = arkret::canonical::canonical_json_bytes(&completion.body)
         .map_err(CompletionAdmissionError::invalid)?;
@@ -189,24 +204,39 @@ fn authenticate_http_delivery(
     verify_delivery_signature(
         request,
         raw_body,
-        &key,
-        completion.route.authority.current_service_id(),
-        &completion.destination_id,
-        &completion.registration_epoch,
+        DeliveryAuthority {
+            key: &key,
+            expected_source: completion.route.authority.current_service_id(),
+            expected_destination: &completion.destination_id,
+            registration_epoch: &completion.registration_epoch,
+            domains,
+        },
         now.as_second(),
     )
 }
 
 // Only the opaque verified completion selects these anchors in production.
+struct DeliveryAuthority<'a> {
+    key: &'a arkret::signatures::PublicKeyMaterial,
+    expected_source: &'a DidCoreId,
+    expected_destination: &'a DidCoreId,
+    registration_epoch: &'a Hash,
+    domains: &'a [&'a str],
+}
+
 fn verify_delivery_signature(
     request: &SignedRequestParts,
     raw_body: &[u8],
-    key: &arkret::signatures::PublicKeyMaterial,
-    expected_source: &DidCoreId,
-    expected_destination: &DidCoreId,
-    registration_epoch: &Hash,
+    authority: DeliveryAuthority<'_>,
     now: i64,
 ) -> Result<AppletDeliveryAuthenticationRecord, CompletionAdmissionError> {
+    let DeliveryAuthority {
+        key,
+        expected_source,
+        expected_destination,
+        registration_epoch,
+        domains,
+    } = authority;
     let required = |name: &'static str| {
         request.header(name).ok_or_else(|| {
             CompletionAdmissionError::from(HttpMessageVerificationError::MissingHeader(name))
@@ -244,9 +274,11 @@ fn verify_delivery_signature(
         .map_err(CompletionAdmissionError::invalid)?;
     let public_key =
         public_key_from_bytes(&key_bytes).map_err(CompletionAdmissionError::invalid)?;
+    let mut components = vec!["content-digest", "idempotency-key"];
+    components.extend_from_slice(domains);
     let policy = SignatureVerificationPolicy::for_scenario(
         HttpSignatureScenario::ServiceToServiceV1,
-        &["content-digest", "idempotency-key"],
+        &components,
     )
     .map_err(|error| CompletionAdmissionError::from(HttpMessageVerificationError::Policy(error)))?;
     let verified = verify_signed_canonical_json_message(
@@ -374,10 +406,13 @@ mod tests {
         verify_delivery_signature(
             request,
             body,
-            key,
-            &DidCoreId::new("ak:did_core:webvh:zstation").unwrap(),
-            &DidCoreId::new("ak:did_core:webvh:zapplet").unwrap(),
-            &Hash::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            DeliveryAuthority {
+                key,
+                expected_source: &DidCoreId::new("ak:did_core:webvh:zstation").unwrap(),
+                expected_destination: &DidCoreId::new("ak:did_core:webvh:zapplet").unwrap(),
+                registration_epoch: &Hash::new(format!("sha256:{}", "a".repeat(64))).unwrap(),
+                domains: &[],
+            },
             NOW,
         )
     }
@@ -430,6 +465,21 @@ mod tests {
             other => panic!("freshly re-signed exact delivery did not recover outcome: {other:?}"),
         }
         assert_eq!(serde_json::to_value(retry).unwrap()["created"], NOW);
+    }
+
+    #[test]
+    fn signed_delivery_is_bound_to_current_public_mount_and_raw_query() {
+        use crate::applet_ingress::AppletTarget;
+        let (mut request, key) = signature_request(b"{}", NOW);
+        assert!(AppletTarget::check_delivery("https://applet.example", &request).is_ok());
+        assert!(AppletTarget::check_delivery("https://applet.example/new", &request).is_err());
+        assert!(AppletTarget::check_delivery("https://other.example", &request).is_err());
+        request.target_uri.push_str("?a=1&a=2");
+        assert!(verify(&request, b"{}", &key).is_err());
+        request.path = format!("/new{}", request.path);
+        request.target_uri = format!("https://applet.example{}", request.path);
+        assert!(AppletTarget::check_delivery("https://applet.example/new", &request).is_ok());
+        assert!(verify(&request, b"{}", &key).is_err());
     }
 
     #[test]

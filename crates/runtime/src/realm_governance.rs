@@ -75,6 +75,13 @@ impl ArkretEdge {
                 self.service_actor_id().clone(),
                 authority.current_service_id().clone(),
                 HttpMessageSigner::new(self.service_verification_method()?.to_string(), key),
+            )
+            .with_service_trust_domains(
+                self.config().arkret.trust_domain.clone(),
+                self.config()
+                    .arkret
+                    .station_domain(authority.current_service_id())?
+                    .clone(),
             );
         Ok(RealmRoute {
             client,

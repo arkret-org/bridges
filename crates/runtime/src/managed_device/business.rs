@@ -10,8 +10,9 @@ use arkret_models_kernel::events_payloads::capability::{
     CapabilityGrantCreateBody, CapabilityGrantPayload,
 };
 use arkret_models_kernel::governance::grant_constraint::{
-    CapabilityGrant, CapabilitySubject, GhostChannelBinding, GrantConstraintEffect,
-    GrantConstraintKind, GrantConstraintSubkind, IssuerAuthorityRef, ManagedActorRole,
+    CapabilityGrant, CapabilitySubject, GhostChannelBinding, GrantConstraint,
+    GrantConstraintEffect, GrantConstraintKind, GrantConstraintSubkind, IssuerAuthorityRef,
+    ManagedActorRole,
 };
 
 use super::*;
@@ -41,6 +42,44 @@ struct ContentIntent<P> {
     content: P,
     external: serde_json::Map<String, serde_json::Value>,
     author: ActorId,
+}
+
+const SELF_JOIN: &str = "realm-self-join";
+
+struct RealmJoin {
+    body: arkret::MembershipPayload,
+    digest: String,
+}
+
+impl RealmJoin {
+    fn new(actor: &ActorId, scope: &ScopeRef) -> Result<Self> {
+        let ScopeRef::Realm { realm_id } = scope else {
+            return Err(invalid("managed membership requires a Realm"));
+        };
+        if actor
+            .as_realm_actor_id()
+            .is_some_and(|id| &id.realm_id != realm_id)
+        {
+            return Err(invalid(
+                "managed Realm actor membership cannot target another Realm",
+            ));
+        }
+        Ok(Self {
+            body: arkret::MembershipPayload::join_realm(realm_id.clone(), actor.clone()),
+            digest: canonical_sha256(&(actor, realm_id, SELF_JOIN))?,
+        })
+    }
+
+    fn matches(&self, event: &arkret::Event, applet: &arkret::AppletId) -> bool {
+        event.kind == arkret::EventKind::MemberState
+            && event.actor_id == self.body.member_id
+            && event.executed_by.is_none()
+            && event.applet_id.as_ref() == Some(applet)
+            && matches!(&event.scope_ref, ScopeRef::Realm { realm_id } if Some(realm_id) == self.body.realm_id.as_ref())
+            && serde_json::to_value(&self.body)
+                .is_ok_and(|body| body == serde_json::json!(event.payload))
+            && arkret_event_draft::validate_event_for_submit(event).is_ok()
+    }
 }
 
 fn ghost_publication_slot(
@@ -132,6 +171,32 @@ fn parent_scope_candidate(grant: &CapabilityGrant, scope: &ScopeRef) -> bool {
     matches!(grant.resources.as_slice(), [resource] if resource.is_exact_scope(scope))
 }
 
+/// Shared by terminal delegation and the read-only mention check. General
+/// send authority alone never selects a channel on behalf of a Ghost.
+fn applet_authority_permits(
+    authority: &GrantConstraint,
+    applet: &arkret::AppletId,
+    executor: &ActorId,
+    action: &str,
+    binding: Option<&GhostChannelBinding>,
+) -> bool {
+    authority.constraint_kind == GrantConstraintKind::AuthorityControl
+        && authority.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority)
+        && authority.effect == GrantConstraintEffect::Allow
+        && authority.applet_id.as_ref() == Some(applet)
+        && authority.executed_by.as_ref() == Some(executor)
+        && authority.registration_epoch.is_some()
+        && authority.validate_identifiers().is_ok()
+        && (authority.applies_to_actions.is_empty()
+            || authority.applies_to_actions.iter().any(|a| a == action))
+        && binding.is_none_or(|binding| {
+            authority
+                .allowed_channel_bindings
+                .as_ref()
+                .is_some_and(|allowed| allowed.contains(binding))
+        })
+}
+
 impl ManagedDeviceRuntime {
     /// Bootstrap only the explicitly configured Device scopes and finite window.
     pub async fn device_for_actor(&self, actor: &ActorId) -> Result<ManagedDevice> {
@@ -201,20 +266,13 @@ impl ManagedDeviceRuntime {
                     return false;
                 };
                 authorities.next().is_none()
-                    && authority.constraint_kind == GrantConstraintKind::AuthorityControl
-                    && authority.effect == GrantConstraintEffect::Allow
-                    && authority.applet_id.as_ref() == Some(&creation.applet_id)
-                    && authority.executed_by.as_ref() == Some(&service)
-                    && authority.registration_epoch.is_some()
-                    && authority.validate_identifiers().is_ok()
-                    && (authority.applies_to_actions.is_empty()
-                        || authority.applies_to_actions.iter().any(|a| a == action))
-                    && binding.is_none_or(|binding| {
-                        authority
-                            .allowed_channel_bindings
-                            .as_ref()
-                            .is_some_and(|allowed| allowed.contains(binding))
-                    })
+                    && applet_authority_permits(
+                        authority,
+                        &creation.applet_id,
+                        &service,
+                        action,
+                        binding,
+                    )
                     && !grant.actions.iter().any(|a| a == "ak.realm.ghost.resolve")
                     && parent_scope_candidate(grant, &device.effective_scope)
                     && grant.actions.iter().any(|item| item == action)
@@ -339,22 +397,12 @@ impl ManagedDeviceRuntime {
     /// Subject-only Realm membership still uses the existing join rules and
     /// management gate. An approval-required outcome remains pending at the host.
     pub async fn ensure_realm_membership(&self, device: &ManagedDevice) -> Result<()> {
-        let ScopeRef::Realm { realm_id } = &device.effective_scope else {
-            return Err(invalid("managed membership requires a Realm"));
-        };
-        if let Some(realm_actor_id) = device.actor_id.as_realm_actor_id()
-            && &realm_actor_id.realm_id != realm_id
-        {
-            return Err(invalid(
-                "managed Realm actor membership cannot target another Realm",
-            ));
-        }
-        let body = arkret::MembershipPayload::join_realm(realm_id.clone(), device.actor_id.clone());
-        let digest = canonical_sha256(&(&device.actor_id, realm_id, "realm-self-join"))?;
+        let join = RealmJoin::new(&device.actor_id, &device.effective_scope)?;
+        let applet = self.edge.applet_identifier();
         // Membership belongs to the full Realm identity, not to the Device that
         // originally joined. Retained originals survive a manager/generation change.
         if let Some((publication_key, raw, saved)) = self
-            .publication(&device.actor_id, &device.effective_scope, "realm-self-join")
+            .publication(&device.actor_id, &device.effective_scope, SELF_JOIN)
             .await?
         {
             if Self::accepted_publication(&saved)?.is_some() {
@@ -383,45 +431,43 @@ impl ManagedDeviceRuntime {
                     Err(invalid("the retained Realm join is no longer current"))
                 };
             }
-            if !Self::valid_unaccepted_realm_join_draft(&saved, device, &digest) {
+            if saved.input_digest != join.digest
+                || saved.device_operation_id != device.operation_id
+                || !join.matches(saved.event.event(), applet)
+            {
                 self.discard_unaccepted_publication(&publication_key, &raw, &saved)
                     .await?;
             }
         }
-        if let Some(event) = self
-            .retained_device_publication(device, "realm-self-join", &digest)
+        let event = match self
+            .retained_device_publication(device, SELF_JOIN, &join.digest)
             .await?
         {
-            self.submit_device_original(device, "realm-self-join", event)
-                .await?;
-            return Ok(());
+            Some(event) => event,
+            None => {
+                let installation_source = self.subject_installation_source(device).await?;
+                let intent = TypedEventDraft::<event_spec::MemberState>::new(
+                    device.effective_scope.clone(),
+                    device.actor_id.clone(),
+                    join.body.clone(),
+                )?
+                .with_applet_id(applet.clone())
+                .with_authorization_ref(installation_source.into())
+                .into_intent(arkret_canonical::Timestamp::now())?;
+                self.freeze_device_intent(device, SELF_JOIN, &join.digest, intent)
+                    .await?
+            }
+        };
+        // A concurrent publisher may have won the freeze CAS. Check the
+        // original it actually retained, even when the metadata digest matches.
+        if !join.matches(event.event(), applet) {
+            return Err(invalid(
+                "retained Realm join differs from requested membership",
+            ));
         }
-        let installation_source = self.subject_installation_source(device).await?;
-        let intent = TypedEventDraft::<event_spec::MemberState>::new(
-            device.effective_scope.clone(),
-            device.actor_id.clone(),
-            body,
-        )?
-        .with_applet_id(arkret::AppletId::new(self.edge.applet_id().to_owned())?)
-        .with_authorization_ref(installation_source.into())
-        .into_intent(arkret_canonical::Timestamp::now())?;
-        let event = self
-            .freeze_device_intent(device, "realm-self-join", &digest, intent)
-            .await?;
-        self.submit_device_original(device, "realm-self-join", event)
+        self.submit_device_original(device, SELF_JOIN, event)
             .await?;
         Ok(())
-    }
-
-    fn valid_unaccepted_realm_join_draft(
-        saved: &ManagedPublication,
-        device: &ManagedDevice,
-        expected_digest: &str,
-    ) -> bool {
-        saved.outcome.is_none()
-            && saved.input_digest == expected_digest
-            && saved.device_operation_id == device.operation_id
-            && arkret_event_draft::validate_event_for_submit(saved.event.event()).is_ok()
     }
 
     async fn discard_unaccepted_publication(

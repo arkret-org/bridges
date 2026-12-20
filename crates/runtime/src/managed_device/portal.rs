@@ -12,25 +12,28 @@ pub enum PortalAccess {
     Write,
 }
 
+fn configured_gateway(
+    gateways: &[arkret_wire::RealmActorId],
+    realm: &arkret::RealmId,
+) -> Result<ActorId> {
+    let mut candidates = gateways.iter().filter(|id| &id.realm_id == realm);
+    let gateway = candidates.next().ok_or_else(|| {
+        BridgeError::Config(format!(
+            "managed_actor_authoring.gateway_actors has no gateway for {realm}"
+        ))
+    })?;
+    if candidates.next().is_some() {
+        return Err(BridgeError::Config(format!(
+            "multiple gateways configured for {realm}"
+        )));
+    }
+    Ok(ActorId::realm(gateway.clone()))
+}
+
 impl ManagedDeviceRuntime {
     /// Resolve the configured gateway only from accepted local custody.
     pub async fn gateway_for_realm(&self, realm: &arkret::RealmId) -> Result<ActorId> {
-        let mut candidates = self
-            .edge
-            .gateways()
-            .iter()
-            .filter(|id| &id.realm_id == realm);
-        let gateway = candidates.next().ok_or_else(|| {
-            BridgeError::Config(format!(
-                "managed_actor_authoring.gateway_actors has no gateway for {realm}"
-            ))
-        })?;
-        if candidates.next().is_some() {
-            return Err(BridgeError::Config(format!(
-                "multiple gateways configured for {realm}"
-            )));
-        }
-        let actor = ActorId::realm(gateway.clone());
+        let actor = configured_gateway(self.edge.gateways(), realm)?;
         if !self.authoring.managed_actor_ids().await?.contains(&actor) {
             return Err(invalid("configured gateway is not under local management"));
         }
@@ -191,6 +194,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    #[test]
+    fn multiple_gateways_in_one_realm_are_ambiguous() {
+        let realm = |seed| {
+            arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
+                arkret_canonical::DigestSuite::Sha256,
+                [seed; 32],
+            ))
+        };
+        let gateway =
+            |realm, id: &str| arkret_wire::RealmActorId::new(realm, id.parse().unwrap()).unwrap();
+        let one = gateway(realm(1), "ak:did_core:webvh:zone");
+        let other = gateway(realm(2), "ak:did_core:webvh:ztwo");
+        let conflicting = gateway(realm(1), "ak:did_core:webvh:zthree");
+        assert!(configured_gateway(&[], &realm(1)).is_err());
+        assert_eq!(
+            configured_gateway(&[one.clone(), other], &realm(1)).unwrap(),
+            ActorId::realm(one.clone())
+        );
+        assert!(configured_gateway(&[one, conflicting], &realm(1)).is_err());
+    }
+
     #[test]
     fn signed_portal_roundtrip_requires_exact_instance_and_location() {
         let location = json!({"protocol":"teams","instance_id":"A","location_id":"C"});

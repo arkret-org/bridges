@@ -1,5 +1,24 @@
 use super::*;
 
+/// Only a successful negative disclosure can authorize the normal path to
+/// attempt creation. A cached identity never overrides current authority.
+async fn resolve_sender(
+    creation_only: bool,
+    local: Option<&arkret_wire::GhostActorId>,
+    lookup: impl Future<Output = Result<Option<arkret_wire::GhostActorId>>>,
+) -> Result<Option<arkret_wire::GhostActorId>> {
+    if creation_only {
+        return Ok(local.cloned());
+    }
+    let current = lookup.await?;
+    if local.is_some() && local != current.as_ref() {
+        return Err(BridgeError::Database(
+            "Ghost authority differs from the persisted identity".into(),
+        ));
+    }
+    Ok(current)
+}
+
 impl MessageContext {
     /// Probe only this protocol and instance. An explicit thread location
     /// takes precedence over the container when the vendor supplies one.
@@ -230,17 +249,13 @@ impl MessageContext {
                     .contains(realm);
                 // Creation does not grant disclosure. Select this mode before any
                 // request; never turn a denial, conflict or outage into a create.
-                let resolved = if creation_only {
-                    local.as_ref().map(|row| row.arkret_actor_id.clone())
-                } else {
-                    self.inner.edge.resolve_ghost(&query).await?
-                };
+                let resolved = resolve_sender(
+                    creation_only,
+                    local.as_ref().map(|row| &row.arkret_actor_id),
+                    self.inner.edge.resolve_ghost(&query),
+                )
+                .await?;
                 if let Some(mapping) = local {
-                    if resolved.as_ref() != Some(&mapping.arkret_actor_id) {
-                        return Err(BridgeError::Database(
-                            "Ghost authority differs from the persisted identity".into(),
-                        ));
-                    }
                     return Ok(mapping.arkret_actor_id);
                 }
                 let (actor_id, creation, display) = if let Some(actor_id) = resolved {
@@ -737,5 +752,65 @@ impl MessageContext {
             })
             .await?;
         Ok(event_id)
+    }
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+
+    fn ghost(seed: u8) -> arkret_wire::GhostActorId {
+        let realm = RealmId::from_event_id(&arkret::EventId::from_digest(
+            arkret::DigestSuite::Sha256,
+            [5; 32],
+        ));
+        arkret_wire::GhostActorId::new(arkret_wire::RealmGhostId::from_creation(
+            realm,
+            &arkret::EventId::from_digest(arkret::DigestSuite::Sha256, [seed; 32]),
+        ))
+    }
+
+    #[tokio::test]
+    async fn sender_disclosure_is_checked_again_after_local_binding() {
+        let actor = ghost(1);
+        let cached = resolve_sender(false, None, async { Ok(Some(actor.clone())) })
+            .await
+            .unwrap();
+        assert_eq!(cached.as_ref(), Some(&actor));
+        for local in [None, cached.as_ref()] {
+            for reason in ["forbidden", "revoked", "unavailable"] {
+                assert!(matches!(
+                    resolve_sender(false, local, async { Err(BridgeError::App(reason.into())) }).await,
+                    Err(BridgeError::App(detail)) if detail == reason
+                ));
+            }
+        }
+        assert!(
+            resolve_sender(false, cached.as_ref(), async { Ok(None) })
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_sender(false, cached.as_ref(), async { Ok(Some(ghost(2))) })
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_sender(false, None, async { Ok(None) })
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn creation_only_never_requests_disclosure() {
+        let actor = ghost(1);
+        for local in [None, Some(&actor)] {
+            let selected = resolve_sender(true, local, async { panic!("unexpected lookup") })
+                .await
+                .unwrap();
+            assert_eq!(selected.as_ref(), local);
+        }
     }
 }

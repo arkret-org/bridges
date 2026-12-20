@@ -40,6 +40,7 @@
 pub mod app;
 #[cfg(feature = "managed-authoring")]
 pub mod applet_configuration;
+mod applet_ingress;
 mod arkret_edge;
 mod authoring;
 pub use arkret_bridge_scheduling::{backoff, queue};

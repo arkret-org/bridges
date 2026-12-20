@@ -146,6 +146,21 @@ Service 轮换时原子替换完整公开历史与当前签名密钥后重启，
 进一步限制为仅可信 Arkret server 访问,并对 `/metrics` 做内网或认证访问控制。若需把 admin/edge
 面也对外(如 arkret server 在另一网段),显式设置 `admin_bind` 即可,但应自行收敛网络层暴露面。
 
+签名校验使用 `arkret.applet_base_url` 中的公开 HTTPS 协议、主机、端口和路径前缀。
+例如该值为 `https://shared.example/services/bridge/` 时，反向代理须保留公开 Host，
+仅去除 `/services/bridge` 前缀一次，再把 `/_arkret/edge/applets/…` 交给 Bridge。
+路径转义、查询参数次序、重复键和空值须原样保留。转发头不能改变签名目标。
+
+`arkret.trusted_station_domains` 按 Station Service ID 绑定信任域。启动站点与本域预置验签密钥所属站点
+默认使用 `arkret.trust_domain`。跨域站点及其他新治理站点须显式登记，签名校验仍要求已接受的密钥或有效治理证据。
+同域调用省略域头，跨域调用同时签署来源域与目标域。登记前应通过受信服务描述核对域值。
+
+```yaml
+arkret:
+  trusted_station_domains:
+    "ak:did_core:webvh:zstation": "ak:trust_domain:station.example"
+```
+
 **DID binding 失效(operator 命令面)**:spec `identity/did-usage-and-verification.md`
 §5.6 要求 rotation / deactivation / witness fork / explicit revocation **必须**使受影响的
 DID binding 失效。bridge 不持有 resolver、也收不到上游 rotation 通知,因此**该义务的运行时

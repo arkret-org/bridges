@@ -258,8 +258,7 @@ async fn sweeping_a_did_with_no_acceptance_is_an_idempotent_success() {
     assert_eq!(body["invalidated_bindings"], json!(0));
 }
 
-#[tokio::test]
-async fn service_describe_validates_service_kind_and_advertises_applet_bundle() {
+fn applet_web_config() -> Config {
     let now = arkret_canonical::Timestamp::now();
     let identity = arkret_test_kit::service_identity::ServiceIdentityFixture::webvh_applet_service(
         &"https://applet.example/".parse().unwrap(),
@@ -291,6 +290,12 @@ async fn service_describe_validates_service_kind_and_advertises_applet_bundle() 
     }))
     .unwrap();
     config.arkret.service_resolution = Some(identity.resolution);
+    config
+}
+
+#[tokio::test]
+async fn service_describe_validates_service_kind_and_advertises_applet_bundle() {
+    let config = applet_web_config();
     let db_path =
         std::env::temp_dir().join(format!("arkret-web-describe-{}.redb", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
@@ -334,4 +339,185 @@ async fn service_describe_validates_service_kind_and_advertises_applet_bundle() 
         bad_body["type"],
         json!("https://arkret.org/problems/param_invalid")
     );
+}
+
+#[test]
+fn signed_target_uses_public_mount_and_original_query_only_once() {
+    let mut req = Request::new();
+    req.set_uri(
+        "/_arkret/edge/applets/realms/a%2Fb?q=a%20b&q=+&x=%2f"
+            .parse()
+            .unwrap(),
+    );
+    req.headers_mut()
+        .insert("host", "shared.example:8443".parse().unwrap());
+    req.headers_mut()
+        .insert("x-forwarded-proto", "http".parse().unwrap());
+    req.headers_mut()
+        .insert("x-forwarded-host", "other.example".parse().unwrap());
+    let base = "https://shared.example:8443/services/one/";
+    let target = request_target(&req, base).ok().unwrap();
+    assert_eq!(
+        target.path,
+        "/services/one/_arkret/edge/applets/realms/a%2Fb"
+    );
+    assert_eq!(
+        target.target_uri,
+        "https://shared.example:8443/services/one/_arkret/edge/applets/realms/a%2Fb?q=a%20b&q=+&x=%2f"
+    );
+    assert_eq!(target.authority, "shared.example:8443");
+    assert!(request_target(&req, "https://other.example/").is_err());
+    assert!(request_target(&req, "https://shared.example:8443/?q=1").is_err());
+    req.set_uri("/services/one/_arkret/edge/applets/ping".parse().unwrap());
+    assert!(request_target(&req, base).is_err());
+    req.set_uri(
+        "https://other.example/_arkret/edge/applets/ping"
+            .parse()
+            .unwrap(),
+    );
+    assert!(request_target(&req, base).is_err());
+    req.set_uri("/_arkret/edge/applets/ping".parse().unwrap());
+    req.headers_mut()
+        .append("host", "shared.example:8443".parse().unwrap());
+    assert!(request_target(&req, base).is_err());
+    req.headers_mut().remove("host");
+    assert!(request_target(&req, base).is_err());
+}
+
+#[test]
+fn shared_ingress_checks_signed_domains_public_mount_query_and_revocation() {
+    use arkret::http_signature::{SignedRequestParts, sign_http_message_for_scenario};
+
+    use crate::applet_ingress::DOMAIN_HEADERS;
+    let mut config = applet_web_config();
+    let local = trust_domain();
+    let remote = TrustDomainId::new("ak:trust_domain:station.example").unwrap();
+    let source = project_did_to_core_id(&server_did()).unwrap();
+    let destination = project_did_to_core_id(&config.arkret.service_did).unwrap();
+    config.arkret.trust_domain = local.clone();
+    config.arkret.applet_base_url = "https://shared.example/bridge".into();
+    config
+        .arkret
+        .trusted_station_domains
+        .insert(source.clone(), remote.clone());
+    let authority = authority();
+    let now = Timestamp::now();
+    seed_source_service(&authority, 7, now);
+    let parts = SignedRequestParts {
+        method: "GET".into(),
+        target_uri: "https://shared.example/bridge/_arkret/edge/applets/ping?a=1&a=2".into(),
+        authority: "shared.example".into(),
+        path: "/bridge/_arkret/edge/applets/ping".into(),
+        headers: vec![
+            ("source-service-id".into(), source.to_string()),
+            ("destination-service-id".into(), destination.to_string()),
+            ("source-trust-domain".into(), remote.to_string()),
+            ("destination-trust-domain".into(), local.to_string()),
+        ],
+        body_digest: None,
+    };
+    let signed_get = |components: &[&str]| {
+        let signed = sign_http_message_for_scenario(
+            &parts,
+            HttpSignatureScenario::ServiceToServiceV1,
+            components,
+            "sig1",
+            server_verification_method().as_str(),
+            now.as_second(),
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        )
+        .unwrap();
+        let mut req = Request::new();
+        req.set_uri("/_arkret/edge/applets/ping?a=1&a=2".parse().unwrap());
+        for (name, value) in parts.headers.clone().into_iter().chain([
+            ("host".into(), parts.authority.clone()),
+            ("signature-input".into(), signed.signature_input_header),
+            ("signature".into(), signed.signature_header),
+        ]) {
+            req.headers_mut().insert(
+                name.parse::<salvo::http::header::HeaderName>().unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        req
+    };
+    let verify = |req: &Request| verify_http_applet_get_request(req, &config, authority.bindings());
+    let mut req = signed_get(&DOMAIN_HEADERS);
+    verify(&req).unwrap_or_else(|error| panic!("{}", error.message));
+    assert!(verify(&signed_get(&[])).is_err());
+    req.set_uri("/_arkret/edge/applets/ping?a=2&a=1".parse().unwrap());
+    assert!(verify(&req).is_err());
+    let mut req = signed_get(&DOMAIN_HEADERS);
+    req.headers_mut()
+        .insert("idempotency-key", "unsigned".parse().unwrap());
+    assert!(verify(&req).is_err());
+    authority.invalidate_did(&server_did());
+    assert!(verify(&signed_get(&DOMAIN_HEADERS)).is_err());
+}
+
+#[cfg(feature = "managed-authoring")]
+#[tokio::test]
+async fn managed_only_and_full_hosts_advertise_only_their_mounted_surfaces() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = crate::FileAuthoringStore::new(directory.path().join("author.redb")).unwrap();
+    let edge =
+        Arc::new(crate::ArkretEdge::new(Arc::new(applet_web_config()), Arc::new(store)).unwrap());
+    let vault = crate::manager_archive::ManagerArchiveVault::open(
+        &directory.path().join("archive.redb"),
+        arkret::KeyBytes::new(vec![0x44; 32]),
+    )
+    .unwrap();
+    let manager = Arc::new(
+        crate::managed_actor_authoring::ManagedActorManagerService::new(
+            edge.clone(),
+            Arc::new(vault),
+        )
+        .unwrap(),
+    );
+    for full in [false, true] {
+        let router = if full {
+            managed_applet_host_router_with_manager(edge.clone(), manager.clone())
+        } else {
+            managed_applet_router_with_manager(edge.clone(), manager.clone())
+        }
+        .unwrap();
+        let service = salvo::Service::new(router);
+        let mut description =
+            TestClient::get("https://applet.example/_arkret/describe?service_kind=applet_service")
+                .send(&service)
+                .await;
+        assert_eq!(description.status_code, Some(StatusCode::OK));
+        let body: Value = description.take_json().await.unwrap();
+        let mut bundles =
+            vec![arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_SERVICE_RESOLUTION_V1];
+        if full {
+            bundles.push(arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_APPLET_CURRENT_V1);
+        }
+        bundles.sort_unstable();
+        assert_eq!(body["supported_operation_bundles"], json!(bundles));
+        let ping = TestClient::get("https://applet.example/_arkret/edge/applets/ping")
+            .send(&service)
+            .await;
+        assert_eq!(
+            ping.status_code,
+            Some(if full {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::NOT_FOUND
+            })
+        );
+        for path in ["transactions", "configurations/execute"] {
+            let unsigned = TestClient::post(format!(
+                "https://applet.example/_arkret/edge/applets/{path}"
+            ))
+            .json(&json!({}))
+            .send(&service)
+            .await;
+            assert_eq!(
+                unsigned.status_code,
+                Some(StatusCode::UNAUTHORIZED),
+                "{path}"
+            );
+        }
+    }
 }

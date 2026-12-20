@@ -175,17 +175,22 @@ impl ArkretEdge {
                 "Service HTTP key differs from the producer key".into(),
             ));
         }
-        let client = client.with_service_http_signer(
-            service_actor_id.clone(),
-            station_id.clone(),
-            arkret::http_client::HttpMessageSigner::new(
-                config
-                    .arkret
-                    .verification_method_for(&service_did)?
-                    .to_string(),
-                http_key,
-            ),
-        );
+        let client = client
+            .with_service_http_signer(
+                service_actor_id.clone(),
+                station_id.clone(),
+                arkret::http_client::HttpMessageSigner::new(
+                    config
+                        .arkret
+                        .verification_method_for(&service_did)?
+                        .to_string(),
+                    http_key,
+                ),
+            )
+            .with_service_trust_domains(
+                config.arkret.trust_domain.clone(),
+                config.arkret.station_domain(&station_id)?.clone(),
+            );
 
         Ok(Self {
             config,
@@ -785,18 +790,9 @@ impl BridgeAppletHandler {
         resolver: Option<Arc<dyn AppletResolver>>,
         did_authority: Arc<DidAuthority>,
     ) -> Result<Self> {
-        let management_url = url::Url::parse(&edge.config.arkret.applet_base_url)
-            .map_err(|error| BridgeError::Config(format!("applet_base_url: {error}")))?;
-        if management_url.scheme() != "https"
-            || management_url.host_str().is_none()
-            || !management_url.username().is_empty()
-            || management_url.password().is_some()
-            || management_url.fragment().is_some()
-        {
-            return Err(BridgeError::Config(
-                "applet_base_url requires HTTPS without credentials or fragment".into(),
-            ));
-        }
+        let management_url =
+            crate::applet_ingress::public_base(&edge.config.arkret.applet_base_url)
+                .map_err(|error| BridgeError::Config(format!("applet_base_url: {error}")))?;
         let service_did = edge.service_did.clone();
         let mut supported_operation_bundles = vec![
             arkret_wire::OperationBundleDescriptor::APPLET_SERVICE_SERVICE_RESOLUTION_V1.to_owned(),

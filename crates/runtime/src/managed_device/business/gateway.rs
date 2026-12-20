@@ -126,17 +126,13 @@ impl ManagedDeviceRuntime {
                 && matches!(&grant.subject,CapabilitySubject::Actor(actor) if actor==who)
                 && parent_scope_candidate(grant, scope)
                 && grant.actions.iter().any(|a| a == action)
-                && current.constraint_kind == GrantConstraintKind::AuthorityControl
-                && current.effect == GrantConstraintEffect::Allow
-                && current.applet_id.as_ref() == Some(self.edge.applet_identifier())
-                && current.registration_epoch.is_some()
-                && current.executed_by.as_ref() == Some(who)
-                && (current.applies_to_actions.is_empty()
-                    || current.applies_to_actions.iter().any(|a| a == action))
-                && current
-                    .allowed_channel_bindings
-                    .as_ref()
-                    .is_some_and(|b| b.contains(&binding)))
+                && applet_authority_permits(
+                    current,
+                    self.edge.applet_identifier(),
+                    who,
+                    action,
+                    Some(&binding),
+                ))
             .then(|| current.clone())
         };
         for row in &children.grants {

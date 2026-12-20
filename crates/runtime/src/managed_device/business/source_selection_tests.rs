@@ -87,7 +87,40 @@ fn realm_self_join_payload_binds_realm_id_and_rejects_mismatched_scope() {
     let device = arkret::DeviceId::new("ak:device:0196419b-0000-7000-8000-000000000007").unwrap();
     let method = arkret::DidUrl::new(format!("{did}#{device}")).unwrap();
     let actor = ActorId::realm(arkret::RealmActorId::new(realm.clone(), principal).unwrap());
-    let payload = arkret::MembershipPayload::join_realm(realm.clone(), actor.clone());
+    let scope = ScopeRef::Realm {
+        realm_id: realm.clone(),
+    };
+    let join = RealmJoin::new(&actor, &scope).unwrap();
+    let payload = join.body.clone();
+    let other_scope = ScopeRef::Realm {
+        realm_id: other_realm.clone(),
+    };
+    assert!(RealmJoin::new(&actor, &other_scope).is_err());
+    assert!(
+        RealmJoin::new(
+            &actor,
+            &ScopeRef::RealmControl {
+                realm_id: realm.clone()
+            }
+        )
+        .is_err()
+    );
+    let other_actor = ActorId::realm(
+        arkret::RealmActorId::new(
+            other_realm.clone(),
+            arkret::project_did_to_core_id(&did).unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_ne!(
+        join.digest,
+        RealmJoin::new(&other_actor, &other_scope).unwrap().digest
+    );
+    assert_eq!(
+        join.digest,
+        canonical_sha256(&(&actor, &realm, "realm-self-join")).unwrap()
+    );
+    let applet = arkret::AppletId::new("ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbb").unwrap();
     let draft = TypedEventDraft::<event_spec::MemberState>::new(
         ScopeRef::Realm {
             realm_id: realm.clone(),
@@ -95,7 +128,15 @@ fn realm_self_join_payload_binds_realm_id_and_rejects_mismatched_scope() {
         actor.clone(),
         payload.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_applet_id(applet.clone())
+    .with_authorization_ref(
+        arkret::GrantId::from_event_id(&arkret::EventId::from_digest(
+            arkret_canonical::DigestSuite::Sha256,
+            [74; 32],
+        ))
+        .into(),
+    );
     let mut authored = draft
         .author_with_digest_suite(
             arkret_canonical::Timestamp::now(),
@@ -115,6 +156,15 @@ fn realm_self_join_payload_binds_realm_id_and_rejects_mismatched_scope() {
     )
     .unwrap();
     arkret_event_draft::validate_event_for_submit(authored.event()).unwrap();
+    assert!(join.matches(authored.event(), &applet));
+    let mut wrong_member = authored.event().clone();
+    wrong_member
+        .payload
+        .insert("member_actor_id".into(), serde_json::json!(other_actor));
+    assert!(!join.matches(&wrong_member, &applet));
+    let mut wrong_kind = authored.event().clone();
+    wrong_kind.kind = arkret::EventKind::MessageCreate;
+    assert!(!join.matches(&wrong_kind, &applet));
     assert_eq!(
         authored.event().payload.get("realm_id"),
         Some(&serde_json::json!(realm))
@@ -156,4 +206,46 @@ fn realm_self_join_payload_binds_realm_id_and_rejects_mismatched_scope() {
     )
     .unwrap();
     assert!(arkret_event_draft::validate_event_for_submit(legacy_authored.event()).is_err());
+    assert!(!join.matches(legacy_authored.event(), &applet));
+}
+
+#[test]
+fn gateway_requires_current_executor_and_explicit_channel_and_strand() {
+    let applet = arkret::AppletId::new("ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbb").unwrap();
+    let event =
+        |seed| arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256, [seed; 32]);
+    let realm = arkret::RealmId::from_event_id(&event(31));
+    let gateway = ActorId::realm(
+        arkret::RealmActorId::new(realm, "ak:did_core:webvh:zbot".parse().unwrap()).unwrap(),
+    );
+    let service = ActorId::service("ak:did_core:web:applet.example".parse().unwrap());
+    let channel = GhostChannelBinding {
+        protocol: "slack".into(),
+        instance_id: "team".into(),
+        location_id: "channel".into(),
+        strand_id: arkret::StrandId::from_event_id(&event(32)),
+    };
+    let mut grant = GrantConstraint::new(
+        GrantConstraintKind::AuthorityControl,
+        GrantConstraintEffect::Allow,
+    );
+    grant.constraint_subkind = Some(GrantConstraintSubkind::AppletAuthority);
+    grant.applet_id = Some(applet.clone());
+    grant.executed_by = Some(gateway.clone());
+    grant.registration_epoch = Some(format!("sha256:{}", "4".repeat(64)).parse().unwrap());
+    let permitted = |grant: &GrantConstraint, actor: &ActorId, binding: &GhostChannelBinding| {
+        applet_authority_permits(grant, &applet, actor, "ak.message.create", Some(binding))
+    };
+    assert!(!permitted(&grant, &gateway, &channel));
+    grant.allowed_channel_bindings = Some(vec![channel.clone()]);
+    assert!(permitted(&grant, &gateway, &channel));
+    assert!(!permitted(&grant, &service, &channel));
+    let mut other = channel.clone();
+    other.location_id = "other".into();
+    assert!(!permitted(&grant, &gateway, &other));
+    other = channel.clone();
+    other.strand_id = arkret::StrandId::from_event_id(&event(33));
+    assert!(!permitted(&grant, &gateway, &other));
+    grant.registration_epoch = None;
+    assert!(!permitted(&grant, &gateway, &channel));
 }

@@ -168,6 +168,12 @@ pub struct ArkretConfig {
     /// Bootstrap Station identity for outbound authoring. Inbound signed calls
     /// use the locally accepted source keys and verified Realm governance.
     pub trusted_server_did: Did,
+    /// Explicit Station service-ID to domain bindings. The bootstrap Station
+    /// and keys pinned under this Bridge's own domain are local unless listed.
+    /// A newly discovered governance Station requires a binding here.
+    #[serde(default)]
+    pub trusted_station_domains:
+        std::collections::BTreeMap<arkret::DidCoreId, arkret::TrustDomainId>,
     /// Static DID verification-method public keys accepted for HTTP message
     /// signatures and event envelope proofs on transaction pushes.
     #[serde(default)]
@@ -304,6 +310,28 @@ impl fmt::Debug for ManagedActorAuthoringConfig {
 }
 
 impl ArkretConfig {
+    pub(crate) fn station_domain(
+        &self,
+        station: &arkret::DidCoreId,
+    ) -> Result<&arkret::TrustDomainId> {
+        if let Some(domain) = self.trusted_station_domains.get(station) {
+            return Ok(domain);
+        }
+        if arkret::project_did_to_core_id(&self.trusted_server_did)? == *station {
+            return Ok(&self.trust_domain);
+        }
+        for pin in &self.trusted_verification_methods {
+            let did = arkret::verification_method_did(pin.verification_method.as_str())
+                .map_err(|error| BridgeError::Config(error.to_string()))?;
+            if arkret::project_did_to_core_id(&did)? == *station {
+                return Ok(&self.trust_domain);
+            }
+        }
+        Err(BridgeError::Config(format!(
+            "no trusted Station domain for {station}"
+        )))
+    }
+
     /// The `#fragment` of the configured signing verification method.
     ///
     /// `verification_method_fragment` is configured as a bare fragment (`#key-1`) of
@@ -640,6 +668,21 @@ arkret:
 {extra}
 "##
         )
+    }
+
+    #[test]
+    fn unknown_station_cannot_select_a_domain_with_headers() {
+        let yaml = minimal_config(
+            "  trusted_station_domains:\n    'ak:did_core:webvh:zother': 'ak:trust_domain:other.example'",
+        );
+        let config = Config::from_yaml_with_base_dir(&yaml, None).unwrap().arkret;
+        let other = arkret::DidCoreId::new("ak:did_core:webvh:zother").unwrap();
+        assert_eq!(
+            config.station_domain(&other).unwrap().as_str(),
+            "ak:trust_domain:other.example"
+        );
+        let unknown = arkret::DidCoreId::new("ak:did_core:webvh:zunknown").unwrap();
+        assert!(config.station_domain(&unknown).is_err());
     }
 
     #[test]
