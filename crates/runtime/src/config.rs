@@ -243,10 +243,10 @@ impl ManagedDeviceBootstrapConfig {
                 .any(|action| matches!(action, Action::MessageCreate | Action::StrandCreate))
         {
             for action in [
-                Action::SelfKeysBackupsResourceReplaceV1,
-                Action::SelfKeysBackupsReadListV1,
+                Action::SelfKeysBackupResourceReplaceV1,
+                Action::SelfKeysBackupReadListV1,
                 Action::SelfKeysBackupUnlockChallengeCommandIssueV1,
-                Action::SelfKeysBackupsCommandUnlockV1,
+                Action::SelfKeysBackupCommandUnlockV1,
             ] {
                 if !self.actions.contains(&action) {
                     return Err(BridgeError::Config(format!(
@@ -608,10 +608,10 @@ mod tests {
     fn encrypted_publishers_require_each_explicit_backup_capability() {
         use arkret_wire::CapabilityActionId as Action;
         let backup_actions = [
-            Action::SelfKeysBackupsResourceReplaceV1,
-            Action::SelfKeysBackupsReadListV1,
+            Action::SelfKeysBackupResourceReplaceV1,
+            Action::SelfKeysBackupReadListV1,
             Action::SelfKeysBackupUnlockChallengeCommandIssueV1,
-            Action::SelfKeysBackupsCommandUnlockV1,
+            Action::SelfKeysBackupCommandUnlockV1,
         ];
         for publisher in [Action::MessageCreate, Action::StrandCreate] {
             let mut actions = vec![publisher];

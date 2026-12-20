@@ -1,3 +1,4 @@
+use arkret::ScopeRef;
 use arkret_models_applet::AppletRegistrationPayload;
 use arkret_models_applet::applet_installation_authority::{
     AppletAuthorityMaterialRequestBody, AppletAuthorityMaterialResponseBody,
@@ -11,7 +12,6 @@ use arkret_models_kernel::governance::grant_constraint::{
 };
 
 use crate::{BridgeError, Result};
-use arkret::ScopeRef;
 
 fn invalid(detail: impl std::fmt::Display) -> BridgeError {
     BridgeError::Database(detail.to_string())

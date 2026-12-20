@@ -191,9 +191,13 @@ async fn imessage_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let Some(body) = webhook::json_body(req, res).await else {
         return;
     };
-    let Some(kind @ ("new-message" | "updated-message")) = body["type"].as_str() else {
-        webhook::ok_json(res, json!({"ok":true}));
-        return;
+    let event_kind = match body["type"].as_str() {
+        Some("new-message") => BlueBubblesWebhookKind::NewMessage,
+        Some("updated-message") => BlueBubblesWebhookKind::UpdatedMessage,
+        _ => {
+            webhook::ok_json(res, json!({"ok":true}));
+            return;
+        }
     };
     let Some(guid) = webhook::str_at(&body, "/data/guid").and_then(|s| message_guid(s).ok()) else {
         webhook::bad_request(res, "Invalid message GUID");
@@ -239,8 +243,19 @@ async fn imessage_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         webhook::bad_request(res, "Missing chat GUID");
         return;
     };
-    let result = if kind == "updated-message" || is_associated(data) {
-        let Some((delivery, change)) = imessage_change(channel, user, guid.to_owned(), data, kind)
+    let associated = is_associated(data);
+    let result = if event_kind == BlueBubblesWebhookKind::UpdatedMessage || associated {
+        let input = BlueBubblesChangeInput {
+            kind: event_kind,
+            associated,
+            multi_part: data["partCount"].as_u64().is_some_and(|n| n > 1),
+            associated_guid: data["associatedMessageGuid"].as_str().map(str::to_owned),
+            associated_type: data["associatedMessageType"].as_str().map(str::to_owned),
+            date_retracted: data["dateRetracted"].as_u64().filter(|n| *n > 0),
+            date_edited: data["dateEdited"].as_u64().filter(|n| *n > 0),
+            text: webhook::non_empty_string_at(data, "/text"),
+        };
+        let Some((delivery, change)) = imessage_change(channel, user, guid.to_owned(), input)
         else {
             webhook::ok_json(res, json!({"ok":true}));
             return;
@@ -295,21 +310,37 @@ fn is_associated(data: &Value) -> bool {
             .is_some_and(|n| n != 0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlueBubblesWebhookKind {
+    NewMessage,
+    UpdatedMessage,
+}
+
+struct BlueBubblesChangeInput {
+    kind: BlueBubblesWebhookKind,
+    associated: bool,
+    multi_part: bool,
+    associated_guid: Option<String>,
+    associated_type: Option<String>,
+    date_retracted: Option<u64>,
+    date_edited: Option<u64>,
+    text: Option<String>,
+}
+
 fn imessage_change(
     app_channel: String,
     app_user: String,
     guid: String,
-    data: &Value,
-    kind: &str,
+    input: BlueBubblesChangeInput,
 ) -> Option<(String, InboundAppChange)> {
-    if data["partCount"].as_u64().is_some_and(|n| n > 1) {
+    if input.multi_part {
         return None;
     }
-    let (delivery, source_event_id, app_message_id, change) = match kind {
-        "new-message" => {
-            let raw = data["associatedMessageGuid"].as_str()?;
+    let (delivery, source_event_id, app_message_id, change) = match input.kind {
+        BlueBubblesWebhookKind::NewMessage => {
+            let raw = input.associated_guid.as_deref()?;
             let target = message_guid(raw.strip_prefix("p:0/").unwrap_or(raw)).ok()?;
-            let name = data["associatedMessageType"].as_str()?;
+            let name = input.associated_type.as_deref()?;
             let symbol = TAPBACKS
                 .iter()
                 .find(|(k, _)| *k == name.strip_prefix('-').unwrap_or(name))?
@@ -322,8 +353,8 @@ fn imessage_change(
             };
             (guid.clone(), Some(guid), target.to_owned(), change)
         }
-        "updated-message" if !is_associated(data) => {
-            if let Some(at) = data["dateRetracted"].as_u64().filter(|n| *n > 0) {
+        BlueBubblesWebhookKind::UpdatedMessage if !input.associated => {
+            if let Some(at) = input.date_retracted {
                 (
                     format!("retract/{guid}/{at}"),
                     None,
@@ -331,13 +362,13 @@ fn imessage_change(
                     AppMessageChange::Redact(AppDeleteReason::AppRecall),
                 )
             } else {
-                let at = data["dateEdited"].as_u64().filter(|n| *n > 0)?;
+                let at = input.date_edited?;
                 (
                     format!("edit/{guid}/{at}"),
                     None,
                     guid,
                     AppMessageChange::Revise {
-                        body: webhook::non_empty_string_at(data, "/text")?,
+                        body: input.text?,
                         mentioned_users: Vec::new(),
                     },
                 )

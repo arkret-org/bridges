@@ -175,22 +175,17 @@ impl ArkretEdge {
                 "Service HTTP key differs from the producer key".into(),
             ));
         }
-        let client = client
-            .with_service_http_signer(
-                service_actor_id.clone(),
-                station_id.clone(),
-                arkret::http_client::HttpMessageSigner::new(
-                    config
-                        .arkret
-                        .verification_method_for(&service_did)?
-                        .to_string(),
-                    http_key,
-                ),
-            )
-            .with_service_trust_domains(
-                config.arkret.trust_domain.clone(),
-                config.arkret.station_domain(&station_id)?.clone(),
-            );
+        let client = client.with_service_http_signer(
+            service_actor_id.clone(),
+            station_id.clone(),
+            arkret::http_client::HttpMessageSigner::new(
+                config
+                    .arkret
+                    .verification_method_for(&service_did)?
+                    .to_string(),
+                http_key,
+            ),
+        );
 
         Ok(Self {
             config,

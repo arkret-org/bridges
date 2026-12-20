@@ -325,8 +325,8 @@ Principal 原签授权；后台重试与重启沿用同一原件、exact 创建 
 Device接纳不授予业务权，也不自动加入 Realm。显式device.mls启用独立Welcome worker；消息stream、附件与回复由同一原生设备 runtime 分别核验和处理。
 
 启用 MLS 消息／portal 发布的 host 还须在 Controller 原签的相同 exact scope 中显式配置
-`ak.self.keys.backups.resource.replace.v1`、`ak.self.keys.backups.read.list.v1`、
-`ak.self.keys.backup.unlock_challenge.command.issue.v1`、`ak.self.keys.backups.command.unlock.v1`。
+`ak.self.keys.backup.resource.replace.v1`、`ak.self.keys.backup.read.list.v1`、
+`ak.self.keys.backup.unlock_challenge.command.issue.v1`、`ak.self.keys.backup.command.unlock.v1`。
 runtime 不自动扩 scope，也不为这四个 subject-only non-Event 动作铸造业务 Grant。
 这只是高层 publisher 所用操作的配置要求；服务端每次动作仍只检查其自身原签动作上界。
 

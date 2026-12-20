@@ -45,10 +45,10 @@ arkret:
         - ak.message.redact.own
         - ak.reaction.add
         - ak.reaction.remove
-        - ak.self.keys.backups.resource.replace.v1
-        - ak.self.keys.backups.read.list.v1
+        - ak.self.keys.backup.resource.replace.v1
+        - ak.self.keys.backup.read.list.v1
         - ak.self.keys.backup.unlock_challenge.command.issue.v1
-        - ak.self.keys.backups.command.unlock.v1
+        - ak.self.keys.backup.command.unlock.v1
   trusted_verification_methods:
     - verification_method: "did:webvh:QmUHdHGrwgaDsFUdnU7kJfRke5hroGNcomTLpdfSG4jhHH:arkret-server.example#key-1"
       public_key:

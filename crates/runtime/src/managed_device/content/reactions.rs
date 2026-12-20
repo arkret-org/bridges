@@ -97,9 +97,8 @@ pub(super) fn project(
         let routing = business::reaction::routing_context(
             group,
             &event.scope_ref,
-            event.kind.clone(),
             event.created_at,
-            &serde_json::json!({"key": body.key, "target_ref": target}),
+            Some((target.as_str(), body.key.as_str())),
         )?;
         if !matches!(routing, arkret::EventContentRoutingContext::Reaction {routing_tag, ..} if routing_tag == key)
         {

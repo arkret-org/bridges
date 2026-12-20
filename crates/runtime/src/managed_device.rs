@@ -628,8 +628,8 @@ impl ManagedDeviceRuntime {
                 .map_err(|_| invalid("Device clock predates UUID epoch"))?,
         );
         let mut p = DeviceAuthorizePayload {
-            account_generation_cert: None,
-            endpoint_capability_cert: None,
+            account_generation_certificate: None,
+            endpoint_capability_certificate: None,
             device_id,
             device_public_key_did: arkret_wire::DidKey::new(format!(
                 "did:key:{}",

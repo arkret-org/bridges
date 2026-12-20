@@ -32,6 +32,7 @@ fn run_in_private_archive() -> bool {
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &name, "--nocapture", "--color", "never"])
         .env(CHILD, "1")
+        .env("RUST_MIN_STACK", "16777216")
         .env(
             "ARKRET_MANAGER_ARCHIVE_DATABASE",
             scratch.join("archive/private.redb"),

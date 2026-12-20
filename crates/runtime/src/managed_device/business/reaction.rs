@@ -397,17 +397,13 @@ impl ManagedDeviceRuntime {
 pub(in crate::managed_device) fn routing_context(
     group: &ArkretMlsGroup,
     scope: &ScopeRef,
-    kind: EventKind,
     at: Timestamp,
-    value: &serde_json::Value,
+    reaction: Option<(&str, &str)>,
 ) -> Result<EventContentRoutingContext> {
-    if !matches!(kind, EventKind::ReactionAdd | EventKind::ReactionRemove) {
+    let Some((raw_target, emoji)) = reaction else {
         return Ok(EventContentRoutingContext::None);
-    }
-    let target_ref: MessageId = serde_json::from_value(value["target_ref"].clone())?;
-    let emoji = value["key"]
-        .as_str()
-        .ok_or_else(|| invalid("reaction key missing"))?;
+    };
+    let target_ref = MessageId::new(raw_target.to_owned())?;
     let routing_window = u64::try_from(at.as_millisecond()).map_err(invalid)? / 3_600_000;
     let root = derive_reaction_routing_root(group, scope).map_err(invalid)?;
     let key = derive_reaction_routing_key(

@@ -1,13 +1,15 @@
 //! A Connector token alone is not evidence of an activity's author or body.
-use crate::teams::{TEAMS_REACTIONS, TeamsApp};
+use std::collections::HashMap;
+
 use arkret_bridge_messaging::runtime::{BridgeError, Result};
 use arkret_bridge_messaging::{
     MessageContext, VendorTokenCheck, fetch_vendor_token, send_json_expect_status, webhook,
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
 use url::Url;
+
+use crate::teams::{TEAMS_REACTIONS, TeamsApp};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

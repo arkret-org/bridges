@@ -1,8 +1,10 @@
 //! HTTP policy for platform endpoints. DNS validation alone misses IP literals.
-use crate::{BridgeError, Result};
+use std::time::Duration;
+
 use arkret_egress_reqwest::EgressGuard;
 use reqwest::{Client, IntoUrl, Method, RequestBuilder, Url};
-use std::time::Duration;
+
+use crate::{BridgeError, Result};
 
 #[derive(Clone)]
 pub struct VendorHttp {

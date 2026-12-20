@@ -82,6 +82,76 @@ impl RealmJoin {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GhostPublicationSubject<'a> {
+    MessageCreate,
+    Message(&'a str),
+    Reaction { target_ref: &'a str, key: &'a str },
+    Unsupported,
+}
+
+trait ManagedContentPayload: Sized {
+    fn ghost_publication_subject(&self) -> GhostPublicationSubject<'_>;
+    fn reaction_routing(&self) -> Option<(&str, &str)> {
+        None
+    }
+    fn bind_created_at(self, _at: arkret_canonical::Timestamp) -> Self {
+        self
+    }
+}
+
+impl ManagedContentPayload for MessageCreatePayload {
+    fn ghost_publication_subject(&self) -> GhostPublicationSubject<'_> {
+        GhostPublicationSubject::MessageCreate
+    }
+}
+
+impl ManagedContentPayload for MessageRevisePayload {
+    fn ghost_publication_subject(&self) -> GhostPublicationSubject<'_> {
+        GhostPublicationSubject::Message(self.message_id.as_str())
+    }
+}
+
+impl ManagedContentPayload for MessageRedactPayload {
+    fn ghost_publication_subject(&self) -> GhostPublicationSubject<'_> {
+        GhostPublicationSubject::Message(self.message_id.as_str())
+    }
+}
+
+impl ManagedContentPayload for ReactionPayload {
+    fn ghost_publication_subject(&self) -> GhostPublicationSubject<'_> {
+        GhostPublicationSubject::Reaction {
+            target_ref: self.target_ref.as_str(),
+            key: self.key.as_str(),
+        }
+    }
+    fn reaction_routing(&self) -> Option<(&str, &str)> {
+        Some((self.target_ref.as_str(), self.key.as_str()))
+    }
+}
+
+impl ManagedContentPayload for ReactionRemovePayload {
+    fn ghost_publication_subject(&self) -> GhostPublicationSubject<'_> {
+        GhostPublicationSubject::Reaction {
+            target_ref: self.target_ref.as_str(),
+            key: self.key.as_str(),
+        }
+    }
+    fn reaction_routing(&self) -> Option<(&str, &str)> {
+        Some((self.target_ref.as_str(), self.key.as_str()))
+    }
+}
+
+impl ManagedContentPayload for StrandCreatePayload {
+    fn ghost_publication_subject(&self) -> GhostPublicationSubject<'_> {
+        GhostPublicationSubject::Unsupported
+    }
+    fn bind_created_at(mut self, at: arkret_canonical::Timestamp) -> Self {
+        self.object.created_at = at;
+        self
+    }
+}
+
 fn ghost_publication_slot(
     gateway: &ActorId,
     author: &ActorId,
@@ -89,29 +159,30 @@ fn ghost_publication_slot(
     kind: arkret::EventKind,
     external: &serde_json::Value,
     delivery_id: &str,
-    payload: &serde_json::Value,
+    subject: GhostPublicationSubject<'_>,
 ) -> Result<String> {
     if delivery_id.is_empty() {
         return Err(invalid("missing local delivery coordinate"));
     }
-    let (target, key) = match kind {
-        arkret::EventKind::ReactionAdd | arkret::EventKind::ReactionRemove => (
-            payload.get("target_ref"),
-            Some(
-                payload
-                    .get("key")
-                    .ok_or_else(|| invalid("reaction key missing"))?,
-            ),
-        ),
-        arkret::EventKind::MessageRevise | arkret::EventKind::MessageRedact => {
-            (payload.get("message_id"), None)
+    let (target, key): (serde_json::Value, Option<&str>) = match subject {
+        GhostPublicationSubject::Reaction { target_ref, key } => {
+            (serde_json::Value::String(target_ref.to_owned()), Some(key))
         }
-        arkret::EventKind::MessageCreate => (external.get("event_id"), None),
-        _ => return Err(invalid("unsupported Ghost publication")),
+        GhostPublicationSubject::Message(message_id) => {
+            (serde_json::Value::String(message_id.to_owned()), None)
+        }
+        GhostPublicationSubject::MessageCreate => (
+            external
+                .get("event_id")
+                .filter(|id| !id.is_null())
+                .cloned()
+                .ok_or_else(|| invalid("missing Ghost publication target"))?,
+            None,
+        ),
+        GhostPublicationSubject::Unsupported => {
+            return Err(invalid("unsupported Ghost publication"));
+        }
     };
-    let target = target
-        .filter(|id| !id.is_null())
-        .ok_or_else(|| invalid("missing Ghost publication target"))?;
     let digest = canonical_sha256(&(
         gateway,
         author,
@@ -119,7 +190,7 @@ fn ghost_publication_slot(
         kind,
         external,
         delivery_id,
-        target,
+        &target,
         key,
     ))?;
     Ok(format!("ghost-content/{digest}"))
@@ -136,31 +207,85 @@ fn ghost_batch_partitions_targets_and_reaction_steps_without_signed_action_ids()
     ));
     let scope = ScopeRef::realm(realm);
     let origin = serde_json::json!({"protocol":"test","instance_id":"tenant","location_id":"room"});
-    let slot = |kind, target: &str, emoji: &str, delivery: &str| {
-        ghost_publication_slot(
-            &actor,
-            &actor,
-            &scope,
-            kind,
-            &origin,
-            delivery,
-            &serde_json::json!({"target_ref":target,"message_id":target,"key":emoji}),
-        )
-        .unwrap()
+    let slot = |kind, subject: GhostPublicationSubject<'_>, delivery: &str| {
+        ghost_publication_slot(&actor, &actor, &scope, kind, &origin, delivery, subject).unwrap()
     };
     assert_ne!(
-        slot(MessageRevise, "A", "", "edit1"),
-        slot(MessageRevise, "A", "", "edit2")
+        slot(
+            MessageRevise,
+            GhostPublicationSubject::Message("A"),
+            "edit1"
+        ),
+        slot(
+            MessageRevise,
+            GhostPublicationSubject::Message("A"),
+            "edit2"
+        )
     );
     assert_ne!(
-        slot(MessageRedact, "A", "", "batch"),
-        slot(MessageRedact, "B", "", "batch")
+        slot(
+            MessageRedact,
+            GhostPublicationSubject::Message("A"),
+            "batch"
+        ),
+        slot(
+            MessageRedact,
+            GhostPublicationSubject::Message("B"),
+            "batch"
+        )
     );
-    let add = slot(ReactionAdd, "A", "new", "batch");
-    assert_ne!(add, slot(ReactionAdd, "B", "new", "batch"));
-    assert_ne!(add, slot(ReactionAdd, "A", "old", "batch"));
-    assert_ne!(add, slot(ReactionRemove, "A", "new", "batch"));
-    assert_eq!(add, slot(ReactionAdd, "A", "new", "batch"));
+    let add = slot(
+        ReactionAdd,
+        GhostPublicationSubject::Reaction {
+            target_ref: "A",
+            key: "new",
+        },
+        "batch",
+    );
+    assert_ne!(
+        add,
+        slot(
+            ReactionAdd,
+            GhostPublicationSubject::Reaction {
+                target_ref: "B",
+                key: "new",
+            },
+            "batch",
+        )
+    );
+    assert_ne!(
+        add,
+        slot(
+            ReactionAdd,
+            GhostPublicationSubject::Reaction {
+                target_ref: "A",
+                key: "old",
+            },
+            "batch",
+        )
+    );
+    assert_ne!(
+        add,
+        slot(
+            ReactionRemove,
+            GhostPublicationSubject::Reaction {
+                target_ref: "A",
+                key: "new",
+            },
+            "batch",
+        )
+    );
+    assert_eq!(
+        add,
+        slot(
+            ReactionAdd,
+            GhostPublicationSubject::Reaction {
+                target_ref: "A",
+                key: "new",
+            },
+            "batch",
+        )
+    );
 }
 
 /// Candidate selection for the registered finite terminal-child profile.
@@ -941,14 +1066,19 @@ impl ManagedDeviceRuntime {
         Ok(arkret::StrandId::from_event_id(&arkret::EventId::new(id)?))
     }
 
-    async fn submit_content<K: EventSpec, E: Serialize>(
+    async fn submit_content<K, E>(
         &self,
         actor: &ActorId,
         scope: &ScopeRef,
         content: K::Payload,
         external: E,
         ghost: Option<(&arkret_wire::GhostActorId, &str)>,
-    ) -> Result<String> {
+    ) -> Result<String>
+    where
+        K: EventSpec,
+        K::Payload: ManagedContentPayload,
+        E: Serialize,
+    {
         let author = if let Some((ghost, _)) = ghost {
             let realm = &ghost.realm_ghost_id().realm_id;
             if scope.as_realm_scope() != Some(realm)
@@ -977,7 +1107,7 @@ impl ManagedDeviceRuntime {
                 K::KIND,
                 &external,
                 delivery_id,
-                &serde_json::to_value(&content)?,
+                content.ghost_publication_subject(),
             )?
         } else {
             format!(
@@ -992,14 +1122,7 @@ impl ManagedDeviceRuntime {
             || arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now()),
             |(_, _, saved)| saved.event.created_at,
         );
-        let content = if K::KIND == arkret::EventKind::StrandCreate {
-            let mut strand: StrandCreatePayload =
-                serde_json::from_value(serde_json::to_value(&content)?)?;
-            strand.object.created_at = at;
-            serde_json::from_value(serde_json::to_value(strand)?)?
-        } else {
-            content
-        };
+        let content = content.bind_created_at(at);
         let digest = canonical_sha256(&(&author, scope, K::KIND, &content, &external))?;
         if let Some((_, _, saved)) = saved {
             if saved.event.actor_id != author || saved.input_digest != digest {
@@ -1043,7 +1166,10 @@ impl ManagedDeviceRuntime {
         scope: &ScopeRef,
         device: &ManagedDevice,
         intent: ContentIntent<K::Payload>,
-    ) -> Result<String> {
+    ) -> Result<String>
+    where
+        K::Payload: ManagedContentPayload,
+    {
         let ContentIntent {
             operation,
             digest,
@@ -1052,6 +1178,9 @@ impl ManagedDeviceRuntime {
             external: external_map,
             author,
         } = intent;
+        let reaction_target = content
+            .reaction_routing()
+            .map(|(target, emoji)| (target.to_owned(), emoji.to_owned()));
         // The only outgoing remove is an exact self-removal. It copies
         // active metadata and never touches MLS or the old ciphertext.
         let encrypt = !matches!(
@@ -1224,7 +1353,14 @@ impl ManagedDeviceRuntime {
                     &device.actor_id,
                     &endpoint,
                 );
-                let routing = reaction::routing_context(&group, scope, K::KIND, at, &value)?;
+                let routing = reaction::routing_context(
+                    &group,
+                    scope,
+                    at,
+                    reaction_target
+                        .as_ref()
+                        .map(|(target, emoji)| (target.as_str(), emoji.as_str())),
+                )?;
                 let mut seal = async |content_type: &str, bytes: &[u8]| -> Result<_> {
                     let path = if content_type == MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE {
                         "/payload/encrypted_content"

@@ -1,5 +1,5 @@
-//! A task queue serialized per conversation (channel/realm). It guarantees in-order delivery of messages
-//! within the same channel while different channels run in parallel.
+//! A task queue serialized per conversation (channel/realm). It guarantees in-order delivery of
+//! messages within the same channel while different channels run in parallel.
 
 use std::collections::HashMap;
 use std::future::Future;

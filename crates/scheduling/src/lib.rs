@@ -1,5 +1,6 @@
 //! Ordering and vendor backpressure without a database, HTTP host or identity store.
 use std::time::Duration;
+
 use tokio::time::Instant;
 
 pub mod backoff;

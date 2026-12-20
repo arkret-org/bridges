@@ -15,6 +15,7 @@ use arkret_bridge_messaging::{
 use async_trait::async_trait;
 use salvo::affix_state;
 use salvo::prelude::*;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// QQ bridge adapter.
@@ -45,6 +46,27 @@ impl OneBot {
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum OneBotMessageSegment<'a> {
+    Text { text: &'a str },
+    At { qq: &'a str },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "message_type", rename_all = "snake_case")]
+enum OneBotSendMessageBody<'a> {
+    Group {
+        group_id: i64,
+        message: Vec<OneBotMessageSegment<'a>>,
+    },
+    Private {
+        user_id: i64,
+        message: &'a str,
+        auto_escape: bool,
+    },
+}
+
 impl OneBot {
     async fn send_to_app(
         &self,
@@ -55,22 +77,20 @@ impl OneBot {
 
         let url = format!("{}/send_msg", self.onebot_url.trim_end_matches('/'));
         let body = msg.rendered_body(SenderRenderStyle::Plain);
-        let mut segments = vec![json!({"type":"text","data":{"text":body}})];
+        let mut segments = vec![OneBotMessageSegment::Text { text: &body }];
         for id in msg.mentioned_users.iter().filter(|id| qq_user(id)) {
-            segments.push(json!({"type":"at","data":{"qq":id}}));
+            segments.push(OneBotMessageSegment::At { qq: id });
         }
         let payload = match target {
-            QqTarget::Group(group_id) => json!({
-                "message_type": "group",
-                "group_id": group_id,
-                "message": segments,
-            }),
-            QqTarget::Private(user_id) => json!({
-                "message_type": "private",
-                "user_id": user_id,
-                "message": body,
-                "auto_escape": true,
-            }),
+            QqTarget::Group(group_id) => OneBotSendMessageBody::Group {
+                group_id,
+                message: segments,
+            },
+            QqTarget::Private(user_id) => OneBotSendMessageBody::Private {
+                user_id,
+                message: &body,
+                auto_escape: true,
+            },
         };
 
         let mut req = self.http.post(&url)?.json(&payload);

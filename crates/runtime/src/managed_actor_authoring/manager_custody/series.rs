@@ -213,8 +213,8 @@ impl ManagedActorManagerService {
                         RealmActorArchiveInventoryEntry::Series(entry)
                             if entry.effective_scope == *scope
                                 && entry.record.active_series_id == selected.active_series_id
-                                && entry.record.series_pointer_version
-                                    == selected.series_pointer_version
+                                && entry.record.series_pointer_revision
+                                    == selected.series_pointer_revision
                                 && entry.record.manager_ref.as_ref()
                                     == Some(&selected.manager_ref)
                                 && entry.record.recovery_ref.as_ref()
@@ -243,7 +243,7 @@ impl ManagedActorManagerService {
         }
         let version = previous.map_or(Ok(1), |record| {
             record
-                .series_pointer_version
+                .series_pointer_revision
                 .checked_add(1)
                 .ok_or_else(|| invalid("native series version exhausted"))
         })?;
@@ -315,7 +315,7 @@ impl ManagedActorManagerService {
             || record.manager_ref.as_ref() != Some(&manager_ref)
             || record.recovery_ref.as_ref() != Some(recovery_ref)
             || record.recipient_ref.as_ref() != Some(&recovery.content_backup_recipient_ref)
-            || record.series_pointer_version != version
+            || record.series_pointer_revision != version
             || record.previous_series_ids != previous_ids
         {
             return Err(invalid(
@@ -345,7 +345,7 @@ impl ManagedActorManagerService {
         let value: arkret_models_collaboration::RealmActorKeyBackupActiveSeriesValue =
             serde_json::from_value(value.clone())?;
         if value.active_series_id != record.active_series_id
-            || value.series_pointer_version != version
+            || value.series_pointer_revision != version
             || value.manager_ref != manager
             || record.recovery_ref.as_ref() != Some(&value.recovery_ref)
             || record.recipient_ref.as_ref() != Some(&value.recipient_ref)
