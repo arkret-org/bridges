@@ -1358,6 +1358,7 @@ impl ManagedDeviceRuntime {
                     &group,
                     scope,
                     at,
+                    &author,
                     reaction_target
                         .as_ref()
                         .map(|(target, emoji)| (target.as_str(), emoji.as_str())),

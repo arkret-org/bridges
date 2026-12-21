@@ -398,6 +398,7 @@ pub(in crate::managed_device) fn routing_context(
     group: &ArkretMlsGroup,
     scope: &ScopeRef,
     at: Timestamp,
+    actor: &ActorId,
     reaction: Option<(&str, &str)>,
 ) -> Result<EventContentRoutingContext> {
     let Some((raw_target, emoji)) = reaction else {
@@ -409,6 +410,7 @@ pub(in crate::managed_device) fn routing_context(
     let key = derive_reaction_routing_key(
         &root,
         &ReactionRoutingKeyContext {
+            actor_id: actor.clone(),
             effective_scope: scope.clone(),
             target_ref: target_ref.clone(),
             routing_window,

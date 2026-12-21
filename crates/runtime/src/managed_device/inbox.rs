@@ -767,7 +767,7 @@ impl ManagedDeviceRuntime {
             || request.welcome_digest != welcome.delivery.durable_receipt_digest()?
             || request.claim_id != welcome.delivery.keypackage_claim_ref
             || request.claim_id != claim.claim_id
-            || request.claim_request_id != claim.claim_request_id
+            || request.claim_request_token != claim.claim_request_token
             || request.recipient_id != claim.issuer_station_id
             || request.keypackage_ref != claim.keypackage_ref
             || request.effective_scope != claim.intended_scope

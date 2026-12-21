@@ -107,6 +107,7 @@ pub(super) fn project(
             group,
             &event.scope_ref,
             event.created_at,
+            &actor,
             Some((target.as_str(), emoji_key.as_str())),
         )?;
         if !matches!(routing, arkret::EventContentRoutingContext::Reaction {routing_tag, ..} if routing_tag == key)
