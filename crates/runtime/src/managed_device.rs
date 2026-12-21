@@ -30,6 +30,13 @@ use serde::{Deserialize, Serialize};
 use crate::managed_actor_authoring::{DeviceEdge, DeviceStore, ManagedActorAuthoringService};
 use crate::{ArkretEdge, BridgeError, Result, run_blocking};
 
+// Build nested device futures off the parent poll frame. The caller
+// awaits each step immediately, preserving device custody and cancellation.
+#[inline(never)]
+fn device_step<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 mod attachment;
 mod media;
 pub use media::{AttachmentWriter, VerifiedMedia};
@@ -353,16 +360,15 @@ impl ManagedDeviceRuntime {
         let original = self.authoring.managed_creation(actor).await?;
         let creation = &original.event;
         let scope = crate::managed_authoring::creation_payload(creation)?.creation_scope;
-        let current = self.control_state(actor).await?;
+        let current = device_step(|| self.control_state(actor)).await?;
         // A manager change or recovery retires the old generation without erasing
         // its Device/MLS custody. Bootstrap a separate authorization for this cut.
         let operation_id = format!(
             "initial-device/{}/{}",
             creation.event_id, current.generation
         );
-        if let Some(device) = self
-            .recover_initial_device(&actor_id, &operation_id, &scope)
-            .await?
+        if let Some(device) =
+            device_step(|| self.recover_initial_device(&actor_id, &operation_id, &scope)).await?
         {
             return Ok(device);
         }
@@ -377,16 +383,18 @@ impl ManagedDeviceRuntime {
                 actions: actions.to_vec(),
             },
         ])?;
-        self.authorize_initial_device(
-            InitialManagedDevicePlan {
-                operation_id,
-                actor_id,
-                scopes,
-                not_before: now,
-                expires_at,
-            },
-            &scope,
-        )
+        device_step(|| {
+            self.authorize_initial_device(
+                InitialManagedDevicePlan {
+                    operation_id,
+                    actor_id,
+                    scopes,
+                    not_before: now,
+                    expires_at,
+                },
+                &scope,
+            )
+        })
         .await
     }
 

@@ -19,6 +19,7 @@ pub(super) struct ScopeStream {
     scope: ScopeRef,
     head: CommitStreamHead,
     processed_through: CommitStreamHead,
+    #[serde(with = "arkret_wire::stored_snapshot")]
     current: RealmStateSnapshot,
     pending: BTreeMap<u64, CommittedEventView>,
     // Welcomes can advance the MLS checkpoint ahead of the scan. Only

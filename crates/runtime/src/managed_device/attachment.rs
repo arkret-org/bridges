@@ -133,15 +133,17 @@ impl ManagedDeviceRuntime {
         bytes: &[u8],
         mime: &str,
     ) -> Result<EncryptedAttachment> {
-        self.upload_from_reader(
-            actor,
-            scope,
-            operation,
-            bytes,
-            bytes.len(),
-            arkret_canonical::sha256_digest(bytes),
-            mime,
-        )
+        device_step(|| {
+            self.upload_from_reader(
+                actor,
+                scope,
+                operation,
+                bytes,
+                bytes.len(),
+                arkret_canonical::sha256_digest(bytes),
+                mime,
+            )
+        })
         .await
     }
 
@@ -153,15 +155,17 @@ impl ManagedDeviceRuntime {
         bytes: &VerifiedMedia,
         mime: &str,
     ) -> Result<EncryptedAttachment> {
-        self.upload_from_reader(
-            actor,
-            scope,
-            operation,
-            bytes.reader(),
-            bytes.len(),
-            bytes.digest().to_owned(),
-            mime,
-        )
+        device_step(|| {
+            self.upload_from_reader(
+                actor,
+                scope,
+                operation,
+                bytes.reader(),
+                bytes.len(),
+                bytes.digest().to_owned(),
+                mime,
+            )
+        })
         .await
     }
 
@@ -182,12 +186,12 @@ impl ManagedDeviceRuntime {
                 "attachment exceeds local budget or lacks its stable identity/MIME",
             ));
         }
-        let device = self.device_for_actor(actor).await?;
+        let device = device_step(|| self.device_for_actor(actor)).await?;
         if &device.effective_scope != scope {
             return Err(invalid("attachment scope differs from its Device"));
         }
-        let reader = self.open_reader(&device).await?;
-        self.ensure_realm_membership(&device).await?;
+        let reader = device_step(|| self.open_reader(&device)).await?;
+        device_step(|| self.ensure_realm_membership(&device)).await?;
         let key = format!(
             "managed-attachment/v1/{}",
             canonical_sha256(&(actor, scope, operation))?
@@ -200,9 +204,9 @@ impl ManagedDeviceRuntime {
                 .edge
                 .device_config()
                 .map_or(8, |config| config.key_package_inventory_target);
-            self.maintain_mls_key_packages(&device, target).await?;
-            self.poll_welcome_queue(&device, &reader).await?;
-            let progress = self.poll_content_stream(&device, &reader).await?;
+            device_step(|| self.maintain_mls_key_packages(&device, target)).await?;
+            device_step(|| self.poll_welcome_queue(&device, &reader)).await?;
+            let progress = device_step(|| self.poll_content_stream(&device, &reader)).await?;
             if progress.pending_events != 0 {
                 return Err(invalid("attachment waits for preceding verified content"));
             }
@@ -211,11 +215,11 @@ impl ManagedDeviceRuntime {
                 .ok_or_else(|| invalid("attachment awaits accepted MLS Welcome"))?;
             let accepted = super::inbox::accepted_group_original(&record, &device)?
                 .ok_or_else(|| invalid("attachment has no accepted MLS base"))?;
-            let genesis = self
-                .install_received_roster(&device, &reader, &accepted, &mut group)
-                .await?;
-            self.retain_attachment_checkpoint(&device, &accepted, &group)
-                .await?;
+            let genesis = device_step(|| {
+                self.install_received_roster(&device, &reader, &accepted, &mut group)
+            })
+            .await?;
+            device_step(|| self.retain_attachment_checkpoint(&device, &accepted, &group)).await?;
             let context = AttachmentContentKeyContext {
                 effective_scope: scope.clone(),
                 genesis_event_ref: genesis,
@@ -256,7 +260,8 @@ impl ManagedDeviceRuntime {
             ));
         }
         let reference = saved.key_ref.group_state_ref.event_id()?;
-        let (original, mut group) = self.load_attachment_epoch(&device, &reference).await?;
+        let (original, mut group) =
+            device_step(|| self.load_attachment_epoch(&device, &reference)).await?;
         let read = garth::own_station_results::consume_own_station_device_event(
             reader.client(),
             &reference,
@@ -269,12 +274,13 @@ impl ManagedDeviceRuntime {
         {
             return Err(invalid("upload context differs from the authorized epoch"));
         }
-        let genesis = self
-            .install_received_roster(&device, &reader, &original, &mut group)
-            .await?;
-        let root = self
-            .content_root_context(&device, &reader, &original, &group, &genesis)
-            .await?;
+        let genesis =
+            device_step(|| self.install_received_roster(&device, &reader, &original, &mut group))
+                .await?;
+        let root = device_step(|| {
+            self.content_root_context(&device, &reader, &original, &group, &genesis)
+        })
+        .await?;
         let secret = arkret::mls::derive_attachment_content_key(&group, &root, &saved.context)
             .map_err(invalid)?;
         let parameters = blob_aead::StreamEncryptParams {
@@ -323,9 +329,15 @@ impl ManagedDeviceRuntime {
         }
         let descriptor = encoder.finish().map_err(invalid)?;
         reader.check_device(&device)?;
+        // Retries of this frozen operation share a key across Device restarts.
+        let upload_id = arkret_canonical::sha256_digest(key.as_bytes());
+        let options = arkret::http_client::ClientRequestOptions::new().idempotency_key(format!(
+            "bridge-attachment-{}",
+            upload_id.trim_start_matches("sha256:")
+        ));
         let uploaded = device
             .client()
-            .blob_upload_bytes(&metadata, ciphertext)
+            .blob_upload_bytes_with_options(&metadata, ciphertext, &options)
             .await?;
         reader.check_device(&device)?;
         read.full().map_err(invalid)?;

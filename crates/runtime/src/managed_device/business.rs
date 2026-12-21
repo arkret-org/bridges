@@ -337,7 +337,7 @@ impl ManagedDeviceRuntime {
         let mut actions = config.actions.clone();
         actions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         actions.dedup();
-        self.bootstrap_actor(actor, &actions, lifetime).await
+        device_step(|| self.bootstrap_actor(actor, &actions, lifetime)).await
     }
 
     async fn service_grants(&self, device: &ManagedDevice) -> Result<Vec<CapabilityGrant>> {
@@ -1051,8 +1051,8 @@ impl ManagedDeviceRuntime {
             "discussion".into(),
             arkret::StrandTrack::discussion_primary(),
         );
-        let id = self
-            .submit_content::<event_spec::StrandCreate, _>(
+        let id = device_step(|| {
+            self.submit_content::<event_spec::StrandCreate, _>(
                 actor,
                 scope,
                 StrandCreatePayload {
@@ -1063,7 +1063,8 @@ impl ManagedDeviceRuntime {
                 external,
                 None,
             )
-            .await?;
+        })
+        .await?;
         Ok(arkret::StrandId::from_event_id(&arkret::EventId::new(id)?))
     }
 
@@ -1132,30 +1133,32 @@ impl ManagedDeviceRuntime {
             if let Some(id) = Self::accepted_publication(&saved)? {
                 return Ok(id);
             }
-            let original = self
-                .recover_initial_device(actor, &saved.device_operation_id, scope)
-                .await?
-                .ok_or_else(|| {
-                    invalid("pending publication's original Device custody is unavailable")
-                })?;
-            return self
-                .submit_device_original(&original, &operation, saved.event)
+            let original = device_step(|| {
+                self.recover_initial_device(actor, &saved.device_operation_id, scope)
+            })
+            .await?
+            .ok_or_else(|| {
+                invalid("pending publication's original Device custody is unavailable")
+            })?;
+            return device_step(|| self.submit_device_original(&original, &operation, saved.event))
                 .await;
         }
-        let device = self.device_for_actor(actor).await?;
-        self.submit_new_content::<K>(
-            actor,
-            scope,
-            &device,
-            ContentIntent {
-                operation,
-                digest,
-                at,
-                content,
-                external: external_map,
-                author,
-            },
-        )
+        let device = device_step(|| self.device_for_actor(actor)).await?;
+        device_step(|| {
+            self.submit_new_content::<K>(
+                actor,
+                scope,
+                &device,
+                ContentIntent {
+                    operation,
+                    digest,
+                    at,
+                    content,
+                    external: external_map,
+                    author,
+                },
+            )
+        })
         .await
     }
 
@@ -1197,9 +1200,9 @@ impl ManagedDeviceRuntime {
             .retained_device_publication(device, &operation, &digest)
             .await?
         {
-            return self.submit_device_original(device, &operation, event).await;
+            return device_step(|| self.submit_device_original(device, &operation, event)).await;
         }
-        self.ensure_realm_membership(device).await?;
+        device_step(|| self.ensure_realm_membership(device)).await?;
         let binding = if author.as_realm_ghost_id().is_some() {
             let value = serde_json::to_value(&content)?;
             Some(match K::KIND {
@@ -1243,16 +1246,17 @@ impl ManagedDeviceRuntime {
                 .edge
                 .device_config()
                 .map_or(8, |c| c.key_package_inventory_target);
-            self.maintain_mls_key_packages(device, target).await?;
-            self.poll_welcome_queue(device, &reader).await?;
-            self.poll_content_stream(device, &reader).await?;
+            device_step(|| self.maintain_mls_key_packages(device, target)).await?;
+            device_step(|| self.poll_welcome_queue(device, &reader)).await?;
+            device_step(|| self.poll_content_stream(device, &reader)).await?;
         }
         for _ in 0..8 {
             if let Some(event) = self
                 .retained_device_publication(device, &operation, &digest)
                 .await?
             {
-                return self.submit_device_original(device, &operation, event).await;
+                return device_step(|| self.submit_device_original(device, &operation, event))
+                    .await;
             }
             let (key, previous, mut record) = self.accepted_device_record(device).await?;
             // Protected media cannot pass through a provisional plaintext wire payload.
@@ -1281,14 +1285,18 @@ impl ManagedDeviceRuntime {
                 // A durable plaintext delivery awaiting its consumer's ACK is
                 // not an MLS transition. Sending still requires fresh public
                 // coordinates matching the installed private GroupContext.
-                self.verify_current_content_send(device, &reader, &record, &group, &base)
-                    .await?;
-                let genesis = self
-                    .install_received_roster(device, &reader, &base, &mut group)
-                    .await?;
-                let root_context = self
-                    .content_root_context(device, &reader, &base, &group, &genesis)
-                    .await?;
+                device_step(|| {
+                    self.verify_current_content_send(device, &reader, &record, &group, &base)
+                })
+                .await?;
+                let genesis = device_step(|| {
+                    self.install_received_roster(device, &reader, &base, &mut group)
+                })
+                .await?;
+                let root_context = device_step(|| {
+                    self.content_root_context(device, &reader, &base, &group, &genesis)
+                })
+                .await?;
                 let root = group.export_content_root(&root_context).map_err(invalid)?;
                 let root_ref =
                     arkret::crypto::content_history::content_root_ref(&root, &root_context)
@@ -1304,8 +1312,8 @@ impl ManagedDeviceRuntime {
                     ))?
                 );
                 let producer = group.local_content_endpoint().map_err(invalid)?;
-                let publication = self
-                    .publish_content_root(
+                let publication = device_step(|| async {
+                    self.publish_content_root(
                         device,
                         &reader,
                         &operation,
@@ -1321,7 +1329,9 @@ impl ManagedDeviceRuntime {
                         },
                         at,
                     )
-                    .await?;
+                    .await
+                })
+                .await?;
                 let mut protection = arkret_models_crypto::ContentProtection {
                     root_refs: vec![root_ref.clone()],
                     blob_refs: vec![],
@@ -1333,16 +1343,18 @@ impl ManagedDeviceRuntime {
                 ) {
                     let block: arkret::ContentBlock =
                         serde_json::from_value(value["content"].clone())?;
-                    self.bind_attachment_roots(
-                        device,
-                        &reader,
-                        &operation,
-                        at,
-                        &block,
-                        &root_context,
-                        &producer,
-                        &mut protection,
-                    )
+                    device_step(|| {
+                        self.bind_attachment_roots(
+                            device,
+                            &reader,
+                            &operation,
+                            at,
+                            &block,
+                            &root_context,
+                            &producer,
+                            &mut protection,
+                        )
+                    })
                     .await?;
                 }
                 let store = self.content_root_store(device)?;
@@ -1519,11 +1531,13 @@ impl ManagedDeviceRuntime {
             let intent = draft.with_prepared_outer(intent)?.install_payload(typed)?;
             let event = self.sign_device_intent(device, intent)?;
             reader.check_device(device)?;
-            if self
-                .freeze_publication(device, &operation, &digest, &event, key, previous, &record)
-                .await?
+            if device_step(|| {
+                self.freeze_publication(device, &operation, &digest, &event, key, previous, &record)
+            })
+            .await?
             {
-                return self.submit_device_original(device, &operation, event).await;
+                return device_step(|| self.submit_device_original(device, &operation, event))
+                    .await;
             }
         }
         Err(invalid("native content send custody contended"))
