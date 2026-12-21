@@ -372,6 +372,106 @@ impl ManagedDeviceRuntime {
         ))
     }
 
+    // A fresh Welcome cannot silently replace an installed group. Accept
+    // only a contiguous, verified removal of this leaf followed by the
+    // exact Add whose claim and full roster are checked by the caller.
+    async fn verify_reentry(
+        &self,
+        device: &ManagedDevice,
+        reader: &ManagedDeviceReader,
+        record: &DeviceRecord,
+        previous: &InstalledGroup,
+        accepted: &arkret_wire::CommittedEventFullView,
+    ) -> Result<(ArkretMlsGroup, arkret_wire::StreamCommit)> {
+        use arkret::EventPayloadExt as _;
+        use arkret::mls::{MlsPublicGroupTracker, MlsPublicHandshakeTransition};
+        use garth::mls::accepted_artifact::accepted_mls_transition;
+
+        let add = accepted_mls_transition(accepted).map_err(invalid)?;
+        let prior = restore_group(record, device)?
+            .ok_or_else(|| invalid("missing prior Device checkpoint"))?;
+        let denied = || invalid("new Welcome lacks a contiguous accepted removal and Add");
+        if add.effective_scope != device.effective_scope
+            || prior.epoch().checked_add(1) != Some(add.previous_epoch)
+            || add.previous_epoch.checked_add(1) != Some(add.next_epoch)
+        {
+            return Err(denied());
+        }
+        let commit = accepted.event.as_mls_commit().map_err(|_| denied())?;
+        let base = commit.base_group_state_ref();
+        let response = reader.client().committed_event_get(base).await?;
+        let original = garth::own_station_results::consume_own_station_device_event(
+            reader.client(),
+            base,
+            response,
+        )
+        .await
+        .map_err(|error| invalid(error.to_string()))?;
+        let removal = original.full().map_err(|_| denied())?;
+        let transition = accepted_mls_transition(removal).map_err(invalid)?;
+        let remove = removal.event.as_mls_commit().map_err(|_| denied())?;
+        if transition.mls_group_id != add.mls_group_id
+            || transition.effective_scope != device.effective_scope
+            || transition.previous_epoch != prior.epoch()
+            || transition.next_epoch != add.previous_epoch
+            || remove.base_group_state_ref() != &previous.accepted.event.event_id
+            || removal.event.event_id != *base
+            || removal.commit.stream_position <= previous.accepted.commit.stream_position
+            || removal.commit.stream_position >= accepted.commit.stream_position
+        {
+            return Err(denied());
+        }
+        let (info, tree) = prior.public_group_state_bytes().map_err(|_| denied())?;
+        let mut tracker = MlsPublicGroupTracker::from_external(
+            &info,
+            &tree,
+            add.mls_group_id.as_str(),
+            prior.epoch(),
+        )
+        .map_err(|_| denied())?;
+        let local = prior
+            .verified_leaf_bindings()
+            .map_err(|_| denied())?
+            .into_iter()
+            .find(|leaf| {
+                leaf.actor_id == device.actor_id && leaf.endpoint == prior.identity().endpoint
+            })
+            .ok_or_else(denied)?;
+        let bytes = arkret::base64url_decode(remove.commit_base64url())?;
+        let MlsPublicHandshakeTransition::Commit {
+            pure_removals: Some(leaves),
+            ..
+        } = tracker
+            .process_public_handshake(&bytes)
+            .map_err(|_| denied())?
+        else {
+            return Err(denied());
+        };
+        if !leaves.contains(&local.leaf_index)
+            || tracker
+                .leaves()
+                .map_err(|_| denied())?
+                .iter()
+                .any(|leaf| leaf.signature_key == local.signature_key)
+        {
+            return Err(denied());
+        }
+        let bytes = arkret::base64url_decode(commit.commit_base64url())?;
+        let MlsPublicHandshakeTransition::Commit { .. } = tracker
+            .process_public_handshake(&bytes)
+            .map_err(|_| denied())?
+        else {
+            return Err(denied());
+        };
+        if !tracker.leaves().map_err(|_| denied())?.iter().any(|leaf| {
+            leaf.actor_id == device.actor_id && leaf.signature_key == local.signature_key
+        }) {
+            return Err(denied());
+        }
+        reader.check_device(device)?;
+        Ok((prior, removal.commit.clone()))
+    }
+
     async fn install_received_welcome(
         &self,
         device: &ManagedDevice,
@@ -443,22 +543,32 @@ impl ManagedDeviceRuntime {
         // Network reads precede the custody snapshot used by RFC MLS. Any
         // concurrent private-state write makes the final CAS lose and retry.
         let (key, previous, mut record) = self.accepted_device_record(device).await?;
+        let mut previous_group = None;
         if let Some(state) = inbox(&record, device)? {
             if state.welcomes.contains_key(delivery.welcome_id.as_str()) {
                 return Ok(());
             }
-            if state.group.is_some() {
-                return Err(invalid(
-                    "new Welcome requires explicit existing-group recovery",
-                ));
+            if let Some(installed) = &state.group {
+                if state.welcomes.values().any(|row| row.outcome.is_none()) {
+                    return Err(invalid("previous durable consume is incomplete"));
+                }
+                previous_group = Some(
+                    Box::pin(self.verify_reentry(device, reader, &record, installed, &accepted))
+                        .await?,
+                );
             }
         }
         super::mls::mark_welcome_package(&mut record, &device.effective_scope, &claim, false)?;
-        let mut group = ArkretMlsGroup::join_from_verified_welcome_delivery(
-            super::mls::identity(&record, &device.effective_scope)?,
-            delivery,
-            &accepted,
-        )
+        let identity = super::mls::identity(&record, &device.effective_scope)?;
+        let mut group = match previous_group {
+            Some((prior, removal)) => {
+                super::stream::retain_reentry(&mut record, device, removal, &accepted.commit)?;
+                prior.rejoin_after_verified_removal(identity, delivery, &accepted)
+            }
+            None => {
+                ArkretMlsGroup::join_from_verified_welcome_delivery(identity, delivery, &accepted)
+            }
+        }
         .map_err(|error| invalid(error.to_string()))?;
         roster.install(&mut group)?;
         let method = arkret::DidUrl::new(format!("{}#{}", record.principal_did, device.device_id))

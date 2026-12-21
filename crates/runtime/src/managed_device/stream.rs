@@ -21,6 +21,10 @@ pub(super) struct ScopeStream {
     processed_through: CommitStreamHead,
     current: RealmStateSnapshot,
     pending: BTreeMap<u64, CommittedEventView>,
+    // Welcomes can advance the MLS checkpoint ahead of the scan. Only
+    // these already verified Commit originals may bypass a second install.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reentry: BTreeMap<u64, arkret_wire::StreamCommit>,
     #[serde(default)]
     delivery: Option<NativeContent>,
     #[serde(default)]
@@ -43,6 +47,30 @@ fn stream_key(device: &ManagedDevice) -> Result<String> {
     Ok(device.effective_scope.canonical_mls_group_id()?.to_string())
 }
 
+pub(super) fn retain_reentry(
+    record: &mut DeviceRecord,
+    device: &ManagedDevice,
+    removal: arkret_wire::StreamCommit,
+    add: &arkret_wire::StreamCommit,
+) -> Result<()> {
+    let Some(saved) = record.mls.streams.get_mut(&stream_key(device)?) else {
+        // First scan starts at the verified Welcome itself.
+        return Ok(());
+    };
+    validate_state(saved, &device.effective_scope)?;
+    for commit in [removal, add.clone()] {
+        let position = commit.stream_position;
+        if commit.stream_ref != saved.head.stream_ref
+            || position <= saved.processed_through.stream_position
+            || saved.reentry.len() >= MAX_PENDING_EVENTS
+            || saved.reentry.insert(position, commit).is_some()
+        {
+            return Err(invalid("invalid or overlapping verified MLS reentry"));
+        }
+    }
+    Ok(())
+}
+
 fn state<'a>(record: &'a DeviceRecord, device: &ManagedDevice) -> Result<Option<&'a ScopeStream>> {
     let saved = record.mls.streams.get(&stream_key(device)?);
     if let Some(saved) = saved {
@@ -58,6 +86,12 @@ fn validate_state(saved: &ScopeStream, scope: &ScopeRef) -> Result<()> {
         || saved.processed_through.stream_ref != stream
         || &saved.current.realm_id != scope.require_realm_id()?
         || saved.processed_through.stream_position > saved.head.stream_position
+        || saved.reentry.len() > MAX_PENDING_EVENTS
+        || saved.reentry.iter().any(|(position, commit)| {
+            *position != commit.stream_position
+                || commit.stream_ref != stream
+                || *position <= saved.processed_through.stream_position
+        })
         || saved.pending.len() > MAX_PENDING_EVENTS
     {
         return Err(invalid(
@@ -345,6 +379,7 @@ impl ManagedDeviceRuntime {
             .ok_or_else(|| invalid("native stream lost its independently verified head"))?
             .clone();
         let mut pending = saved.map(|saved| saved.pending.clone()).unwrap_or_default();
+        let mut reentry = saved.map(|s| s.reentry.clone()).unwrap_or_default();
         let mut processed_through = saved
             .map(|saved| saved.processed_through.clone())
             .unwrap_or_else(|| expected.clone());
@@ -410,6 +445,15 @@ impl ManagedDeviceRuntime {
                     full
                 }
             };
+            if let Some(verified) = reentry.remove(&position) {
+                if full.event.kind != EventKind::MlsCommit || full.commit != verified {
+                    return Err(invalid("stream differs from the verified MLS reentry"));
+                }
+                processed_through = head(&CommittedEventView::Full(full));
+                pending.remove(&position);
+                advanced = true;
+                continue;
+            }
             if full.event.kind != EventKind::MlsCommit {
                 if matches!(
                     full.event.kind,
@@ -512,6 +556,7 @@ impl ManagedDeviceRuntime {
             processed_through,
             current,
             pending,
+            reentry,
             delivery,
             reactions,
             last_rejected_content,

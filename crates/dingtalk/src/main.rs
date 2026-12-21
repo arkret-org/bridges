@@ -1,5 +1,7 @@
 //! arkret-bridge-dingtalk executable entry point.
 
+#![recursion_limit = "256"]
+
 mod dingtalk;
 
 use serde::Deserialize;
