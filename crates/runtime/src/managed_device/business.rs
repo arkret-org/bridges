@@ -4,7 +4,8 @@ use arkret_event_draft::EventSpec;
 use arkret_models_collaboration::events_payloads::{
     MESSAGE_CONTENT_BLOCK_MLS_CONTENT_TYPE, MESSAGE_METADATA_MLS_CONTENT_TYPE,
     MessageCreatePayload, MessageRedactPayload, MessageRevisePayload,
-    ReactionEncryptedPayloadPlaintext, ReactionPayload, ReactionRemovePayload, StrandCreatePayload,
+    ReactionAddEncryptedPayloadPlaintext, ReactionPayload, ReactionRemovePayload,
+    StrandCreatePayload,
 };
 use arkret_models_kernel::events_payloads::capability::{
     CapabilityGrantCreateBody, CapabilityGrantPayload,
@@ -1468,10 +1469,9 @@ impl ManagedDeviceRuntime {
                         else {
                             return Err(invalid("missing reaction routing context"));
                         };
-                        let plaintext = ReactionEncryptedPayloadPlaintext {
+                        let plaintext = ReactionAddEncryptedPayloadPlaintext {
                             key: serde_json::from_value(value["key"].take())?,
                             annotation: None,
-                            remove_add_event_ids: None,
                         };
                         plaintext.validate_for_event_kind(&K::KIND, routing_tag)?;
                         value["key"] = serde_json::Value::String(routing_tag.clone());

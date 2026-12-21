@@ -2,7 +2,9 @@
 //! atomically with its receive checkpoint. No routing tag is sent to a vendor.
 use arkret::mls::ArkretMlsGroup;
 use arkret::{ActorId, Event, EventKind, EventPayloadExt as _};
-use arkret_models_collaboration::events_payloads::ReactionEncryptedPayloadPlaintext;
+use arkret_models_collaboration::events_payloads::{
+    ReactionAddEncryptedPayloadPlaintext, ReactionRemoveEncryptedPayloadPlaintext,
+};
 use arkret_wire::EventId;
 use serde::{Deserialize, Serialize};
 
@@ -91,20 +93,27 @@ pub(super) fn project(
         result.removed_source = Some(id);
         entry.emoji.clone()
     } else {
-        let body: ReactionEncryptedPayloadPlaintext =
-            serde_json::from_slice(bytes.ok_or_else(|| invalid("MLS reaction lacks ciphertext"))?)?;
-        body.validate_for_event_kind(&event.kind, &key)?;
+        let plaintext = bytes.ok_or_else(|| invalid("MLS reaction lacks ciphertext"))?;
+        let emoji_key = if adding {
+            let body: ReactionAddEncryptedPayloadPlaintext = serde_json::from_slice(plaintext)?;
+            body.validate_for_event_kind(&event.kind, &key)?;
+            body.key
+        } else {
+            let body: ReactionRemoveEncryptedPayloadPlaintext = serde_json::from_slice(plaintext)?;
+            body.validate_for_event_kind(&event.kind, &key)?;
+            body.key
+        };
         let routing = business::reaction::routing_context(
             group,
             &event.scope_ref,
             event.created_at,
-            Some((target.as_str(), body.key.as_str())),
+            Some((target.as_str(), emoji_key.as_str())),
         )?;
         if !matches!(routing, arkret::EventContentRoutingContext::Reaction {routing_tag, ..} if routing_tag == key)
         {
             return Err(invalid("reaction differs from its signed routing context"));
         }
-        ReactionEmoji::unicode(&body.key)
+        ReactionEmoji::unicode(&emoji_key)
             .ok_or_else(|| invalid("unregistered reaction emoji"))?
             .as_str()
             .to_owned()
