@@ -80,15 +80,18 @@ struct ReceivedRoster {
     request: MlsMemberRosterAuthorityReadRequestBody,
     pages: Vec<arkret::MlsSelfRosterAuthorityReadResponseBody>,
     material: arkret::MlsGroupStateMaterialResponseBody,
+    recovery_material:
+        std::collections::BTreeMap<arkret::EventId, arkret::MlsGroupStateMaterialResponseBody>,
 }
 
 impl ReceivedRoster {
     fn install(&self, group: &mut ArkretMlsGroup) -> Result<arkret::EventId> {
-        arkret::install_verified_mls_self_roster_bindings(
+        arkret::install_verified_mls_self_roster_bindings_with_recovery(
             group,
             &self.pages,
             &self.request,
             &self.material,
+            &self.recovery_material,
         )
         .map_err(invalid)?;
         Ok(self.pages[0].roster.manifest.genesis_event_ref.clone())
@@ -148,6 +151,8 @@ impl ReceivedRoster {
 #[serde(deny_unknown_fields)]
 pub(super) struct ScopeInbox {
     scope: Option<ScopeRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster_conflict_epoch: Option<u64>,
     cursor: Option<String>,
     page: Option<DeviceMessagesGetResponseBody>,
     group: Option<InstalledGroup>,
@@ -226,12 +231,34 @@ fn page_digest(page: &DeviceMessagesGetResponseBody) -> Result<String> {
 }
 
 impl ScopeInbox {
+    fn freeze_roster(&mut self, epoch: u64) {
+        self.roster_conflict_epoch = Some(self.roster_conflict_epoch.unwrap_or(epoch).min(epoch));
+    }
+
+    fn roster_frozen(&self, epoch: u64) -> bool {
+        self.roster_conflict_epoch
+            .is_some_and(|first| epoch >= first)
+    }
+
     fn require_checkpoint(&self, expected: &str) -> Result<()> {
         if self.page.as_ref().map(page_digest).transpose()?.as_deref() != Some(expected) {
             return Err(invalid("durable recipient page changed on another branch"));
         }
         Ok(())
     }
+}
+
+#[test]
+fn roster_conflict_survives_restart_and_blocks_later_targets() {
+    let mut inbox = ScopeInbox::default();
+    assert!(!inbox.roster_frozen(7));
+    inbox.freeze_roster(7);
+    inbox.freeze_roster(9);
+    let reopened: ScopeInbox =
+        serde_json::from_slice(&canonical_json_bytes(&inbox).unwrap()).unwrap();
+    assert!(!reopened.roster_frozen(6));
+    assert!(reopened.roster_frozen(7));
+    assert!(reopened.roster_frozen(10));
 }
 
 #[test]
@@ -570,7 +597,8 @@ impl ManagedDeviceRuntime {
             }
         }
         .map_err(|error| invalid(error.to_string()))?;
-        roster.install(&mut group)?;
+        self.install_roster_or_freeze(device, reader, &roster, &mut group)
+            .await?;
         let method = arkret::DidUrl::new(format!("{}#{}", record.principal_did, device.device_id))
             .map_err(invalid)?;
         let signing_key = SigningKey::from_bytes(&seed(&record.device_seed)?);
@@ -648,7 +676,45 @@ impl ManagedDeviceRuntime {
         group: &mut ArkretMlsGroup,
     ) -> Result<arkret::EventId> {
         let roster = self.read_received_roster(device, reader, accepted).await?;
-        roster.install(group)
+        self.install_roster_or_freeze(device, reader, &roster, group)
+            .await
+    }
+
+    async fn install_roster_or_freeze(
+        &self,
+        device: &ManagedDevice,
+        reader: &ManagedDeviceReader,
+        roster: &ReceivedRoster,
+        group: &mut ArkretMlsGroup,
+    ) -> Result<arkret::EventId> {
+        let result = roster.install(group);
+        if result.is_err() {
+            self.record_roster_conflict(device, reader, roster.request.target_epoch)
+                .await?;
+        }
+        result
+    }
+
+    async fn record_roster_conflict(
+        &self,
+        device: &ManagedDevice,
+        reader: &ManagedDeviceReader,
+        epoch: u64,
+    ) -> Result<()> {
+        for _ in 0..CAS_ATTEMPTS {
+            reader.check_device(device)?;
+            let (key, previous, mut record) = self.accepted_device_record(device).await?;
+            let state = inbox_mut(&mut record, device)?;
+            if state.roster_frozen(epoch) {
+                return Ok(());
+            }
+            state.freeze_roster(epoch);
+            let next = self.store.seal(&key, &record)?;
+            if self.cas(&key, Some(previous), next).await? {
+                return Ok(());
+            }
+        }
+        Err(invalid("MLS roster conflict checkpoint contended"))
     }
 
     async fn read_received_roster(
@@ -659,9 +725,13 @@ impl ManagedDeviceRuntime {
     ) -> Result<ReceivedRoster> {
         let transition =
             garth::mls::accepted_artifact::accepted_mls_transition(accepted).map_err(invalid)?;
+        let (_, _, record) = self.accepted_device_record(device).await?;
+        if inbox(&record, device)?.is_some_and(|i| i.roster_frozen(transition.next_epoch)) {
+            return Err(invalid(
+                "MLS roster requires independent repair before full verification",
+            ));
+        }
         let request = MlsMemberRosterAuthorityReadRequestBody {
-            installation_nonce: None,
-            full_manifest_digest: None,
             effective_scope: device.effective_scope.clone(),
             target_commit_event_ref: accepted.event.event_id.clone(),
             target_epoch: transition.next_epoch,
@@ -688,15 +758,39 @@ impl ManagedDeviceRuntime {
                 ));
             }
         }
-        let peer = arkret::verify_mls_member_roster_authority_pages(&pages, &request)?;
+        let peer = match arkret::verify_mls_member_roster_authority_pages(&pages, &request) {
+            Ok(peer) => peer,
+            Err(error) => {
+                self.record_roster_conflict(device, reader, request.target_epoch)
+                    .await?;
+                return Err(error.into());
+            }
+        };
         let material_request =
             arkret::mls_roster_genesis_material_request(&peer, &pages[0].roster.manifest);
         let material = reader
             .client()
             .self_mls_group_state_material(&material_request)
             .await?;
+        let mut recovery_material = std::collections::BTreeMap::new();
+        for record in pages.iter().flat_map(|page| &page.roster.records) {
+            if let arkret::MlsRosterRecord::Recovery { commit_event, .. } = record {
+                let request = arkret::mls_roster_recovery_material_request(record, &peer)?;
+                let original = reader
+                    .client()
+                    .self_mls_group_state_material(&request)
+                    .await?;
+                if recovery_material
+                    .insert(commit_event.event_id.clone(), original.value()?.clone())
+                    .is_some()
+                {
+                    return Err(invalid("duplicate MLS recovery target"));
+                }
+            }
+        }
         reader.check_device(device)?;
         Ok(ReceivedRoster {
+            recovery_material,
             request,
             pages,
             material: material.value()?.clone(),
