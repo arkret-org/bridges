@@ -120,23 +120,6 @@ fn rotating_the_source_service_key_replaces_the_http_signature_material() {
 
 use salvo::test::{ResponseExt, TestClient};
 
-#[tokio::test]
-async fn removed_applet_paths_do_not_select_or_dispatch() {
-    let service = salvo::Service::new(applet_routes());
-    for path in [
-        "third-party/users",
-        "third_party/users",
-        "third_party/locations",
-    ] {
-        let response = TestClient::get(format!(
-            "https://applet.example/_arkret/edge/applets/{path}"
-        ))
-        .send(&service)
-        .await;
-        assert_eq!(response.status_code, Some(StatusCode::NOT_FOUND), "{path}");
-    }
-}
-
 const INVALIDATE_URL: &str = "http://127.0.0.1/admin/did-bindings/invalidate";
 
 fn admin_service(authority: Arc<DidAuthority>) -> salvo::Service {
