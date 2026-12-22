@@ -660,8 +660,6 @@ impl ManagedDeviceRuntime {
         let transition =
             garth::mls::accepted_artifact::accepted_mls_transition(accepted).map_err(invalid)?;
         let request = MlsMemberRosterAuthorityReadRequestBody {
-            installation_nonce: None,
-            full_manifest_digest: None,
             effective_scope: device.effective_scope.clone(),
             target_commit_event_ref: accepted.event.event_id.clone(),
             target_epoch: transition.next_epoch,
