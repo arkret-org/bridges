@@ -245,6 +245,7 @@ jobs:
         env:
           IMAGES: arkret-bridge-dingtalk arkret-bridge-discord arkret-bridge-feishu arkret-bridge-googlechat arkret-bridge-imessage arkret-bridge-line arkret-bridge-messenger arkret-bridge-qq arkret-bridge-slack arkret-bridge-teams arkret-bridge-telegram arkret-bridge-wechat arkret-bridge-whatsapp arkret-bridge-zulip
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
           SHORT_SHA: ${{ needs.prepare.outputs.short }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: bash .ci/publish-images.sh

@@ -45,6 +45,15 @@ class ImagePolicy(unittest.TestCase):
         api.side_effect = [item, [[item], [release("v1.0.1")]], item]
         self.assertEqual(plan("v1.0.0", "abcdef0"), ["1.0.0", "sha-abcdef0"])
 
+    @patch.dict("os.environ", GITHUB_REF_NAME="main", GITHUB_REPOSITORY="org/app", SOURCE_SHA="a" * 40)
+    @patch("image_policy.api", return_value={"tag_name": "v1.0.0"})
+    @patch("image_policy.subprocess.check_output")
+    def test_main_tip_only(self, output, api):
+        output.return_value = "a" * 40 + "\n"
+        self.assertEqual(plan("", "aaaaaaa"), ["edge", "main", "sha-aaaaaaa"])
+        output.return_value = "b" * 40
+        self.assertEqual(plan("", "aaaaaaa"), ["sha-aaaaaaa"])
+
     def test_workflow_contract(self):
         workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
         workflow = next(workflows.glob("docker*.yml")).read_text()

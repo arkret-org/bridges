@@ -62,6 +62,7 @@ def release_tags(current, releases, latest, short):
             tags.append("latest")
     return tags
 
+
 def api(path, *args, allow_missing=False, data=None):
     repo = os.environ["GITHUB_REPOSITORY"]
     endpoint = f"repos/{repo}/releases" + (path if path.startswith("?") else "/" + path)
@@ -121,7 +122,16 @@ def plan(tag, short):
         return release_tags(get_release(tag), releases, latest and latest["tag_name"], short)
     if latest is None:
         Path("no-latest").touch()
-    return snapshot(os.environ["GITHUB_REF_NAME"], short)
+    # A queued build or a manual rerun may no longer be the branch tip.
+    branch = os.environ["GITHUB_REF_NAME"]
+    if branch == "main":
+        head = subprocess.check_output(
+            ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/git/ref/heads/main", "--jq", ".object.sha"],
+            text=True,
+        ).strip()
+        if head != os.environ["SOURCE_SHA"]:
+            return [f"sha-{short}"]
+    return snapshot(branch, short)
 
 
 if __name__ == "__main__":
