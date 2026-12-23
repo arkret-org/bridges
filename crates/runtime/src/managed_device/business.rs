@@ -1056,6 +1056,7 @@ impl ManagedDeviceRuntime {
                 actor,
                 scope,
                 StrandCreatePayload {
+                    initial_placement: None,
                     object,
                     participant_authority_digest: None,
                     audience_revision: None,
