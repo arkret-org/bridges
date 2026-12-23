@@ -476,8 +476,19 @@ impl MessageContext {
                                     text_content_block(&body, self.inbound_markdown),
                                 )
                                 .await?;
+                            let message_id = target()?;
+                            let creation_context = managed_devices
+                                .ghost_revision_context(
+                                    &gateway_actor,
+                                    &ghost,
+                                    &scope,
+                                    &message_id,
+                                    &origin,
+                                )
+                                .await?;
                             let payload = arkret::MessageRevisePayload {
-                                message_id: target()?,
+                                message_id,
+                                creation_context,
                                 content: Some(content),
                                 track_name: None,
                                 encrypted_content: None,

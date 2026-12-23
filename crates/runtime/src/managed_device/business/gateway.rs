@@ -310,6 +310,39 @@ impl ManagedDeviceRuntime {
         .await
     }
 
+    /// Recover creation facts before the edit digest and signature are frozen.
+    /// An external message mapping provides only the ID used for this read.
+    pub async fn ghost_revision_context(
+        &self,
+        gateway: &ActorId,
+        ghost: &GhostActorId,
+        scope: &ScopeRef,
+        message: &arkret::MessageId,
+        external: &impl Serialize,
+    ) -> Result<arkret_wire::MessageCreationContext> {
+        let device = self.device_for_actor(gateway).await?;
+        if &device.effective_scope != scope {
+            return Err(invalid(
+                "Ghost revision scope differs from its managed Device",
+            ));
+        }
+        let origin = serde_json::to_value(external)?;
+        let external = origin
+            .as_object()
+            .ok_or_else(|| invalid("invalid Ghost provenance"))?;
+        let author = ActorId::ghost(ghost.realm_ghost_id().clone());
+        self.ensure_realm_membership(&device).await?;
+        let reader = self.open_reader(&device).await?;
+        Self::read_ghost_creation(
+            &reader,
+            &device,
+            Some(&author),
+            &message.event_id(),
+            external,
+        )
+        .await
+    }
+
     /// Only the committed create establishes the channel and strand.
     /// The editor or redactor must also be the original author.
     pub(super) async fn ghost_target_binding(
@@ -321,6 +354,33 @@ impl ManagedDeviceRuntime {
         access: crate::managed_device::PortalAccess,
     ) -> Result<GhostChannelBinding> {
         let reader = self.open_reader(device).await?;
+        let context =
+            Self::read_ghost_creation(&reader, device, required_author, target, external).await?;
+        let binding = gateway_binding(external, context.strand_id)?;
+        let location = serde_json::json!({
+            "protocol": binding.protocol,
+            "instance_id": binding.instance_id,
+            "location_id": binding.location_id,
+        });
+        self.find_portal_strand(
+            &device.actor_id,
+            device.effective_scope.require_realm_id()?,
+            &location,
+            Some(binding.strand_id.as_str()),
+            access,
+        )
+        .await?;
+        reader.check_device(device)?;
+        Ok(binding)
+    }
+
+    async fn read_ghost_creation(
+        reader: &ManagedDeviceReader,
+        device: &ManagedDevice,
+        required_author: Option<&ActorId>,
+        target: &arkret::EventId,
+        external: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<arkret_wire::MessageCreationContext> {
         let original = garth::own_station_results::consume_own_station_device_event(
             reader.client(),
             target,
@@ -348,21 +408,10 @@ impl ManagedDeviceRuntime {
         if create.track_name != "discussion" {
             return Err(invalid("Ghost target is not a discussion message"));
         }
-        let binding = gateway_binding(external, create.strand_id.clone())?;
-        let location = serde_json::json!({
-            "protocol": binding.protocol,
-            "instance_id": binding.instance_id,
-            "location_id": binding.location_id,
-        });
-        self.find_portal_strand(
-            &device.actor_id,
-            device.effective_scope.require_realm_id()?,
-            &location,
-            Some(binding.strand_id.as_str()),
-            access,
-        )
-        .await?;
-        reader.check_device(device)?;
-        Ok(binding)
+        Ok(arkret_wire::MessageCreationContext {
+            strand_id: create.strand_id.clone(),
+            created_by: event.actor_id.clone(),
+            created_at: event.created_at,
+        })
     }
 }
