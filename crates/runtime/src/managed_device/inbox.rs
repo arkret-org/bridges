@@ -76,6 +76,32 @@ fn projected_consume_key_requires_exact_independent_history() {
     assert!(consume_public_key("AA", None).is_err());
 }
 
+// Each SDK call enforces its response limit. Keep the extra live response
+// budget to one additional request per roster. Cursor reads stay sequential.
+const RECOVERY_READS: usize = 2;
+
+async fn collect_recovery_material<K: Ord, Q, M, F: std::future::Future<Output = Result<M>>>(
+    targets: Vec<(K, Q)>,
+    read: impl Fn(Q) -> F,
+) -> Result<BTreeMap<K, M>> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
+    {
+        let mut unique = BTreeSet::new();
+        if targets.iter().any(|(id, _)| !unique.insert(id)) {
+            return Err(invalid("duplicate MLS recovery target"));
+        }
+    }
+    // No detached tasks. Dropping the stream cancels unfinished requests and
+    // drops all accumulated material if a request or its device check fails.
+    let read = &read;
+    futures::stream::iter(targets)
+        .map(|(id, request)| async move { Ok((id, read(request).await?)) })
+        .buffer_unordered(RECOVERY_READS)
+        .try_collect()
+        .await
+}
+
 struct ReceivedRoster {
     request: MlsMemberRosterAuthorityReadRequestBody,
     pages: Vec<arkret::MlsSelfRosterAuthorityReadResponseBody>,
@@ -783,22 +809,24 @@ impl ManagedDeviceRuntime {
             .client()
             .self_mls_group_state_material(&material_request)
             .await?;
-        let mut recovery_material = std::collections::BTreeMap::new();
+        let mut targets = Vec::new();
         for record in pages.iter().flat_map(|page| &page.roster.records) {
             if let arkret::MlsRosterRecord::Recovery { commit_event, .. } = record {
-                let request = arkret::mls_roster_recovery_material_request(record, &peer)?;
-                let original = reader
-                    .client()
-                    .self_mls_group_state_material(&request)
-                    .await?;
-                if recovery_material
-                    .insert(commit_event.event_id.clone(), original.value()?.clone())
-                    .is_some()
-                {
-                    return Err(invalid("duplicate MLS recovery target"));
-                }
+                targets.push((
+                    commit_event.event_id.clone(),
+                    arkret::mls_roster_recovery_material_request(record, &peer)?,
+                ));
             }
         }
+        let recovery_material = collect_recovery_material(targets, |request| async move {
+            reader.check_device(device)?;
+            let response = reader
+                .client()
+                .self_mls_group_state_material(&request)
+                .await?;
+            Ok(response.value()?.clone())
+        })
+        .await?;
         reader.check_device(device)?;
         Ok(ReceivedRoster {
             recovery_material,
@@ -1268,5 +1296,75 @@ impl ManagedDeviceRuntime {
                     .values()
                     .any(|welcome| welcome.outcome.is_none())
         }))
+    }
+}
+
+#[cfg(test)]
+mod recovery_reads {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_reads_assemble_by_original_identity_even_when_the_first_is_slow() {
+        for count in [0, 1, 8, 128] {
+            let active = Cell::new(0);
+            let peak = Cell::new(0);
+            let calls = Cell::new(0);
+            let targets = (0..count).map(|id| (id, id + 100)).collect();
+            let result = collect_recovery_material(targets, |value| {
+                let (active, peak, calls) = (&active, &peak, &calls);
+                async move {
+                    calls.set(calls.get() + 1);
+                    active.set(active.get() + 1);
+                    peak.set(peak.get().max(active.get()));
+                    if value == 100 {
+                        tokio::task::yield_now().await;
+                    }
+                    tokio::task::yield_now().await;
+                    active.set(active.get() - 1);
+                    Ok(value)
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(result, (0..count).map(|id| (id, id + 100)).collect());
+            assert_eq!(calls.get(), count);
+            assert_eq!(peak.get(), count.min(RECOVERY_READS));
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicates_start_no_reads_and_a_failed_read_cancels_other_material() {
+        let calls = Cell::new(0);
+        let duplicate = collect_recovery_material(vec![(1, 3), (1, 4)], |_| async {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .await;
+        assert!(duplicate.is_err());
+        assert_eq!(calls.get(), 0);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut reads = std::pin::pin!(collect_recovery_material(
+            vec![(1, Some(tx)), (2, None), (3, None)],
+            |hold| {
+                let calls = &calls;
+                async move {
+                    calls.set(calls.get() + 1);
+                    if let Some(held) = hold {
+                        std::future::pending::<()>().await;
+                        drop(held);
+                    }
+                    Err::<(), _>(invalid("retired device"))
+                }
+            }
+        ));
+        assert!(matches!(
+            futures::poll!(reads.as_mut()),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert_eq!(calls.get(), RECOVERY_READS);
+        assert!(rx.await.is_err());
     }
 }
