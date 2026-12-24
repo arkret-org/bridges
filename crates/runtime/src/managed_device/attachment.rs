@@ -234,6 +234,8 @@ impl ManagedDeviceRuntime {
                 "attachment delivery identity already binds different bytes or Device",
             ));
         }
+        let count =
+            blob_aead::stream_segment_count(size as u64, saved.segment_bytes).map_err(invalid)?;
         let reference = saved.key_ref.group_state_ref.event_id()?;
         let (original, mut group) =
             device_step(|| self.load_attachment_epoch(&device, &reference)).await?;
@@ -278,8 +280,6 @@ impl ManagedDeviceRuntime {
             blob_aead::StreamEncryptor::new(size as u64, &secret, &parameters, &resolver)
                 .map_err(invalid)?;
         drop(secret);
-        let count =
-            blob_aead::stream_segment_count(size as u64, saved.segment_bytes).map_err(invalid)?;
         let metadata = BlobUploadMetadata {
             scope_ref: Some(scope.clone()),
             content_digest: None,
@@ -427,6 +427,18 @@ impl ManagedDeviceRuntime {
         if descriptor.size_bytes() > MAX_ATTACHMENT_BYTES as u64 {
             return Err(invalid("attachment exceeds local plaintext budget"));
         }
+        let size = descriptor.size_bytes() as usize;
+        let (count, segment) = match descriptor {
+            EncryptedAttachment::Stream(stream) => {
+                let segment = u32::try_from(stream.segment_bytes).map_err(invalid)?;
+                (
+                    blob_aead::stream_segment_count(stream.size_bytes, segment).map_err(invalid)?,
+                    segment,
+                )
+            }
+            EncryptedAttachment::WholeFile(_) => (1, 0),
+        };
+        let total = size + count as usize * TAG_BYTES;
         let reference = descriptor.key_ref().group_state_ref.event_id()?;
         let (original, mut group) = if reference == accepted.event.event_id {
             (
@@ -483,18 +495,6 @@ impl ManagedDeviceRuntime {
                 }
             })
         };
-        let size = descriptor.size_bytes() as usize;
-        let (count, segment) = match descriptor {
-            EncryptedAttachment::Stream(stream) => {
-                let segment = u32::try_from(stream.segment_bytes).map_err(invalid)?;
-                (
-                    blob_aead::stream_segment_count(stream.size_bytes, segment).map_err(invalid)?,
-                    segment,
-                )
-            }
-            EncryptedAttachment::WholeFile(_) => (1, 0),
-        };
-        let total = size + count as usize * TAG_BYTES;
         reader.check_device(device)?;
         let mut response = device
             .client()

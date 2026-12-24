@@ -85,25 +85,17 @@ fn accepted_refs(publication: &Publication) -> Result<BTreeSet<String>> {
         .iter()
         .map(|entry| entry.keypackage_ref.clone())
         .collect();
-    let mut accepted: BTreeSet<_> = outcome.keypackage_refs.iter().cloned().collect();
-    // The contract permits omission of refs. An all-accepted response is
-    // unambiguous; a partial response must identify the actual accepted subset.
-    if accepted.is_empty()
-        && outcome.accepted_count as usize == submitted.len()
-        && outcome.rejections.is_empty()
-    {
-        accepted = submitted.clone();
-    }
-    if accepted.len() != outcome.accepted_count as usize
-        || (!outcome.keypackage_refs.is_empty() && accepted.len() != outcome.keypackage_refs.len())
-        || !accepted.is_subset(&submitted)
-        || (accepted.len() != submitted.len() && outcome.rejections.is_empty())
+    let entries = &publication.request.keypackages;
+    if submitted.len() != entries.len()
+        || outcome.accepted_count as usize != entries.len()
+        || (!outcome.keypackage_refs.is_empty()
+            && !outcome.keypackage_refs.iter().eq(entries.iter().map(|entry| &entry.keypackage_ref)))
     {
         return Err(invalid(
             "MLS publication response does not bind its original batch",
         ));
     }
-    Ok(accepted)
+    Ok(submitted)
 }
 
 fn validate_publication(
@@ -118,10 +110,7 @@ fn validate_publication(
         || request.device_id.as_ref() != Some(&p.device_id)
         || request.agent_verification_method.is_some()
         || request.agent_key_authorize_event_id.is_some()
-        || request.mls_group_id.as_ref() != Some(&scope.canonical_mls_group_id()?)
-        || request.strand_id.is_some()
         || !request.endpoint_auth_bundles.is_empty()
-        || request.expires_at.is_some()
         || batch.records.len() != request.keypackages.len()
     {
         return Err(invalid(
@@ -317,16 +306,6 @@ impl ManagedDeviceRuntime {
                 {
                     return Ok(Some(pending.request.clone()));
                 }
-                if state.publications.iter().any(|batch| {
-                    batch
-                        .outcome
-                        .as_ref()
-                        .is_some_and(|outcome| !outcome.rejections.is_empty())
-                }) {
-                    return Err(BridgeError::App(
-                        "MLS inventory has a terminal publication rejection".into(),
-                    ));
-                }
             }
             let deficit = current
                 .maintenance_deficit(now, low_water)
@@ -356,10 +335,9 @@ impl ManagedDeviceRuntime {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let method = endpoint_method(&record)?.to_string();
-            let mut request = identity
+            let request = identity
                 .signed_key_packages_upload_request(&records, &method)
                 .map_err(|error| invalid(error.to_string()))?;
-            request.mls_group_id = Some(scope.canonical_mls_group_id()?);
             request.validate_shape().map_err(invalid)?;
             let private_identity = identity
                 .export_private_state()
@@ -441,27 +419,17 @@ impl ManagedDeviceRuntime {
                         "MLS publication outcome conflicts with its durable winner",
                     ));
                 }
-                return publication_result(&response);
+                return Ok(());
             }
             batch.outcome = Some(response.clone());
             accepted_refs(batch)?;
             let next = self.store.seal(&operation_key, &record)?;
             if self.cas(&operation_key, Some(previous), next).await? {
-                return publication_result(&response);
+                return Ok(());
             }
         }
         Err(BridgeError::Runtime(
             "MLS outcome persistence contended; retry the original".into(),
-        ))
-    }
-}
-
-fn publication_result(outcome: &KeyPackagesUploadResponseBody) -> Result<()> {
-    if outcome.rejections.is_empty() {
-        Ok(())
-    } else {
-        Err(BridgeError::App(
-            "MLS publication rejections are retained in original custody".into(),
         ))
     }
 }
