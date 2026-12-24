@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arkret::mls::ArkretMlsGroup;
 use arkret::{
-    DeviceMessagesAcknowledgementRequestBody, DeviceMessagesGetResponseBody, KeyPackageClaimRecord,
-    KeyPackagesClaimQueryRequestBody, KeyPackagesConsumeResponseBody, MlsEndpointIdentity,
-    MlsGroupStateRecord, MlsMemberRosterAuthorityReadRequestBody, MlsWelcomeDelivery,
-    RecipientDelivery, RecipientMlsDurableReceipt, RecipientMlsDurableSigner,
+    DeviceMessagesGetResponseBody, KeyPackageClaimRecord, KeyPackagesClaimQueryRequestBody,
+    KeyPackagesConsumeResponseBody, MlsEndpointIdentity, MlsGroupStateRecord,
+    MlsMemberRosterAuthorityReadRequestBody, MlsWelcomeDelivery, RecipientDelivery,
+    RecipientMlsDurableReceipt, RecipientMlsDurableSigner,
 };
 
 use super::*;
@@ -175,8 +175,8 @@ struct DurableWelcome {
     outcome: Option<KeyPackagesConsumeResponseBody>,
 }
 
-/// One cycle's durable progress. Content items remain in the original page
-/// until their own consumer checkpoints them; they never get skipped by ACK.
+/// One cycle's progress through Welcome-only pages. Only entries with a
+/// matching durable original are acknowledged.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ManagedQueueProgress {
     pub durable_welcomes: usize,
@@ -269,7 +269,26 @@ fn recipient_checkpoint_requires_the_exact_page_even_at_the_same_cursor() {
     assert!(inbox.require_checkpoint(&digest).is_err());
 }
 
+// The bound SDK reader validates endpoint and delivery kind before returning
+// the page. Report its rejection without logging ciphertext or credentials.
+fn report_rejected_page(error: &arkret::http_client::Error) {
+    use arkret::http_client::Error;
+    if matches!(error, Error::Wire(_) | Error::Json(_) | Error::Protocol(_)) {
+        tracing::error!("managed recipient queue rejected a malformed, mixed or misbound page");
+    }
+}
+
 fn check_page(page: &DeviceMessagesGetResponseBody, device: &ManagedDevice) -> Result<()> {
+    if page
+        .deliveries
+        .iter()
+        .any(|item| !matches!(item, RecipientDelivery::MlsWelcome { .. }))
+    {
+        tracing::error!(
+            "managed recipient queue contained a non-Welcome, isolating the entire page"
+        );
+        return Err(invalid("managed recipient page quarantined"));
+    }
     page.validate()?;
     page.validate_realm_device_recipient(
         &device.actor_id,
@@ -305,6 +324,7 @@ impl ManagedDeviceRuntime {
             .client()
             .receive_device_messages(cursor.as_deref(), Some(100))
             .await
+            .inspect_err(report_rejected_page)
         {
             Ok(response) => response,
             Err(error)
@@ -326,13 +346,15 @@ impl ManagedDeviceRuntime {
                 reader
                     .client()
                     .receive_device_messages(None, Some(100))
-                    .await?
+                    .await
+                    .inspect_err(report_rejected_page)?
             }
             Err(error) => return Err(error.into()),
         };
         let page = response.value()?.clone();
         check_page(&page, device)?;
-        if page.deliveries.is_empty()
+        if cursor.is_none()
+            && page.deliveries.is_empty()
             && page.acknowledgement_token.is_none()
             && page.next_cursor.is_none()
             && !page.has_more
@@ -994,11 +1016,13 @@ impl ManagedDeviceRuntime {
         let mut progress = ManagedQueueProgress::default();
         let mut window = garth::device_delivery::DurableWindow::default();
         let mut failure = None;
-        let mut checkpoint = page_digest(&page)?;
         for index in 0..MAX_RECIPIENT_PAGES {
             reader.check_device(device)?;
             let after = window.next_cursor().map(str::to_owned);
-            let mut durable = true;
+            window
+                .record(after.as_deref(), &page)
+                .map_err(|error| invalid(error.to_string()))?;
+            let checkpoint = page_digest(&page)?;
             progress.has_more = page.has_more;
             for item in &page.deliveries {
                 let result = match item {
@@ -1013,88 +1037,22 @@ impl ManagedDeviceRuntime {
                 match result {
                     Ok(()) => progress.durable_welcomes += 1,
                     Err(error) => {
-                        durable = false;
                         failure.get_or_insert(error);
                     }
                 }
             }
-            // Continue scanning after an item failure, but never enlarge the
-            // durable prefix across a hole. Each later Welcome has its own CAS.
-            let recorded = if durable {
-                window.record(after.as_deref(), &page)
-            } else {
-                window.defer(after.as_deref(), &page)
-            };
-            if let Err(error) = recorded {
-                failure.get_or_insert_with(|| invalid(error.to_string()));
-                break;
-            }
-            if !window.deferred() && index > 0 && !page.deliveries.is_empty() {
-                match self
-                    .advance_recipient_checkpoint(device, reader, &checkpoint, &page)
-                    .await
-                {
-                    Ok(digest) => checkpoint = digest,
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-            }
+            progress.acknowledged |= self
+                .finish_recipient_checkpoint(device, Some((reader, &checkpoint)))
+                .await?;
             if window.complete() || index + 1 == MAX_RECIPIENT_PAGES {
                 break;
             }
-            let fetched = async {
-                reader.check_device(device)?;
-                let response = reader
-                    .client()
-                    .receive_device_messages(window.next_cursor(), Some(100))
-                    .await?;
-                let page = response.value()?.clone();
-                check_page(&page, device)?;
-                Ok(page)
-            }
-            .await;
-            match fetched {
-                Ok(next) => page = next,
-                Err(error) => {
-                    failure.get_or_insert(error);
-                    break;
-                }
-            }
-        }
-        if window.token().is_some() || failure.is_none() {
-            progress.acknowledged = self
-                .finish_recipient_checkpoint(device, Some((reader, &checkpoint)))
-                .await?
-                && window.token().is_some();
+            page = self.durable_recipient_page(device, reader).await?;
         }
         if let Some(error) = failure {
             return Err(error);
         }
         Ok(progress)
-    }
-
-    async fn advance_recipient_checkpoint(
-        &self,
-        device: &ManagedDevice,
-        reader: &ManagedDeviceReader,
-        expected: &str,
-        page: &DeviceMessagesGetResponseBody,
-    ) -> Result<String> {
-        let digest = page_digest(page)?;
-        for _ in 0..CAS_ATTEMPTS {
-            let (key, previous, mut record) = self.accepted_device_record(device).await?;
-            let state = inbox_mut(&mut record, device)?;
-            state.require_checkpoint(expected)?;
-            state.page = Some(page.clone());
-            let next = self.store.seal(&key, &record)?;
-            reader.check_device(device)?;
-            if self.cas(&key, Some(previous), next).await? {
-                return Ok(digest);
-            }
-        }
-        Err(invalid("recipient prefix persistence contended"))
     }
 }
 
@@ -1229,42 +1187,49 @@ impl ManagedDeviceRuntime {
         };
         let page = page.clone();
         check_page(&page, device)?;
-        for item in &page.deliveries {
+        let mut selected = Vec::new();
+        for (index, item) in page.deliveries.iter().enumerate() {
             let RecipientDelivery::MlsWelcome { mls_welcome } = item else {
-                return Ok(false);
+                return Err(invalid("managed recipient page quarantined"));
             };
             let Some(welcome) = state.welcomes.get(mls_welcome.welcome_id.as_str()) else {
-                return Ok(false);
+                continue;
             };
             if canonical_json_bytes(&welcome.delivery)? != canonical_json_bytes(mls_welcome)? {
-                return Err(invalid(
-                    "durable recipient page differs from its completed Welcome",
-                ));
+                tracing::error!(
+                    index,
+                    "recipient Welcome conflicts with original in custody"
+                );
+                continue;
             }
+            selected.push(index as u8);
+        }
+        if active.is_none() && selected.is_empty() && !page.deliveries.is_empty() {
+            return Ok(false);
         }
         let digest = page_digest(&page)?;
         if let Some((reader, expected)) = active {
             reader.check_device(device)?;
             if digest != expected {
-                return Err(invalid("recipient prefix changed before acknowledgement"));
+                return Err(invalid("recipient page changed before acknowledgement"));
             }
         }
         let mut acknowledged = false;
-        if !page.deliveries.is_empty()
-            && let Some(token) = &page.acknowledgement_token
-        {
+        let mut expired = false;
+        if !selected.is_empty() {
             match device
                 .client()
-                .ack_device_messages(&DeviceMessagesAcknowledgementRequestBody {
-                    acknowledgement_token: token.clone(),
-                })
+                .ack_device_messages(&page.acknowledgement(selected)?)
                 .await
             {
                 Ok(_) => acknowledged = true,
                 // Retire only the rejected token. The next scan rereads the
                 // queue head and compares originals against durable custody.
                 Err(error)
-                    if error.reason_code() == Some(arkret_wire::ReasonCode::InvalidAckToken) => {}
+                    if error.reason_code() == Some(arkret_wire::ReasonCode::InvalidAckToken) =>
+                {
+                    expired = true;
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1275,9 +1240,12 @@ impl ManagedDeviceRuntime {
                 return Ok(acknowledged);
             }
             state.require_checkpoint(&digest)?;
-            // The acknowledged positions have been pruned. A new scan must
-            // not resume a cumulative chain left by an earlier reader.
-            state.cursor = None;
+            // Resume scanning independently of which items crossed the barrier.
+            state.cursor = if expired {
+                None
+            } else {
+                page.next_cursor.clone()
+            };
             state.page = None;
             let next = self.store.seal(&key, &record)?;
             if self.cas(&key, Some(previous), next).await? {
