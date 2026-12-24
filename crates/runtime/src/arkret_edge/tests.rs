@@ -18,7 +18,7 @@ fn test_edge(store: Arc<dyn AuthoringStore>) -> ArkretEdge {
             "verification_method_fragment": "#key-1",
             "trusted_server_did": "did:webvh:z6mkstation:station.example",
             "applet_namespaces": {"realms":[],"handles":[]},
-            "managed_actor_authoring": {"principal_endpoint":"https://ghost.example", "key_encryption_key_hex":"22".repeat(32)}
+            "managed_actor_authoring": {"key_encryption_key_hex":"22".repeat(32)}
         }
     })).unwrap();
     ArkretEdge::new(Arc::new(config), store).unwrap()
@@ -106,7 +106,7 @@ fn production_descriptor_requires_service_resolution() {
 fn native_device_transport_accepts_bound_key_and_rejects_service_key_and_other_realm() {
     let edge = test_edge(Arc::new(MemoryAuthoringStore::default()));
     let metadata: arkret_models_applet::AppletManagedDeviceMetadata = serde_json::from_value(json!({
-        "actor_id": {"kind":"realm", "realm_actor_id": {"principal_id":"ak:did_core:webvh:z6mkbot", "realm_id":"ak:realm:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},
+        "actor_id": {"kind":"realm", "realm_actor_id": {"bot_id":"ak:bot:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "realm_id":"ak:realm:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},
         "device_id":"ak:device:01904100-0000-7000-8000-000000000003",
         "authorization_event_id":"ak:event:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "applet_id":edge.applet_id,
@@ -863,11 +863,7 @@ async fn publication_replay_rejects_bad_signature_and_non_assertion_method_after
     let before = serde_json::to_vec(&original).unwrap();
     let mut bad_signature = original.event().clone();
     let proof = bad_signature.producer_proof.as_mut().unwrap();
-    let target = proof
-        .signature
-        .as_mut()
-        .or(proof.jws.as_mut())
-        .expect("producer proof signature");
+    let target = proof.signature.as_mut().expect("producer proof signature");
     let index = target.find("..").map_or(0, |pos| pos + 2);
     let changed = if target.as_bytes()[index] == b'A' {
         "B"

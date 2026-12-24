@@ -1,7 +1,6 @@
 //! Exercise the real message-adapter startup boundary with a local database.
 
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arkret_bridge_messaging::{run_message_bridge, runtime};
@@ -9,42 +8,20 @@ use salvo::test::TestClient;
 
 use super::*;
 
-// The deployment-only archive settings must never mutate this process's env.
+// Run on an isolated stack for the nested startup future.
 // The parent verifies one exact child test; only that child executes the body.
-fn run_in_private_archive() -> bool {
+fn run_on_startup_stack() -> bool {
     const CHILD: &str = "ARKRET_LINE_STARTUP_TEST_CHILD";
-    static NEXT_ARCHIVE: AtomicU64 = AtomicU64::new(0);
     if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
         return false;
     }
-    let temp = std::env::temp_dir().canonicalize().unwrap();
-    let scratch = temp.join(format!(
-        "arkret-line-startup-{}-{}",
-        std::process::id(),
-        NEXT_ARCHIVE.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&scratch).unwrap();
-    std::fs::create_dir(scratch.join("archive")).unwrap();
-    std::fs::create_dir(scratch.join("custody")).unwrap();
-    let key_file = scratch.join("custody/wrapping.key");
-    std::fs::write(&key_file, [33u8; 32]).unwrap();
     let name = std::thread::current().name().unwrap().to_owned();
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &name, "--nocapture", "--color", "never"])
         .env(CHILD, "1")
         .env("RUST_MIN_STACK", "16777216")
-        .env(
-            "ARKRET_MANAGER_ARCHIVE_DATABASE",
-            scratch.join("archive/private.redb"),
-        )
-        .env("ARKRET_MANAGER_ARCHIVE_KEY_FILE", key_file)
         .output()
         .unwrap();
-    assert_eq!(
-        scratch.canonicalize().unwrap().parent(),
-        Some(temp.as_path())
-    );
-    std::fs::remove_dir_all(&scratch).unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -73,7 +50,6 @@ fn config() -> runtime::Config {
             "trusted_server_did": "did:webvh:z6mkstation:station.example",
             "applet_namespaces": {"realms": [], "handles": []},
             "managed_actor_authoring": {
-                "principal_endpoint": "https://managed-actors.example/identities/",
                 "key_encryption_key_hex": "22".repeat(32)
             }
         }
@@ -100,7 +76,7 @@ async fn context() -> Arc<MessageContext> {
 
 #[tokio::test]
 async fn missing_callback_secret_aborts_real_message_bridge_startup() {
-    if run_in_private_archive() {
+    if run_on_startup_stack() {
         return;
     }
     for secret in ["", "   "] {
@@ -116,7 +92,7 @@ async fn missing_callback_secret_aborts_real_message_bridge_startup() {
 
 #[tokio::test]
 async fn configured_callback_constructs_and_serves_only_its_public_route() {
-    if run_in_private_archive() {
+    if run_on_startup_stack() {
         return;
     }
     let app = Arc::new(LineApp::new("local-test-token", "local-signing-key"));
@@ -157,7 +133,7 @@ impl MessageBridge for PollingApp {
 
 #[tokio::test]
 async fn polling_adapter_explicitly_selects_no_public_callback() {
-    if run_in_private_archive() {
+    if run_on_startup_stack() {
         return;
     }
     assert!(

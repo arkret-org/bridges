@@ -192,12 +192,7 @@ pub struct ArkretConfig {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedActorAuthoringConfig {
-    /// Public HTTPS base used to host managed `did:webvh` documents. It is
-    /// independent of the Service endpoint and is never an actor namespace.
-    /// The same Applet retains custody and native DID continuity on Service changes.
-    pub principal_endpoint: String,
-    /// 32-byte hexadecimal key encrypting managed-actor root/next/controller seeds at
-    /// rest. It is deliberately separate from the Applet service signing key.
+    /// Separate 32-byte hexadecimal key for encrypted endpoint custody.
     pub key_encryption_key_hex: String,
     /// Explicit native Device permissions for this host's Realm actors.
     /// Omission leaves Device bootstrap under the host's direct API control.
@@ -235,27 +230,6 @@ impl ManagedDeviceBootstrapConfig {
                 "MLS inventory target must be 1..=1000".into(),
             ));
         }
-        use arkret_wire::CapabilityActionId as Action;
-        if self.mls
-            && self
-                .actions
-                .iter()
-                .any(|action| matches!(action, Action::MessageCreate | Action::StrandCreate))
-        {
-            for action in [
-                Action::SelfKeysBackupResourceReplaceV1,
-                Action::SelfKeysBackupReadListV1,
-                Action::SelfKeysBackupUnlockChallengeCommandIssueV1,
-                Action::SelfKeysBackupCommandUnlockV1,
-            ] {
-                if !self.actions.contains(&action) {
-                    return Err(BridgeError::Config(format!(
-                        "native encrypted publishing requires explicit Device scope action {}",
-                        action.as_str()
-                    )));
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -265,23 +239,6 @@ fn default_key_package_inventory_target() -> usize {
 }
 
 impl ManagedActorAuthoringConfig {
-    pub fn principal_endpoint(&self) -> Result<url::Url> {
-        let endpoint = url::Url::parse(&self.principal_endpoint).map_err(|error| {
-            BridgeError::Config(format!(
-                "managed_actor_authoring.principal_endpoint: {error}"
-            ))
-        })?;
-        if endpoint.scheme() != "https"
-            && !matches!(endpoint.host_str(), Some("127.0.0.1" | "localhost" | "::1"))
-        {
-            return Err(BridgeError::Config(
-                "managed_actor_authoring.principal_endpoint must use https; only loopback may use http"
-                    .to_owned(),
-            ));
-        }
-        Ok(endpoint)
-    }
-
     pub fn key_encryption_key(&self) -> Result<[u8; 32]> {
         let bytes = hex::decode(&self.key_encryption_key_hex).map_err(|error| {
             BridgeError::Config(format!(
@@ -301,7 +258,6 @@ impl fmt::Debug for ManagedActorAuthoringConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ManagedActorAuthoringConfig")
-            .field("principal_endpoint", &self.principal_endpoint)
             .field("key_encryption_key_hex", &"<redacted>")
             .field("device", &self.device)
             .field("gateway_actors", &self.gateway_actors)
@@ -605,17 +561,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encrypted_publishers_require_each_explicit_backup_capability() {
+    fn encrypted_publishers_need_only_the_requested_actions() {
         use arkret_wire::CapabilityActionId as Action;
-        let backup_actions = [
-            Action::SelfKeysBackupResourceReplaceV1,
-            Action::SelfKeysBackupReadListV1,
-            Action::SelfKeysBackupUnlockChallengeCommandIssueV1,
-            Action::SelfKeysBackupCommandUnlockV1,
-        ];
         for publisher in [Action::MessageCreate, Action::StrandCreate] {
-            let mut actions = vec![publisher];
-            actions.extend(backup_actions);
+            let actions = vec![publisher];
             let config = ManagedDeviceBootstrapConfig {
                 actions,
                 lifetime_seconds: 600,
@@ -623,14 +572,7 @@ mod tests {
                 key_package_inventory_target: 8,
             };
             config.validate().unwrap();
-            for missing in backup_actions {
-                let mut restricted = config.clone();
-                restricted.actions.retain(|action| *action != missing);
-                let before = restricted.actions.clone();
-                let error = restricted.validate().unwrap_err();
-                assert!(error.to_string().contains(missing.as_str()));
-                assert_eq!(restricted.actions, before);
-            }
+            assert_eq!(config.actions, [publisher]);
         }
     }
 
@@ -663,7 +605,6 @@ arkret:
     realms: []
     handles: []
   managed_actor_authoring:
-    principal_endpoint: "https://managed-actors.example/identities/"
     key_encryption_key_hex: "2222222222222222222222222222222222222222222222222222222222222222"
 {extra}
 "##

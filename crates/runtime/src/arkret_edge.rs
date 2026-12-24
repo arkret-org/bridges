@@ -58,7 +58,7 @@ use crate::did_binding::DidAuthority;
 use crate::error::{BridgeError, Result};
 use crate::managed_authoring::{
     ManagedAuthoringIdentity, ManagedAuthoringRoots, creation_payload,
-    validate_managed_authoring_completion, validate_prepared_ghost_signer,
+    validate_managed_authoring_completion,
 };
 
 /// Digest suite used for producer Event identities authored by this bridge.
@@ -259,7 +259,7 @@ impl ArkretEdge {
                 stream_position: commit.stream_position,
             };
             let query = arkret::RealmActorMaterialRequestBody::Event {
-                actor_id: candidate.actor_id,
+                actor_id: crate::managed_authoring::creation_actor(&body.create_event)?,
                 request_nonce: crate::realm_governance::nonce()?,
                 target,
             };
@@ -318,17 +318,9 @@ impl ArkretEdge {
             })
     }
 
-    pub fn prepare_managed_authoring(
-        &self,
-        command: &PreparedManagedActor,
-        root_method: &DidUrl,
-        root_key: &PublicKeyMaterial,
-    ) -> Result<bool> {
-        validate_prepared_ghost_signer(root_method, root_key)?;
+    pub fn prepare_managed_authoring(&self, command: &PreparedManagedActor) -> Result<bool> {
         self.journal.prepare_managed_authoring(
             command,
-            root_method,
-            root_key,
             &self.service_verification_method()?,
             &PublicKeyMaterial::Ed25519Raw {
                 bytes: self.signer.verifying_key().to_bytes().to_vec(),

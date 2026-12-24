@@ -26,11 +26,7 @@ arkret:
   applet_namespaces:
     realms: []
     handles: []
-  # Manager archive secrets are separate deployment inputs, never Config members.
-  # Set ARKRET_MANAGER_ARCHIVE_DATABASE to its own redb file and
-  # ARKRET_MANAGER_ARCHIVE_KEY_FILE to a distinct raw 32-byte key file.
   managed_actor_authoring:
-    principal_endpoint: "https://managed-actors.example/identities/"
     key_encryption_key_hex: "CHANGE_ME_64_HEX_CHARACTERS"
     # Configure one accepted gateway RealmActorId per bridged Realm.
     gateway_actors: []
@@ -45,10 +41,6 @@ arkret:
         - ak.message.redact.own
         - ak.reaction.add
         - ak.reaction.remove
-        - ak.self.keys.backup.resource.replace.v1
-        - ak.self.keys.backup.read.list.v1
-        - ak.self.keys.backup.unlock_challenge.command.issue.v1
-        - ak.self.keys.backup.command.unlock.v1
   trusted_verification_methods:
     - verification_method: "did:webvh:QmUHdHGrwgaDsFUdnU7kJfRke5hroGNcomTLpdfSG4jhHH:arkret-server.example#key-1"
       public_key:

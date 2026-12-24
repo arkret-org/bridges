@@ -159,16 +159,6 @@ pub(super) struct ScopeInbox {
     welcomes: BTreeMap<String, DurableWelcome>,
 }
 
-pub(super) fn has_pending_work(record: &DeviceRecord) -> bool {
-    record.mls.inboxes.values().any(|state| {
-        state.page.is_some()
-            || state
-                .welcomes
-                .values()
-                .any(|welcome| welcome.outcome.is_none())
-    })
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstalledGroup {
@@ -319,7 +309,7 @@ impl ManagedDeviceRuntime {
             Ok(response) => response,
             Err(error)
                 if cursor.is_some()
-                    && error.error_code() == Some(arkret_wire::ErrorCode::CursorExpired) =>
+                    && error.error_code() == Some(arkret_wire::ErrorCode::StreamResyncRequired) =>
             {
                 self.retire_expired_recipient_cursor(
                     device,
@@ -599,8 +589,7 @@ impl ManagedDeviceRuntime {
         .map_err(|error| invalid(error.to_string()))?;
         self.install_roster_or_freeze(device, reader, &roster, &mut group)
             .await?;
-        let method = arkret::DidUrl::new(format!("{}#{}", record.principal_did, device.device_id))
-            .map_err(invalid)?;
+        let method = endpoint_method(&record)?;
         let signing_key = SigningKey::from_bytes(&seed(&record.device_seed)?);
         let consume = garth::mls::signed_welcome_consume(
             delivery,
@@ -1121,10 +1110,14 @@ pub(super) fn restore_group(
     if group.scope() != &device.effective_scope
         || group.identity().actor_id != device.actor_id.clone()
         || group.identity().endpoint
-            != MlsEndpointIdentity::human_device(
-                device.actor_id.require_signing_principal_id()?.clone(),
-                device.device_id.clone(),
-            )
+            != (MlsEndpointIdentity::RealmDevice {
+                realm_actor_id: device
+                    .actor_id
+                    .as_realm_actor_id()
+                    .ok_or_else(|| invalid("missing Bot"))?
+                    .clone(),
+                device_id: device.device_id.clone(),
+            })
     {
         return Err(invalid(
             "MLS checkpoint belongs to another scope or original Device",

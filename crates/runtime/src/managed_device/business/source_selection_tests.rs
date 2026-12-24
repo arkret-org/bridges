@@ -82,11 +82,15 @@ fn realm_self_join_payload_binds_realm_id_and_rejects_mismatched_scope() {
         arkret_canonical::DigestSuite::Sha256,
         [72; 32],
     ));
-    let did = arkret::Did::new("did:webvh:zRealmActorFixture:realm.example").unwrap();
-    let principal = arkret::project_did_to_core_id(&did).unwrap();
-    let device = arkret::DeviceId::new("ak:device:0196419b-0000-7000-8000-000000000007").unwrap();
-    let method = arkret::DidUrl::new(format!("{did}#{device}")).unwrap();
-    let actor = ActorId::realm(arkret::RealmActorId::new(realm.clone(), principal).unwrap());
+    let creation = arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256, [73; 32]);
+    let public = ed25519_dalek::SigningKey::from_bytes(&[73; 32]).verifying_key();
+    let fingerprint = arkret::ed25519_pubkey_to_did_key_multibase(public.as_bytes());
+    let did = arkret::Did::new(format!("did:key:{fingerprint}")).unwrap();
+    let method = arkret::DidUrl::new(format!("{did}#{fingerprint}")).unwrap();
+    let actor = ActorId::realm(arkret::RealmActorId::from_creation(
+        realm.clone(),
+        &creation,
+    ));
     let scope = ScopeRef::Realm {
         realm_id: realm.clone(),
     };
@@ -105,13 +109,10 @@ fn realm_self_join_payload_binds_realm_id_and_rejects_mismatched_scope() {
         )
         .is_err()
     );
-    let other_actor = ActorId::realm(
-        arkret::RealmActorId::new(
-            other_realm.clone(),
-            arkret::project_did_to_core_id(&did).unwrap(),
-        )
-        .unwrap(),
-    );
+    let other_actor = ActorId::realm(arkret::RealmActorId::from_creation(
+        other_realm.clone(),
+        &creation,
+    ));
     assert_ne!(
         join.digest,
         RealmJoin::new(&other_actor, &other_scope).unwrap().digest
@@ -215,9 +216,7 @@ fn gateway_requires_current_executor_and_explicit_channel_and_strand() {
     let event =
         |seed| arkret::EventId::from_digest(arkret_canonical::DigestSuite::Sha256, [seed; 32]);
     let realm = arkret::RealmId::from_event_id(&event(31));
-    let gateway = ActorId::realm(
-        arkret::RealmActorId::new(realm, "ak:did_core:webvh:zbot".parse().unwrap()).unwrap(),
-    );
+    let gateway = ActorId::realm(arkret::RealmActorId::from_creation(realm, &event(32)));
     let service = ActorId::service("ak:did_core:web:applet.example".parse().unwrap());
     let channel = GhostChannelBinding {
         protocol: "slack".into(),

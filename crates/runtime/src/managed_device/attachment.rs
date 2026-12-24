@@ -42,31 +42,6 @@ impl crate::managed_actor_authoring::DeviceValue for AttachmentCheckpoint {
 }
 
 impl ManagedDeviceRuntime {
-    pub(super) async fn attachment_checkpoints_for_device(
-        &self,
-        actor: &ActorId,
-        device_id: &DeviceId,
-    ) -> Result<Vec<(String, String)>> {
-        let store = self.store.clone();
-        let entries =
-            run_blocking(move || store.entries_with_prefix("managed-attachment-checkpoint/v1/"))
-                .await?;
-        let mut selected = Vec::new();
-        for (key, raw) in entries {
-            let checkpoint: AttachmentCheckpoint = self.store.open(&key, &raw)?;
-            if &checkpoint.state.actor_id == actor
-                && checkpoint.state.endpoint
-                    == arkret::MlsEndpointIdentity::human_device(
-                        actor.require_signing_principal_id()?.clone(),
-                        device_id.clone(),
-                    )
-            {
-                selected.push((key, raw));
-            }
-        }
-        Ok(selected)
-    }
-
     fn attachment_checkpoint_key(
         device: &ManagedDevice,
         reference: &arkret::EventId,
@@ -355,17 +330,13 @@ impl ManagedDeviceRuntime {
         &self,
         device: &ManagedDevice,
         reader: &ManagedDeviceReader,
-        operation: &str,
-        at: arkret_canonical::Timestamp,
         block: &arkret::ContentBlock,
         current: &arkret_models_crypto::ContentRootContext,
         producer: &arkret_models_crypto::ContentEndpoint,
-        protection: &mut arkret_models_crypto::ContentProtection,
     ) -> Result<()> {
         block.validate_media_carrier(true)?;
         let mut epochs = std::collections::BTreeMap::new();
         for attachment in block.encrypted_attachments()? {
-            protection.blob_refs.push(attachment.blob_ref().clone());
             let reference = attachment.key_ref().group_state_ref.event_id()?;
             if reference == current.group_state_ref {
                 if attachment.producer() != producer {
@@ -406,35 +377,19 @@ impl ManagedDeviceRuntime {
             let root = group.export_content_root(&root_context).map_err(invalid)?;
             let root_ref = arkret::crypto::content_history::content_root_ref(&root, &root_context)
                 .map_err(invalid)?;
-            let publication = self
-                .publish_content_root(
-                    device,
-                    reader,
-                    operation,
-                    &arkret_models_crypto::ContentRootBackupEntry {
-                        item_kind: arkret_models_crypto::ContentRootItemKind::ContentEpochRoot,
-                        secret_id: format!(
-                            "root_{}",
-                            root_ref.as_str().trim_start_matches("sha256:")
-                        ),
-                        root_context,
-                        root_ref: root_ref.clone(),
-                        root_base64url: root,
-                    },
-                    at,
-                )
-                .await?;
-            protection.root_refs.push(root_ref);
-            protection
-                .backup_refs
-                .extend(publication.backup_refs().map_err(invalid)?);
+            self.retain_history_root(
+                device,
+                reader,
+                &arkret_models_crypto::ContentRootBackupEntry {
+                    item_kind: arkret_models_crypto::ContentRootItemKind::ContentEpochRoot,
+                    secret_id: format!("root_{}", root_ref.as_str().trim_start_matches("sha256:")),
+                    root_context,
+                    root_ref: root_ref.clone(),
+                    root_base64url: root,
+                },
+            )
+            .await?;
         }
-        protection.root_refs.sort();
-        protection.root_refs.dedup();
-        protection.blob_refs.sort();
-        protection.blob_refs.dedup();
-        protection.backup_refs.sort();
-        protection.backup_refs.dedup();
         Ok(())
     }
 

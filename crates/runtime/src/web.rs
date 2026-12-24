@@ -364,7 +364,7 @@ async fn service_describe(req: &mut Request, depot: &mut Depot, res: &mut Respon
         applet_error(
             res,
             StatusCode::BAD_REQUEST,
-            arkret_wire::error_codes::ErrorCode::PARAM_INVALID,
+            arkret_wire::ReasonCode::PARAM_INVALID,
             format!(
                 "service_kind `{requested_kind}` is not served by {}",
                 arkret::ServiceKind::AppletService.as_str()
@@ -663,7 +663,9 @@ async fn managed_actor_view(
     let known = actor.clone();
     let original = run_blocking(move || edge.retained_actor_creation(&known)).await?;
     let creation = crate::managed_authoring::creation_payload(&original.event)?;
-    if &creation.actor_id != actor || creation.applet_id.as_str() != state.edge.applet_id() {
+    if &crate::managed_authoring::creation_actor(&original.event)? != actor
+        || creation.applet_id.as_str() != state.edge.applet_id()
+    {
         return Err(BridgeError::App("unknown managed actor".into()));
     }
     let route = state.edge.realm_route(&id.realm_id).await?;
@@ -677,7 +679,7 @@ async fn managed_actor_view(
         &["content-digest"],
     )
     .map_err(|error| BridgeError::App(error.message))?;
-    let selector = arkret::CurrentSelector::RealmActorManager {
+    let selector = arkret::CurrentSelector::RealmActorState {
         actor_id: actor.clone(),
     };
     let material = route
@@ -708,7 +710,7 @@ async fn managed_actor_view(
             _ => None,
         })
         .ok_or_else(|| BridgeError::App("manager current unavailable".into()))?;
-    let manager: arkret::RealmActorManagerValue = serde_json::from_value(manager)?;
+    let manager: arkret_models_applet::RealmActorStateValue = serde_json::from_value(manager)?;
     if manager.service_id != *state.edge.service_actor_id() {
         return Err(BridgeError::App("manager changed".into()));
     }

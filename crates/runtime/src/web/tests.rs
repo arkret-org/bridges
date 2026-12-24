@@ -266,7 +266,6 @@ fn applet_web_config() -> Config {
             "trusted_server_did": "did:webvh:zstationscid:station.example",
             "applet_namespaces": {"realms": [], "handles": []},
             "managed_actor_authoring": {
-                "principal_endpoint": "https://applet.example/actors/test",
                 "key_encryption_key_hex": "33".repeat(32)
             }
         }
@@ -320,7 +319,7 @@ async fn service_describe_validates_service_kind_and_advertises_applet_bundle() 
     let bad_body: Value = bad_res.take_json().await.unwrap();
     assert_eq!(
         bad_body["type"],
-        json!("https://arkret.org/problems/param_invalid")
+        json!("https://arkret.org/problems/invalid_request")
     );
 }
 
@@ -445,17 +444,8 @@ async fn managed_only_and_full_hosts_advertise_only_their_mounted_surfaces() {
     let store = crate::FileAuthoringStore::new(directory.path().join("author.redb")).unwrap();
     let edge =
         Arc::new(crate::ArkretEdge::new(Arc::new(applet_web_config()), Arc::new(store)).unwrap());
-    let vault = crate::manager_archive::ManagerArchiveVault::open(
-        &directory.path().join("archive.redb"),
-        arkret::KeyBytes::new(vec![0x44; 32]),
-    )
-    .unwrap();
     let manager = Arc::new(
-        crate::managed_actor_authoring::ManagedActorManagerService::new(
-            edge.clone(),
-            Arc::new(vault),
-        )
-        .unwrap(),
+        crate::managed_actor_authoring::ManagedActorManagerService::new(edge.clone()).unwrap(),
     );
     for full in [false, true] {
         let router = if full {

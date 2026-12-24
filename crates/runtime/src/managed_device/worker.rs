@@ -98,22 +98,15 @@ impl ManagedDeviceWorkers {
                 Box::pin(configurations.recover_accepted_configurations()).await
             }));
         }
-        let fenced = Box::pin(self.runtime.reconcile_device_revocations()).await?;
-        let mut settled_revocations = Vec::new();
-        for (id, worker) in &mut self.workers {
-            if fenced.iter().any(|(actor, device)| {
-                actor == &worker.device.actor_id && device == &worker.device.device_id
-            }) {
+        for worker in self.workers.values_mut() {
+            if !matches!(
+                Box::pin(self.runtime.endpoint_active(&worker.device)).await,
+                Ok(true)
+            ) {
                 worker.retired = true;
                 worker.reader.retire();
                 worker.task.abort();
-                if Box::pin(self.runtime.erase_revoked_device(&worker.device)).await? {
-                    settled_revocations.push(id.clone());
-                }
             }
-        }
-        for id in settled_revocations {
-            self.workers.remove(&id);
         }
         let devices = Box::pin(self.runtime.bootstrap_configured_devices()).await?;
         if !self
@@ -128,12 +121,6 @@ impl ManagedDeviceWorkers {
         let mut active = BTreeSet::new();
         let mut active_scopes = BTreeSet::new();
         for device in devices {
-            if fenced
-                .iter()
-                .any(|(actor, id)| actor == &device.actor_id && id == &device.device_id)
-            {
-                continue;
-            }
             let id = canonical_sha256(&(
                 &device.actor_id,
                 &device.device_id,

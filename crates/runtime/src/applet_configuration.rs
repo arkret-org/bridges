@@ -196,10 +196,12 @@ impl AppletConfigurationService {
         let original = self.manager.authoring.managed_creation(actor).await?;
         let event = &original.event;
         let candidate = crate::managed_authoring::creation_payload(event)?;
-        if candidate.applet_id != intent.applet_id || candidate.actor_id != *actor {
+        if candidate.applet_id != intent.applet_id
+            || crate::managed_authoring::creation_actor(event)? != *actor
+        {
             return Err(invalid("selected identity belongs to another Applet"));
         }
-        let selector = arkret::CurrentSelector::RealmActorManager {
+        let selector = arkret::CurrentSelector::RealmActorState {
             actor_id: actor.clone(),
         };
         let material = route
@@ -231,7 +233,7 @@ impl AppletConfigurationService {
                 _ => None,
             })
             .ok_or_else(|| invalid("selected identity has no current manager"))?;
-        let manager: arkret::RealmActorManagerValue = serde_json::from_value(manager)?;
+        let manager: arkret_models_applet::RealmActorStateValue = serde_json::from_value(manager)?;
         if manager.service_id != intent.service_id
             || manager.registration_ref != intent.registration_ref.event_id
         {
@@ -354,7 +356,7 @@ impl AppletConfigurationRecovery {
                 .create_event
                 .as_deref()
                 .ok_or_else(|| invalid("configuration candidate is missing"))?;
-            let actor = crate::managed_authoring::creation_payload(event)?.actor_id;
+            let actor = crate::managed_authoring::creation_actor(event)?;
             if self
                 .edge
                 .installed_managed_authoring(&record.intent.effective_scope, &actor)?
@@ -376,19 +378,18 @@ impl AppletConfigurationRecovery {
     }
 
     async fn recover_candidate(&self, intent: &Intent, event: &arkret::Event) -> Result<()> {
-        let candidate = crate::managed_authoring::creation_payload(event)?;
         let route = self
             .edge
             .realm_route(intent.effective_scope.require_realm_id()?)
             .await?;
         let requester = ActorId::service(intent.service_id.clone());
-        let selector = arkret::CurrentSelector::RealmActorIdentity {
-            actor_id: candidate.actor_id.clone(),
+        let selector = arkret::CurrentSelector::RealmActorState {
+            actor_id: crate::managed_authoring::creation_actor(event)?.clone(),
         };
         let current = route
             .material(
                 &arkret::RealmActorMaterialRequestBody::Current {
-                    actor_id: candidate.actor_id.clone(),
+                    actor_id: crate::managed_authoring::creation_actor(event)?.clone(),
                     request_nonce: crate::realm_governance::nonce()?,
                     selectors: vec![selector.clone()],
                 },
@@ -417,7 +418,7 @@ impl AppletConfigurationRecovery {
         let original = route
             .material(
                 &arkret::RealmActorMaterialRequestBody::Event {
-                    actor_id: candidate.actor_id,
+                    actor_id: crate::managed_authoring::creation_actor(event)?,
                     request_nonce: crate::realm_governance::nonce()?,
                     target,
                 },
@@ -472,7 +473,6 @@ mod tests {
                     "realms": [], "handles": []
                 },
                 "managed_actor_authoring": {
-                    "principal_endpoint": "https://applet.example/actors/test",
                     "key_encryption_key_hex": "33".repeat(32)
                 }
             }
@@ -528,14 +528,9 @@ mod tests {
 
     fn archive_manager(
         edge: Arc<ArkretEdge>,
-        archive: &DatabaseFile,
+        _file: &DatabaseFile,
     ) -> Arc<ManagedActorManagerService> {
-        let vault = crate::manager_archive::ManagerArchiveVault::open(
-            &archive.0,
-            arkret::KeyBytes::new(vec![0x44; 32]),
-        )
-        .unwrap();
-        Arc::new(ManagedActorManagerService::new(edge, Arc::new(vault)).unwrap())
+        Arc::new(ManagedActorManagerService::new(edge).unwrap())
     }
 
     fn configuration_service(
@@ -650,7 +645,7 @@ mod tests {
                 .unwrap();
             assert_eq!(status, salvo::http::StatusCode::UNAUTHORIZED, "{path}");
             let problem: arkret::Problem = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(problem.code(), "http_signature_required", "{path}");
+            assert_eq!(problem.code(), "unauthenticated", "{path}");
         }
         let mut headers = salvo::http::HeaderMap::new();
         let uri = "https://applet.example/_arkret/edge/applets/configurations/execute"
@@ -673,7 +668,7 @@ mod tests {
             .unwrap();
         assert_eq!(status, salvo::http::StatusCode::UNAUTHORIZED);
         let problem: arkret::Problem = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(problem.code(), "http_signature_required");
+        assert_eq!(problem.code(), "unauthenticated");
         let oversized = format!("{{\"padding\":\"{}\"}}", "a".repeat(262_144)).into_bytes();
         let (status, code, _) =
             crate::web::admit_authenticated_json(&operation, &oversized).unwrap_err();

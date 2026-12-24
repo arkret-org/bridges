@@ -13,7 +13,7 @@ cargo check --locked --workspace --all-targets
 cp crates/discord/config/config.sample.yaml config.yaml
 ```
 
-Choose the sample for your platform. Replace the example Service and Station identities, authenticated Service resolution, verification methods, signing key, Applet registration and vendor credentials. Copy the installed package’s Realm and handle claims into `applet_namespaces`. Configure the accepted gateway Bot for each Realm under `managed_actor_authoring.gateway_actors`. Supply Device actions and separate manager archive secrets. Samples intentionally cannot authenticate.
+Choose the sample for your platform. Replace the example Service and Station identities, authenticated Service resolution, verification methods, signing key, Applet registration and vendor credentials. Copy the installed package’s Realm and handle claims into `applet_namespaces`. Configure the accepted gateway Bot for each Realm under `managed_actor_authoring.gateway_actors`. Supply the endpoint actions and an independent 32-byte key for encrypted local endpoint storage. Each Bot is identified by its Realm and creation-derived Bot ID. The Applet Service signs its creation and the endpoint proves possession of its own signing key. Samples intentionally cannot authenticate.
 
 Set `bridge.tenant_id` to the stable upstream instance identifier. Give the Service access to the corresponding Ghost lookup namespace. Only use `bridge.ghost_creation_only_realms` for installations explicitly authorized to create without disclosure. A denied lookup stops publication.
 

@@ -8,7 +8,6 @@ use arkret::{
 };
 use arkret_models_applet::AppletAuthoringTransactionRequestBody;
 use arkret_models_kernel::governance::grant_constraint::CapabilityGrant;
-use arkret_wire::DidUrl;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -171,12 +170,6 @@ impl DeviceEdge {
     }
     pub(crate) fn service_actor_id(&self) -> &DidCoreId {
         self.0.service_actor_id()
-    }
-    pub(crate) fn service_verification_method(&self) -> Result<DidUrl> {
-        self.0.service_verification_method()
-    }
-    pub(crate) fn service_public_key(&self) -> ed25519_dalek::VerifyingKey {
-        self.0.signer().verifying_key()
     }
     pub(crate) fn validate_transport(
         &self,

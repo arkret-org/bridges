@@ -39,10 +39,15 @@ struct Publication {
 }
 
 fn endpoint(record: &DeviceRecord) -> Result<MlsEndpointIdentity> {
-    Ok(MlsEndpointIdentity::human_device(
-        record.plan.actor_id.require_signing_principal_id()?.clone(),
-        payload(record)?.device_id,
-    ))
+    Ok(MlsEndpointIdentity::RealmDevice {
+        realm_actor_id: record
+            .plan
+            .actor_id
+            .as_realm_actor_id()
+            .ok_or_else(|| invalid("missing Bot"))?
+            .clone(),
+        device_id: payload(record)?.device_id,
+    })
 }
 
 pub(super) fn identity(record: &DeviceRecord, scope: &ScopeRef) -> Result<ArkretMlsIdentity> {
@@ -208,13 +213,8 @@ fn inventory(record: &DeviceRecord, scope: &ScopeRef) -> Result<LocalMlsKeyPacka
                     endpoint: arkret_wire::EndpointId::Device {
                         device_id: payload(record)?.device_id,
                     },
-                    authorization_event_ref: record.authorization.event_id().clone(),
-                    verification_method: arkret_wire::DidUrl::new(format!(
-                        "{}#{}",
-                        record.principal_did,
-                        payload(record)?.device_id
-                    ))
-                    .map_err(invalid)?,
+                    authorization_event_ref: record.creation.event_id.clone(),
+                    verification_method: endpoint_method(record)?,
                 }),
                 keypackage_id: package.keypackage_id.clone(),
                 keypackage_ref: package.keypackage_ref.clone(),
@@ -266,9 +266,9 @@ impl ManagedDeviceRuntime {
         if record.plan.actor_id != device.actor_id
             || record.plan.operation_id != device.operation_id
             || payload(&record)?.device_id != device.device_id
-            || record.authorization.event_id() != &device.authorization_event_id
+            || &record.creation.event_id != &device.authorization_event_id
             || !record.plan.scopes.contains_scope(&device.effective_scope)
-            || !matches!(&record.outcome, Some(AuthoritySubmitResponseBody::Accepted { commit, .. }) if commit == &device.authorization_commit)
+            || record.creation_commit != device.authorization_commit
         {
             return Err(invalid(
                 "MLS state belongs to another original Device instance",
@@ -355,8 +355,7 @@ impl ManagedDeviceRuntime {
                         .map_err(|error| invalid(error.to_string()))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let p = payload(&record)?;
-            let method = format!("{}#{}", record.principal_did, p.device_id);
+            let method = endpoint_method(&record)?.to_string();
             let mut request = identity
                 .signed_key_packages_upload_request(&records, &method)
                 .map_err(|error| invalid(error.to_string()))?;
@@ -495,7 +494,11 @@ pub(super) fn mark_welcome_package(
                 || !accepted.contains(package.keypackage_ref.as_str())
                 || package.keypackage != claim.keypackage
                 || package.actor_id != claim.actor_id
-                || !matches!(&package.endpoint, MlsEndpointIdentity::HumanDevice { device_id, .. } if claim.device_id.as_ref() == Some(device_id) && claim.agent_verification_method.is_none())
+                || !matches!(&package.endpoint, MlsEndpointIdentity::RealmDevice { realm_actor_id, device_id }
+                    if claim.actor_id.as_realm_actor_id() == Some(realm_actor_id)
+                        && claim.device_id.as_ref() == Some(device_id)
+                        && claim.principal_id.is_none()
+                        && claim.agent_verification_method.is_none())
             {
                 return Err(invalid(
                     "Welcome claim differs from original published KeyPackage",

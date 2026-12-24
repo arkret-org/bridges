@@ -9,7 +9,7 @@ fn runtime(path: &std::path::Path) -> ManagedDeviceRuntime {
             "applet_id":"ak:applet:01904100-0000-7000-8000-bbbbbbbbbbbb", "signing_key_seed_hex":"22".repeat(32),
             "verification_method_fragment":"#key-1", "trusted_server_did":"did:webvh:zstationscid:station.example",
             "applet_namespaces":{"realms":[],"handles":[]},
-            "managed_actor_authoring":{"principal_endpoint":"https://applet.example", "key_encryption_key_hex":"33".repeat(32)}
+            "managed_actor_authoring":{"key_encryption_key_hex":"33".repeat(32)}
         }
     })).unwrap();
     let store = Arc::new(crate::FileAuthoringStore::new(path.to_owned()).unwrap());

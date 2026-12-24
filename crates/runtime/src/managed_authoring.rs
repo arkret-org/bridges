@@ -47,8 +47,6 @@ pub(crate) enum ManagedAuthoringInstall {
 #[serde(deny_unknown_fields)]
 struct Preparation {
     command: PreparedManagedActor,
-    managed_actor_verification_method: DidUrl,
-    managed_actor_public_key: PublicKeyMaterial,
     service_verification_method: DidUrl,
     service_public_key: PublicKeyMaterial,
 }
@@ -128,7 +126,7 @@ pub(crate) fn validate_managed_authoring_completion(
         || &body.applet_id != applet
         || &payload.applet_id != applet
         || &payload.service_id != service
-        || material.actor_id != payload.actor_id
+        || material.actor_id != creation_actor(event)?
         || material.requester_actor_id != ActorId::service(service.clone())
         || event.actor_id != ActorId::service(service.clone())
         || event.applet_id.as_ref() != Some(applet)
@@ -141,62 +139,37 @@ pub(crate) fn validate_managed_authoring_completion(
     }
     Ok(ManagedAuthoringIdentity {
         applet_id: applet.clone(),
-        actor_id: payload.actor_id,
+        actor_id: creation_actor(event)?,
         effective_scope: payload.creation_scope,
     })
 }
 
-pub(crate) fn validate_prepared_ghost_signer(
-    method: &DidUrl,
-    public_key: &PublicKeyMaterial,
-) -> Result<[u8; 32]> {
-    let bytes = public_key.ed25519_bytes().map_err(invalid)?;
-    let multibase = arkret::ed25519_pubkey_to_did_key_multibase(&bytes);
-    if method.as_str() != format!("did:key:{multibase}#{multibase}") {
-        return Err(invalid(
-            "custody root method differs from its exact public key",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn validate_prepared_root(
-    candidate: &RealmActorCreatePayload,
-    method: &DidUrl,
-    key: &PublicKeyMaterial,
-) -> Result<()> {
-    validate_prepared_ghost_signer(method, key)?;
-    let entries = candidate.method_history_evidence.webvh_material().1;
-    if entries
-        .first()
-        .and_then(|entry| entry.pointer("/proof/0/verificationMethod"))
-        .and_then(serde_json::Value::as_str)
-        != Some(method.as_str())
-    {
-        return Err(invalid(
-            "frozen custody root differs from the verified native inception",
-        ));
-    }
-    Ok(())
+pub(crate) fn creation_actor(event: &Event) -> Result<ActorId> {
+    let realm = event
+        .scope_ref
+        .realm_id()
+        .ok_or_else(|| invalid("missing Bot Realm"))?;
+    Ok(ActorId::realm(arkret::RealmActorId::from_creation(
+        realm.clone(),
+        &event.event_id,
+    )))
 }
 
 impl AuthoringJournal {
     pub(crate) fn prepare_managed_authoring(
         &self,
         command: &PreparedManagedActor,
-        root_method: &DidUrl,
-        root_key: &PublicKeyMaterial,
         service_method: &DidUrl,
         service_key: &PublicKeyMaterial,
     ) -> Result<bool> {
         command.authoring_request.validate_bindings()?;
         let payload = creation_payload(&command.create_event)?;
-        arkret::identity::verify_realm_actor_initial_resolution(
+        arkret::identity::verify_realm_actor_creation_identity(
             &payload,
+            command.create_event.created_at,
             command.create_event.created_at,
         )
         .map_err(invalid)?;
-        validate_prepared_root(&payload, root_method, root_key)?;
         let basis = &command.authoring_request.basis;
         let (applet, scope, registration, grant, epoch) = match basis {
             arkret::AppletManagedActorAuthoringBasis::ProvisionBot(b) => {
@@ -228,8 +201,6 @@ impl AuthoringJournal {
         let key = preparation_key(&command.create_event.event_id);
         let mut preparation = Preparation {
             command: command.clone(),
-            managed_actor_verification_method: root_method.clone(),
-            managed_actor_public_key: root_key.clone(),
             service_verification_method: service_method.clone(),
             service_public_key: service_key.clone(),
         };
@@ -318,13 +289,9 @@ impl AuthoringJournal {
     ) -> Result<()> {
         let prepared = self.preparation(body)?;
         let candidate = creation_payload(&prepared.command.create_event)?;
-        validate_prepared_root(
+        arkret::identity::verify_realm_actor_creation_identity(
             &candidate,
-            &prepared.managed_actor_verification_method,
-            &prepared.managed_actor_public_key,
-        )?;
-        arkret::identity::verify_realm_actor_initial_resolution(
-            &candidate,
+            prepared.command.create_event.created_at,
             prepared.command.create_event.created_at,
         )
         .map_err(invalid)?;

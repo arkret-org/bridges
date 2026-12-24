@@ -495,8 +495,6 @@ impl MessageContext {
                                 metadata: None,
                                 encrypted_metadata: None,
                                 reason: None,
-                                participant_authority_digest: None,
-                                audience_revision: None,
                             };
                             if let Some(revision) = revision {
                                 let Some(id) = managed_devices

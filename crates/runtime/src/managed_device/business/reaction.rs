@@ -274,18 +274,15 @@ impl ManagedDeviceRuntime {
             .iter()
             .find(|head| head.stream_ref == stream)
             .ok_or_else(|| invalid("missing reaction stream cut"))?;
-        if snapshot.purpose != arkret_wire::RealmSnapshotPurpose::FullRecovery
-            || !snapshot.current_state_entries.iter().any(|row| {
-                matches!(row, CurrentState::Value {
+        if !snapshot.current_state_entries.iter().any(|row| {
+            matches!(row, CurrentState::Value {
                 selector: CurrentSelector::MessageRevision { message_id }, ..
             } if message_id == message)
-            })
-            || snapshot.current_state_entries.iter().any(|row| {
-                matches!(row, CurrentState::Value {
+        }) || snapshot.current_state_entries.iter().any(|row| {
+            matches!(row, CurrentState::Value {
                 selector: CurrentSelector::ObjectRedaction { target_ref }, ..
             } if target_ref == message.as_str())
-            })
-        {
+        }) {
             return Err(BridgeError::App(
                 "reaction target is not currently visible".into(),
             ));

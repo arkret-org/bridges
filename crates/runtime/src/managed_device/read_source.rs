@@ -88,17 +88,16 @@ impl ManagedDeviceRuntime {
         let binding =
             OwnStationDeviceBinding::from_description(device.client().base_url(), &description)?;
         let (_, _, record) = self.accepted_device_record(device).await?;
-        let authorization = payload(&record)?;
-        let expires_at = authorization
-            .expires_at
-            .ok_or_else(|| invalid("native reader has no original finite Device window"))?;
+        let expires_at = record.plan.expires_at;
         let metadata = AppletManagedDeviceMetadata {
             actor_id: device.actor_id.clone(),
             device_id: device.device_id.clone(),
             authorization_event_id: device.authorization_event_id.clone(),
-            applet_id: authorization
+            applet_id: record
+                .creation
                 .applet_id
-                .ok_or_else(|| invalid("native reader has no accepted Applet"))?,
+                .clone()
+                .ok_or_else(|| invalid("missing Applet"))?,
             effective_scope: device.effective_scope.clone(),
         };
         let key = SigningKey::from_bytes(&seed(&record.device_seed)?);
@@ -107,7 +106,7 @@ impl ManagedDeviceRuntime {
             &route.authority,
             &metadata,
             key.verifying_key().to_bytes(),
-            authorization.not_before,
+            record.plan.not_before,
             expires_at,
             0,
             OwnStationDeviceInstance::default(),

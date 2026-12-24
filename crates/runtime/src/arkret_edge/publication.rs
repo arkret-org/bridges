@@ -92,18 +92,6 @@ impl ArkretEdge {
         &self,
         event: &AuthoredEvent,
     ) -> Result<Option<AppletTransactionRequestBody>> {
-        let native_series = if event.kind == arkret::EventKind::KeyBackupActiveSeries
-            && matches!(event.scope_ref, ScopeRef::RealmControl { .. })
-        {
-            let record: arkret_models_kernel::events_payloads::key_backup::KeyBackupActiveSeries =
-                serde_json::from_value(serde_json::to_value(&event.payload)?)?;
-            record
-                .actor_id
-                .as_realm_actor_id()
-                .is_some_and(|actor| event.realm_id().as_ref() == Some(&actor.realm_id))
-        } else {
-            false
-        };
         if event.kind == arkret::EventKind::RealmGhostCreate {
             use arkret_event_draft::EventPayloadExt as _;
             let payload = event.event().as_realm_ghost_create()?;
@@ -120,7 +108,7 @@ impl ArkretEdge {
                 ));
             }
         } else if !matches!(event.actor_id, ActorId::Service { .. })
-            || (matches!(event.scope_ref, ScopeRef::RealmControl { .. }) && !native_series)
+            || matches!(event.scope_ref, ScopeRef::RealmControl { .. })
         {
             return Ok(None);
         }

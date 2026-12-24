@@ -1,27 +1,11 @@
-//! Shared production Bot/Ghost Principal custody and authoring.
-//!
-//! One implementation backs both the canonical Applet author operation and
-//! the messaging bridge's first-seen-user provisioning path. Identity keys are
-//! random, encrypted at rest, and independent from the Applet service key.
-
+//! Applet Service authoring for keyless Ghosts and independently keyed Bot endpoints.
 use std::sync::Arc;
 
 use arkret::canonical::{canonical_json_bytes, canonical_sha256};
-use arkret::signatures::PublicKeyMaterial;
-use arkret::{
-    AppletId, AppletManagedActorAuthoringRequest, AppletManagedActorPurpose, Did,
-    DidBindingEvidenceKind, DidBindingEvidenceReceipt, DidBindingMethodProof, DidCoreId, Event,
-    Hash, ResolutionCommitment, ResolutionMethodEvidenceBoundary, ResolutionMethodHistoryEvidence,
-    project_did_to_core_id,
-};
-use arkret_wire::DidUrl;
+use arkret::{AppletId, AppletManagedActorAuthoringRequest, AppletManagedActorPurpose, Event};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use ed25519_dalek::SigningKey;
-#[cfg(feature = "web")]
-use salvo::http::StatusCode;
-#[cfg(feature = "web")]
-use salvo::prelude::*;
+use ed25519_dalek::{Signer as _, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -31,54 +15,48 @@ use crate::managed_actor_store::{
 };
 use crate::{BridgeError, PreparedGhost, PreparedManagedActor, Result};
 
-pub(crate) mod control;
 mod device_access;
-pub use control::manager::{ManagementTransferOffer, ManagementTransferPlan};
 pub(crate) use device_access::{DeviceEdge, DeviceStore, DeviceValue};
-pub(crate) mod manager_custody;
-pub use manager_custody::{ManagedActorManagerService, ManagerArchiveMaintenance};
-
+pub struct ManagedActorManagerService {
+    pub(crate) authoring: Arc<ManagedActorAuthoringService>,
+}
+impl ManagedActorManagerService {
+    pub fn new(edge: Arc<runtime::ArkretEdge>) -> Result<Self> {
+        Ok(Self {
+            authoring: Arc::new(ManagedActorAuthoringService::new(edge)?),
+        })
+    }
+    pub fn open_deployment(edge: Arc<runtime::ArkretEdge>) -> Result<Self> {
+        Self::new(edge)
+    }
+    pub(crate) fn require_edge(&self, edge: &Arc<runtime::ArkretEdge>) -> Result<()> {
+        if !Arc::ptr_eq(edge, &self.authoring.edge) {
+            return Err(BridgeError::Config(
+                "manager belongs to a different edge".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub async fn author(&self, request: &AppletManagedActorAuthoringRequest) -> Result<Event> {
+        Ok(self.authoring.author_candidate(request).await?.create_event)
+    }
+}
 const AUTHORING_LEASE_SECS: i64 = 30;
 const AUTHORING_WAIT_ATTEMPTS: usize = 300;
 
-use arkret_bridge_identity_control::{
-    IdentityError, ManagedActorKeyMaterial, decode_managed_actor_seed, verify_managed_actor_root,
-};
-
-impl From<IdentityError> for BridgeError {
-    fn from(error: IdentityError) -> Self {
-        match error {
-            IdentityError::Database(message) => Self::Database(message),
-            IdentityError::Runtime(message) => Self::Runtime(message),
-            IdentityError::App(message) => Self::App(message),
-        }
-    }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedActorIdentity {
+    pub(crate) device_id: arkret::DeviceId,
+    pub(crate) seed: [u8; 32],
+    pub(crate) hpke: Vec<u8>,
 }
-
-#[derive(Clone)]
-struct ManagedActorIdentity {
-    actor_id: DidCoreId,
-    initial_resolution: ResolutionCommitment,
-    method_history_evidence: ResolutionMethodHistoryEvidence,
-    root_verification_method: DidUrl,
-    root_public_key: PublicKeyMaterial,
-    content_backup_recipient: arkret_models_crypto::RealmActorContentBackupRecipient,
-}
-
 /// Durable authoring authority shared by bridge and agent hosts.
 pub struct ManagedActorAuthoringService {
     edge: Arc<runtime::ArkretEdge>,
     store: Arc<ManagedActorStore>,
     config: Arc<runtime::Config>,
-    principal_endpoint: url::Url,
     key_encryption_key: [u8; 32],
-}
-
-pub(crate) struct ManagedController {
-    pub(crate) actor_id: arkret::ActorId,
-    pub(crate) signer: arkret::Ed25519PayloadSigner,
-    pub(crate) signing_key: SigningKey,
-    pub(crate) original: Box<arkret::CommittedEventFullView>,
 }
 
 /// Only configuration execution and its recovery task own this record capability.
@@ -120,154 +98,51 @@ impl ManagedActorAuthoringService {
     pub fn new(edge: Arc<runtime::ArkretEdge>) -> Result<Self> {
         let config = edge.config().clone();
         let store = Arc::new(ManagedActorStore::new(edge.authoring_store()));
-        let principal_endpoint = config.arkret.managed_actor_authoring.principal_endpoint()?;
         let key_encryption_key = config.arkret.managed_actor_authoring.key_encryption_key()?;
         Ok(Self {
             edge,
             store,
             config,
-            principal_endpoint,
             key_encryption_key,
         })
     }
 
-    /// Load only this host's accepted identity and encrypted controller. The
-    /// historical closure proves ownership; Station admission must still
-    /// check the current controller, generation and every installation scope.
-    async fn original_managed_controller(
+    pub(crate) async fn managed_actor_ids(&self) -> Result<Vec<arkret::ActorId>> {
+        let edge = self.edge.clone();
+        crate::run_blocking(move || edge.managed_actor_ids()).await
+    }
+    pub(crate) async fn endpoint_for(
         &self,
         actor: &arkret::ActorId,
-    ) -> Result<ManagedController> {
-        let realm_actor = actor.as_realm_actor_id().ok_or_else(|| {
-            BridgeError::App("managed custody requires a full Realm actor".into())
-        })?;
-        let edge = self.edge.clone();
-        let actor_owned = actor.clone();
-        let original =
-            crate::run_blocking(move || edge.retained_managed_actor(&actor_owned)).await?;
+    ) -> Result<ManagedActorIdentity> {
+        let original = self.edge.retained_managed_actor(actor)?;
         let prepared = self.edge.prepared_managed_actor(&original)?;
-        let subject_key = managed_actor_subject_key(&prepared.authoring_request)?;
+        let subject = managed_actor_subject_key(&prepared.authoring_request)?;
         let record = self
             .store
             .clone()
-            .managed_actor_identity_async(subject_key.clone())
+            .managed_actor_identity_async(subject.clone())
             .await?
-            .ok_or_else(|| {
-                BridgeError::Database("accepted Realm actor lost its native custody".into())
-            })?;
-        let identity = self.decode_identity(&subject_key, record.clone())?;
-        let payload = crate::managed_authoring::creation_payload(&prepared.create_event)?;
-        if identity.actor_id != realm_actor.principal_id
-            || payload.actor_id != *actor
-            || canonical_json_bytes(&identity.initial_resolution)?
-                != canonical_json_bytes(&payload.initial_resolution)?
-        {
-            return Err(BridgeError::Database(
-                "accepted Realm actor differs from native custody".into(),
-            ));
-        }
-        let controller = self.decode_original_controller(&subject_key, &record, &identity)?;
-        let did = Did::new(record.actor_did)?;
-        let method = DidUrl::new(format!("{did}#managed-controller"))
-            .map_err(|e| BridgeError::Database(e.into()))?;
-        Ok(ManagedController {
-            actor_id: actor.clone(),
-            signing_key: controller.clone(),
-            signer: arkret::Ed25519PayloadSigner::new(controller, did, method),
-            original: Box::new(self.edge.retained_actor_creation(actor)?),
-        })
+            .ok_or_else(|| BridgeError::Database("missing accepted endpoint".into()))?;
+        let endpoint = self.decode_identity(&subject, record)?;
+        self.freeze_creation(
+            &prepared.authoring_request,
+            &prepared.create_event,
+            &endpoint,
+        )?;
+        Ok(endpoint)
     }
-
-    #[cfg(feature = "web")]
-    pub fn router(self: &Arc<Self>) -> Router {
-        Router::new()
-            .push(
-                Router::with_path("webvh/{local_id}/did.json")
-                    .hoop(affix_state::inject(AuthoringWebState {
-                        service: self.clone(),
-                    }))
-                    .get(published_document),
-            )
-            .push(
-                Router::with_path("webvh/{local_id}/did.jsonl")
-                    .hoop(affix_state::inject(AuthoringWebState {
-                        service: self.clone(),
-                    }))
-                    .get(published_history),
-            )
-    }
-
-    /// Read the exact public native resources retained with this host's own identity.
-    /// The URL index and verified encrypted custody prevent publishing another
-    /// host's document or substituting unverified storage bytes.
-    pub async fn published_principal(
+    pub(crate) async fn managed_creation(
         &self,
-        local_id: &str,
-    ) -> Result<Option<(arkret::W3cDidDocument, Vec<Value>)>> {
-        if local_id.is_empty()
-            || local_id.len() > 64
-            || !local_id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-        {
-            return Ok(None);
-        }
-        let url = self
-            .principal_endpoint
-            .join(&format!("/webvh/{local_id}/did.json"))
-            .map_err(|error| BridgeError::Config(format!("managed publication URL: {error}")))?;
-        // Native WebVH resources always use HTTPS, including loopback DID hosts.
-        let mut url = url;
-        url.set_scheme("https").map_err(|_| {
-            BridgeError::Config("managed publication requires an HTTPS authority".into())
-        })?;
-        let Some((subject, record)) = self
-            .store
-            .clone()
-            .published_identity_async(url.to_string())
-            .await?
-        else {
-            let indexed = self.published_control_principal(url.as_str()).await?;
-            return match self.published_transferred_principal(url.as_str()).await? {
-                Some(transferred) => Ok(Some(control::manager::continuous_publication(
-                    indexed,
-                    transferred,
-                )?)),
-                None => Ok(indexed),
-            };
-        };
-        let identity = self.decode_identity(&subject, record)?;
-        let ResolutionMethodHistoryEvidence::WebvhLog { log_entries, .. } =
-            identity.method_history_evidence
-        else {
-            return Err(BridgeError::Database(
-                "managed publication lacks native WebVH history".into(),
-            ));
-        };
-        let log_entries = self
-            .published_control_history(&subject, log_entries)
-            .await?;
-        let entry = log_entries
-            .last()
-            .ok_or_else(|| BridgeError::Database("managed publication history is empty".into()))?;
-        let document = serde_json::from_value(entry["state"].clone()).map_err(|error| {
-            BridgeError::Database(format!("managed publication document: {error}"))
-        })?;
-        let original = (document, log_entries);
-        let publication = match self.published_transferred_principal(url.as_str()).await? {
-            Some(transferred) => {
-                control::manager::continuous_publication(Some(original), transferred)?
-            }
-            None => original,
-        };
-        Ok(Some(publication))
+        actor: &arkret::ActorId,
+    ) -> Result<arkret::CommittedEventFullView> {
+        let edge = self.edge.clone();
+        let actor = actor.clone();
+        crate::run_blocking(move || edge.retained_actor_creation(&actor)).await
     }
-
-    /// Author or recover the exact Station-signed request using durable private custody.
-    async fn author_with_archive_key(
+    async fn author_candidate(
         &self,
         request: &AppletManagedActorAuthoringRequest,
-        content_backup_public_key: &[u8; 32],
     ) -> Result<PreparedManagedActor> {
         self.validate_request(request, false).await?;
         let subject_key = managed_actor_subject_key(request)?;
@@ -308,19 +183,11 @@ impl ManagedActorAuthoringService {
                     BridgeError::Database("frozen candidate lacks its native identity".into())
                 })?;
             let identity = self.decode_identity(&subject_key, record)?;
-            self.validate_archive_public(
-                &frozen.authoring_request,
-                &identity,
-                content_backup_public_key,
-            )?;
             self.freeze_creation(&frozen.authoring_request, &frozen.create_event, &identity)?;
             return Ok(frozen);
         }
         self.validate_request(request, true).await?;
-        let identity = self
-            .identity_for(&subject_key, request, content_backup_public_key)
-            .await?;
-        self.validate_archive_public(request, &identity, content_backup_public_key)?;
+        let identity = self.identity_for(&subject_key).await?;
         let owner_token = random_token(24)?;
 
         for _ in 0..AUTHORING_WAIT_ATTEMPTS {
@@ -352,9 +219,7 @@ impl ManagedActorAuthoringService {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
                 ManagedActorAuthoringClaim::Acquired => {
-                    let built = self
-                        .build_creation_event(request, &identity, content_backup_public_key)
-                        .await;
+                    let built = self.build_creation_event(request, &identity).await;
                     match built {
                         Ok(bundle) => {
                             self.validate_request(request, true).await?;
@@ -403,72 +268,39 @@ impl ManagedActorAuthoringService {
         ))
     }
 
-    fn archive_descriptor(
-        &self,
-        identity: &ManagedActorIdentity,
-        public: &[u8; 32],
-    ) -> Result<arkret_models_crypto::RealmActorContentBackupRecipient> {
-        if identity.content_backup_recipient.public_key_base64url
-            != arkret::base64url_encode(public)
-        {
-            return Err(BridgeError::Database(
-                "manager archive custody differs from the original native recipient".into(),
-            ));
-        }
-        Ok(identity.content_backup_recipient.clone())
-    }
-
-    fn validate_archive_public(
-        &self,
-        request: &AppletManagedActorAuthoringRequest,
-        identity: &ManagedActorIdentity,
-        public: &[u8; 32],
-    ) -> Result<()> {
-        let ResolutionMethodHistoryEvidence::WebvhLog { log_entries, .. } =
-            &identity.method_history_evidence
-        else {
-            return Err(BridgeError::Database(
-                "managed inception requires WebVH original".into(),
-            ));
-        };
-        let document: arkret::W3cDidDocument = serde_json::from_value(
-            log_entries
-                .last()
-                .ok_or_else(|| BridgeError::Database("missing inception".into()))?["state"]
-                .clone(),
-        )?;
-        let realm = crate::managed_authoring::authoring_scope(request)
-            .realm_id()
-            .ok_or_else(|| BridgeError::App("creation requires a Realm".into()))?;
-        let actor = arkret::ActorId::realm(
-            arkret::RealmActorId::new(realm.clone(), identity.actor_id.clone())
-                .map_err(|e| BridgeError::App(e.to_string()))?,
-        );
-        arkret::identity::validate_realm_actor_content_backup_recipient_for_actor(
-            &actor,
-            &self.archive_descriptor(identity, public)?,
-            &document,
-        )
-        .map_err(|error| BridgeError::App(error.to_string()))
-    }
-
     fn freeze_creation(
         &self,
         request: &AppletManagedActorAuthoringRequest,
         event: &Event,
         identity: &ManagedActorIdentity,
     ) -> Result<()> {
-        self.edge.prepare_managed_authoring(
-            &PreparedManagedActor {
-                authoring_request: request.clone(),
-                create_event: event.clone(),
-            },
-            &identity.root_verification_method,
-            &identity.root_public_key,
-        )?;
+        let candidate = crate::managed_authoring::creation_payload(event)?;
+        let endpoint = candidate
+            .active_endpoint_keys
+            .first()
+            .ok_or_else(|| BridgeError::Database("missing endpoint".into()))?;
+        let key = SigningKey::from_bytes(&identity.seed);
+        let hpke = arkret::crypto::hpke::x25519_public_key(&identity.hpke)
+            .map_err(|e| BridgeError::Database(e.to_string()))?;
+        if candidate.active_endpoint_keys.len() != 1
+            || endpoint.device_id != identity.device_id
+            || endpoint.device_public_key_did
+                != format!(
+                    "did:key:{}",
+                    arkret::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
+                )
+            || endpoint.hpke_key != arkret::identity_root::x25519_public_multikey(&hpke)
+        {
+            return Err(BridgeError::Database(
+                "prepared Bot differs from encrypted endpoint keys".into(),
+            ));
+        }
+        self.edge.prepare_managed_authoring(&PreparedManagedActor {
+            authoring_request: request.clone(),
+            create_event: event.clone(),
+        })?;
         Ok(())
     }
-
     async fn validate_request(
         &self,
         request: &AppletManagedActorAuthoringRequest,
@@ -556,95 +388,56 @@ impl ManagedActorAuthoringService {
         Ok(())
     }
 
-    /// Author one creation Event with independent native controller proof.
     async fn build_creation_event(
         &self,
         request: &AppletManagedActorAuthoringRequest,
         identity: &ManagedActorIdentity,
-        content_backup_public_key: &[u8; 32],
     ) -> Result<Event> {
-        let subject = managed_actor_subject_key(request)?;
-        let record = self
-            .store
-            .clone()
-            .managed_actor_identity_async(subject.clone())
-            .await?
-            .ok_or_else(|| BridgeError::Database("authoring identity disappeared".into()))?;
-        let controller = self.decode_original_controller(&subject, &record, identity)?;
-        let (applet, role, registration, grant, request_id) = match &request.basis {
-            arkret::AppletManagedActorAuthoringBasis::ProvisionBot(b) => (
-                b.applet_id.clone(),
-                arkret::RealmActorCreationTranscriptActorRole::Bot,
-                b.registration_event_ref.clone(),
-                b.authorization_ref.clone(),
-                b.request_id.clone(),
-            ),
-        };
-        let realm = crate::managed_authoring::authoring_scope(request)
-            .realm_id()
-            .ok_or_else(|| BridgeError::App("creation requires a Realm".into()))?;
-        let method = DidUrl::new(format!(
-            "{}#managed-controller",
-            identity.initial_resolution.did
-        ))
-        .map_err(|e| BridgeError::App(e.into()))?;
-        let transcript = arkret::RealmActorCreationTranscript {
-            schema: arkret::RealmActorCreatePayload::SCHEMA.to_owned(),
-            actor_id: arkret::ActorId::realm(
-                arkret::RealmActorId::new(realm.clone(), identity.actor_id.clone())
-                    .map_err(|e| BridgeError::App(e.to_string()))?,
-            ),
-            applet_id: applet,
-            service_id: request.basis.service_id().clone(),
-            actor_role: role,
-            request_id,
-            creation_scope: crate::managed_authoring::authoring_scope(request).clone(),
-            registration_ref: registration,
-            creation_authorization_ref: grant,
-            initial_resolution: identity.initial_resolution.clone(),
-            method_history_evidence: identity.method_history_evidence.clone().try_into()?,
-            control_method_kid: method.clone(),
+        let arkret::AppletManagedActorAuthoringBasis::ProvisionBot(b) = &request.basis;
+        let key = SigningKey::from_bytes(&identity.seed);
+        let hpke = arkret::crypto::hpke::x25519_public_key(&identity.hpke)
+            .map_err(|e| BridgeError::Database(e.to_string()))?;
+        let mut payload = arkret::RealmActorCreatePayload {
+            schema: arkret::RealmActorCreatePayload::SCHEMA.into(),
+            applet_id: b.applet_id.clone(),
+            service_id: b.service_id.clone(),
+            actor_role: arkret::RealmActorCreatePayloadActorRole::Bot,
+            request_id: b.request_id.clone(),
+            creation_scope: b.effective_scope.clone(),
+            registration_ref: b.registration_event_ref.clone(),
+            creation_authorization_ref: b.authorization_ref.clone(),
             expires_at: request.expires_at,
-            recovery: arkret::RealmActorCreationTranscriptRecovery {
-                kind: arkret::RealmActorCreationTranscriptRecoveryKind::ManagerNative,
-                enabled: true,
-                content_backup_recipient: self
-                    .archive_descriptor(identity, content_backup_public_key)?,
+            expected_commit_id: None,
+            profile: arkret_models_applet::RealmActorProfile {
+                display_name: b.display_name.clone().unwrap_or_else(|| "Bot".into()),
+                avatar_blob_ref: None,
             },
+            active_endpoint_keys: vec![arkret_models_applet::RealmActorEndpointKey {
+                device_id: identity.device_id.clone(),
+                device_public_key_did: format!(
+                    "did:key:{}",
+                    arkret::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
+                ),
+                hpke_key: arkret::identity_root::x25519_public_multikey(&hpke),
+                possession_signature: String::new(),
+            }],
         };
-        let control_signature = arkret::signatures::detached_object::sign_detached_object(
-            &transcript,
-            arkret::DetachedSignatureContext::RealmActorCreation,
-            method,
-            request.issued_at,
-            &controller,
+        let scope = arkret::ScopeRef::RealmControl {
+            realm_id: b
+                .effective_scope
+                .realm_id()
+                .ok_or_else(|| BridgeError::App("missing Bot Realm".into()))?
+                .clone(),
+        };
+        let input = arkret::identity::realm_actor_endpoint_possession_input(
+            &scope,
+            arkret::EventKind::RealmActorCreate,
+            &identity.device_id,
+            &serde_json::to_value(&payload)?,
         )
         .map_err(|e| BridgeError::App(e.to_string()))?;
-        let payload = arkret::RealmActorCreatePayload {
-            schema: transcript.schema,
-            actor_id: transcript.actor_id,
-            applet_id: transcript.applet_id,
-            service_id: transcript.service_id,
-            actor_role: match transcript.actor_role {
-                arkret::RealmActorCreationTranscriptActorRole::Bot => {
-                    arkret::RealmActorCreatePayloadActorRole::Bot
-                }
-            },
-            request_id: transcript.request_id,
-            creation_scope: transcript.creation_scope,
-            registration_ref: transcript.registration_ref,
-            creation_authorization_ref: transcript.creation_authorization_ref,
-            initial_resolution: transcript.initial_resolution,
-            method_history_evidence: transcript.method_history_evidence,
-            control_method_kid: transcript.control_method_kid,
-            expires_at: transcript.expires_at,
-            control_signature,
-            recovery: arkret::RealmActorCreatePayloadRecovery {
-                kind: arkret::RealmActorCreatePayloadRecoveryKind::ManagerNative,
-                enabled: transcript.recovery.enabled,
-                content_backup_recipient: transcript.recovery.content_backup_recipient,
-            },
-        };
+        payload.active_endpoint_keys[0].possession_signature =
+            arkret::base64url_encode(key.sign(&input).to_bytes());
         arkret::author_realm_actor_create(
             payload,
             runtime::PRODUCER_DIGEST_SUITE,
@@ -805,104 +598,11 @@ fn managed_actor_subject_key(request: &AppletManagedActorAuthoringRequest) -> Re
     Ok(canonical_sha256(&material)?)
 }
 
-fn retained_key_agreement_methods(state: &Value) -> Result<Vec<Value>> {
-    let methods = state["verificationMethod"]
-        .as_array()
-        .ok_or_else(|| BridgeError::Database("native verification methods are missing".into()))?;
-    let mut retained = Vec::new();
-    for relationship in state["keyAgreement"].as_array().into_iter().flatten() {
-        let id = relationship
-            .as_str()
-            .or_else(|| relationship.get("id").and_then(Value::as_str))
-            .ok_or_else(|| {
-                BridgeError::Database("native keyAgreement reference is invalid".into())
-            })?;
-        let matches = methods
-            .iter()
-            .filter(|method| method["id"].as_str() == Some(id))
-            .collect::<Vec<_>>();
-        if matches.len() != 1 {
-            return Err(BridgeError::Database(
-                "native keyAgreement must resolve to one original method".into(),
-            ));
-        }
-        if !retained.contains(matches[0]) {
-            retained.push(matches[0].clone());
-        }
-    }
-    Ok(retained)
-}
-
 fn random_token(bytes: usize) -> Result<String> {
     let mut value = vec![0_u8; bytes];
     getrandom::fill(&mut value)
         .map_err(|error| BridgeError::Runtime(format!("authoring token RNG failed: {error}")))?;
     Ok(arkret::base64url_encode(value))
-}
-
-#[cfg(feature = "web")]
-#[derive(Clone)]
-struct AuthoringWebState {
-    service: Arc<ManagedActorAuthoringService>,
-}
-
-#[cfg(feature = "web")]
-async fn publish_native_resource(req: &Request, depot: &Depot, res: &mut Response, history: bool) {
-    let Ok(state) = depot.get_typed::<AuthoringWebState>() else {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        return;
-    };
-    let local_id = req.param::<String>("local_id").unwrap_or_default();
-    match state.service.published_principal(&local_id).await {
-        Ok(Some((document, entries))) => {
-            res.headers_mut().insert(
-                "cache-control",
-                "no-store".parse().expect("static cache policy"),
-            );
-            if history {
-                let mut body = Vec::new();
-                for entry in entries {
-                    match canonical_json_bytes(&entry) {
-                        Ok(bytes) => {
-                            body.extend(bytes);
-                            body.push(b'\n');
-                        }
-                        Err(_) => {
-                            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                            return;
-                        }
-                    }
-                }
-                res.headers_mut().insert(
-                    "content-type",
-                    "application/jsonl".parse().expect("static content type"),
-                );
-                if let Err(error) = res.write_body(body) {
-                    tracing::error!(%error,"managed history response write failed");
-                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                }
-            } else {
-                res.render(Json(document));
-            }
-        }
-        Ok(None) => {
-            res.status_code(StatusCode::NOT_FOUND);
-        }
-        Err(error) => {
-            tracing::error!(%error,"managed native identity publication failed");
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    }
-}
-#[cfg(feature = "web")]
-#[handler]
-async fn published_document(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    publish_native_resource(req, depot, res, false).await;
-}
-#[cfg(feature = "web")]
-#[handler]
-async fn published_history(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    publish_native_resource(req, depot, res, true).await;
 }
 
 #[cfg(test)]

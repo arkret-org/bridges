@@ -48,7 +48,6 @@ pub(super) fn managed_applet_router_with_manager_and_bundles(
         Router::new().push(completion_router(edge.clone(), did_authority.clone()))
     };
     author.require_edge(&edge)?;
-    let maintenance = author.start_maintenance()?;
     let config = edge.config().clone();
     let service = Arc::new(
         crate::applet_configuration::AppletConfigurationService::with_manager(
@@ -56,22 +55,18 @@ pub(super) fn managed_applet_router_with_manager_and_bundles(
             author.clone(),
         )?,
     );
-    Ok(router
-        .hoop(affix_state::inject(maintenance))
-        .push(description)
-        .push(author.router())
-        .push(
-            Router::with_path("_arkret/edge/applets/configurations/execute")
-                .hoop(affix_state::inject(ConfigurationWebState {
-                    service,
-                    config,
-                    did_authority,
-                }))
-                .hoop(OperationBinding(
-                    ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1,
-                ))
-                .post(applet_configuration),
-        ))
+    Ok(router.push(description).push(
+        Router::with_path("_arkret/edge/applets/configurations/execute")
+            .hoop(affix_state::inject(ConfigurationWebState {
+                service,
+                config,
+                did_authority,
+            }))
+            .hoop(OperationBinding(
+                ServiceOperationId::EDGE_APPLET_CONFIGURATION_COMMAND_EXECUTE_V1,
+            ))
+            .post(applet_configuration),
+    ))
 }
 
 /// Complete managed HTTP surface for an embedding host. The host forwards the

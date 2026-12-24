@@ -202,11 +202,18 @@ mod tests {
                 [seed; 32],
             ))
         };
-        let gateway =
-            |realm, id: &str| arkret_wire::RealmActorId::new(realm, id.parse().unwrap()).unwrap();
-        let one = gateway(realm(1), "ak:did_core:webvh:zone");
-        let other = gateway(realm(2), "ak:did_core:webvh:ztwo");
-        let conflicting = gateway(realm(1), "ak:did_core:webvh:zthree");
+        let gateway = |realm, seed: u8| {
+            arkret_wire::RealmActorId::from_creation(
+                realm,
+                &arkret_wire::EventId::from_digest(
+                    arkret_canonical::DigestSuite::Sha256,
+                    [seed; 32],
+                ),
+            )
+        };
+        let one = gateway(realm(1), 3);
+        let other = gateway(realm(2), 4);
+        let conflicting = gateway(realm(1), 5);
         assert!(configured_gateway(&[], &realm(1)).is_err());
         assert_eq!(
             configured_gateway(&[one.clone(), other], &realm(1)).unwrap(),

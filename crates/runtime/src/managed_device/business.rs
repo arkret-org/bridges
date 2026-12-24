@@ -1058,8 +1058,6 @@ impl ManagedDeviceRuntime {
                 StrandCreatePayload {
                     initial_placement: None,
                     object,
-                    participant_authority_digest: None,
-                    audience_revision: None,
                 },
                 external,
                 None,
@@ -1313,31 +1311,21 @@ impl ManagedDeviceRuntime {
                     ))?
                 );
                 let producer = group.local_content_endpoint().map_err(invalid)?;
-                let publication = device_step(|| async {
-                    self.publish_content_root(
-                        device,
-                        &reader,
-                        &operation,
-                        &arkret_models_crypto::ContentRootBackupEntry {
-                            item_kind: arkret_models_crypto::ContentRootItemKind::ContentEpochRoot,
-                            secret_id: format!(
-                                "root_{}",
-                                root_ref.as_str().trim_start_matches("sha256:")
-                            ),
-                            root_context: root_context.clone(),
-                            root_ref: root_ref.clone(),
-                            root_base64url: root.clone(),
-                        },
-                        at,
-                    )
-                    .await
-                })
+                self.retain_history_root(
+                    device,
+                    &reader,
+                    &arkret_models_crypto::ContentRootBackupEntry {
+                        item_kind: arkret_models_crypto::ContentRootItemKind::ContentEpochRoot,
+                        secret_id: format!(
+                            "root_{}",
+                            root_ref.as_str().trim_start_matches("sha256:")
+                        ),
+                        root_context: root_context.clone(),
+                        root_ref: root_ref.clone(),
+                        root_base64url: root.clone(),
+                    },
+                )
                 .await?;
-                let mut protection = arkret_models_crypto::ContentProtection {
-                    root_refs: vec![root_ref.clone()],
-                    blob_refs: vec![],
-                    backup_refs: publication.backup_refs().map_err(invalid)?,
-                };
                 if matches!(
                     K::KIND,
                     arkret::EventKind::MessageCreate | arkret::EventKind::MessageRevise
@@ -1348,12 +1336,9 @@ impl ManagedDeviceRuntime {
                         self.bind_attachment_roots(
                             device,
                             &reader,
-                            &operation,
-                            at,
                             &block,
                             &root_context,
                             &producer,
-                            &mut protection,
                         )
                     })
                     .await?;
@@ -1397,7 +1382,6 @@ impl ManagedDeviceRuntime {
                                 root_ref: &root_ref,
                                 producer: &producer,
                                 content_type,
-                                protection: &protection,
                                 plaintext: bytes,
                             },
                         )
@@ -1423,7 +1407,6 @@ impl ManagedDeviceRuntime {
                         .map_err(invalid)?,
                         content_context: context,
                         outer_event: intent.pre_encryption_outer_event()?,
-                        protection: protection.clone(),
                     };
                     let header = arkret::EventContentPreEncryptionHeader::reconstruct(
                         "1.0",
@@ -1518,7 +1501,6 @@ impl ManagedDeviceRuntime {
                     }
                     _ => return Err(invalid("unsupported native content encryption")),
                 };
-                publication.backup_refs().map_err(invalid)?;
                 reader.check_device(device)?;
                 super::inbox::refresh_group_private_state(
                     &mut record,

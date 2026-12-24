@@ -515,17 +515,12 @@ mod tests {
         // This unit checks that key-time boundary, not native admission.
         let formal: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../arkret/spec/v1/artifacts/fixtures/realm-actor-content-backup-fixture.json"
+            "/../../../arkret/spec/v1/artifacts/fixtures/agent-authority-evidence-fixture.json"
         )))
         .unwrap();
-        let original = formal["archive_inventory"]["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["kind"] == "series")
-            .unwrap();
         let mut commit: arkret::StreamCommit =
-            serde_json::from_value(original["source"]["commit"].clone()).unwrap();
+            serde_json::from_value(formal["cases"][0]["evidence"]["state"]["commits"][0].clone())
+                .unwrap();
         let sign =
             |commit: &mut arkret::StreamCommit, signed_at, signing: &ed25519_dalek::SigningKey| {
                 commit.commit_id = arkret::StreamCommitId::from_digest(
@@ -550,10 +545,38 @@ mod tests {
             };
         commit.committed_at = fixture.signed_at;
         sign(&mut commit, fixture.inception_at, &fixture.original_signing);
-        assert!(arkret_bridge_manager_archive::validate_commit_key_times(&commit, &keys).is_err());
+        assert!(super::validate_commit_key_times(&commit, &keys).is_err());
         commit.committed_at = fixture.signed_at + jiff::SignedDuration::from_secs(1);
         sign(&mut commit, fixture.signed_at, &fixture.signing);
         assert_ne!(commit.signature.created_at, commit.committed_at);
-        arkret_bridge_manager_archive::validate_commit_key_times(&commit, &keys).unwrap();
+        super::validate_commit_key_times(&commit, &keys).unwrap();
     }
+}
+
+#[cfg(test)]
+fn validate_commit_key_times(
+    commit: &arkret_wire::StreamCommit,
+    keys: &dyn arkret::identity::RealmAuthorityKeyDirectory,
+) -> crate::Result<()> {
+    let method = &commit.signature.verification_method;
+    let signed = keys
+        .public_key_at(method, commit.signature.created_at)
+        .ok_or_else(|| {
+            crate::realm_governance::invalid("Commit lacks its original signing-time key")
+        })?
+        .ed25519_bytes()
+        .map_err(crate::realm_governance::invalid)?;
+    let accepted = keys
+        .public_key_at(method, commit.committed_at)
+        .ok_or_else(|| {
+            crate::realm_governance::invalid("Commit lacks its original acceptance-time key")
+        })?
+        .ed25519_bytes()
+        .map_err(crate::realm_governance::invalid)?;
+    if signed != accepted {
+        return Err(crate::realm_governance::invalid(
+            "Commit signing key was not effective at its acceptance time",
+        ));
+    }
+    Ok(())
 }

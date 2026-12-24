@@ -69,7 +69,7 @@ Cargo workspace,所有 crate 位于 `crates/`(文件夹名去掉 `arkret-bridge-
 - **入站(arkret → app)**：群内容由具体 Realm Actor 的 accepted Device 从原生数据面获取。`BridgeAppletHandler` 拒绝群 transaction 推送；启用 `device.mls` 后，Device reader 验证 Welcome、原签 stream 与 MLS 群状态，并耐久交付解密消息。支持媒体的消费者单独取得经过当前权限核验和解密的附件。
 - **外部用户代发和撤回（app → arkret）** 外部用户的 Ghost 是消息作者。每个 Realm 在
   `arkret.managed_actor_authoring.gateway_actors` 中指定一个已受管的网关，列表每项填写
-  `realm_id` 和 `principal_id`（完整的 `ak:did_core:webvh:…` 标识）。网关 Device 负责签名和 MLS，
+  `realm_id` 和从创建事件派生的 `bot_id`。网关端点负责签名和 MLS，
   `executed_by` 记录该网关。Service 的业务父授权与网关子授权必须同时覆盖相同的
   `protocol`、`instance_id`、`location_id` 和 `strand_id`。撤回前还要读取原始消息，核对作者与频道。
   纯 HTTP 桥通过各自的
@@ -126,8 +126,8 @@ HTTP 宿主还必须配置 `arkret.service_resolution`：填写身份生成器�
 `edge` 出站嵌入可由独立身份宿主发布材料，但启用共享 HTTP 路由时同样需要完整材料。
 反向代理需要公开 `/_arkret/describe`、`/_arkret/open/services/{service_id}/resolution`
 以及 Service DID 对应的 `did.json`、`did.jsonl` 和见证路径；这些路径由共享运行时发布。
-Service 轮换时原子替换完整公开历史与当前签名密钥后重启，不改写旧日志；Bot 的
-独立控制私钥仍由各主体的加密存储保管，不写入上述公开对象。
+Service 轮换时保留历史验证材料，独立加密保管每个 Bot 的端点私钥。
+端点私钥不得写入 Service 的公开文档。
 所有桥都必须显式建立 app channel 到 Realm 的映射；没有 channel-realm mapping 的入站消息会直接失败,
 不再回退到默认 Realm。
 推荐在配置文件的 `mappings` 段声明静态映射；各桥 `config.sample.yaml` 均包含注释样例,启动时会自动 upsert。
@@ -261,74 +261,11 @@ requirement from the publication journal.
 
 `AppletConfigurationService` 在已安装 Service 身份下运行 Station preview → HTTPS base_url author，并在持久 authoring store 中保留 creation body；`submit_managed_creation` 使用原 signed request digest 重试提交，不隐式追加业务 grant。
 
-Service 管理请求使用 SDK RFC9421 来源／目标签名，不申请 Applet session。`ManagedDeviceRuntime` 使用完整 Realm ActorId、accepted authorization Event、精确 scope 与独立 Device key。普通 AccountId 与 PCR 不用于 Applet Bot／Ghost 身份。
+已安装的 Applet Service 用服务密钥签署 Bot 创建事件。每个 Bot 端点独立生成签名密钥与 HPKE 密钥，并提交绑定创建正文的持钥证明。以创建事件派生的 Bot 标识和 Realm 标识共同定位受管主体。
 
-已经接通独立身份创建、首 Device、成员加入、Service parent 与 terminal child、原生 Welcome／群状态／consume／ACK、stream 解密、加密消息与附件收发、精确重试及本地存储冷恢复。附件上传不授予消息发布或读取权；读取仍核验 accepted 消息来源及当前设备／安装／内容权限。纯文本消费者不会取得附件明文。
+`ManagedActorManagerService` 在本地加密保存端点材料，通过 `managed_actor_authoring.key_encryption_key_hex` 配置独立的 32 字节十六进制密钥。重试和重启必须复用原始密钥与已签创建事件。Service 继续使用自身的 DID 服务身份。
 
-桥接主体在 Realm 中加入时，仍须提供现有安装、原签 Device 的范围和已接受的加入授权。
-
-创建 scope 内的本人 Realm join 使用原 accepted create 的 `creation_authorization_ref` 作为安装来源，不按业务 grant 排序猜测。公开的跨 scope 加入 API 要求调用者先以 `remember_installation_outcome(&scope, &outcome)` 登记该 scope 真实安装 HTTP 响应的 SDK `AppletInstallResponseBody`；没有此输入就保持未就绪。该记录只是本地候选来源，每次使用仍读取正式 authority/material、验证当前 scope／Service／Applet／epoch，最终由 Station 检查 exact installation；不能自行构造一个成功 outcome、复用另一 scope 的 grant 或把 `current_binding=active` 当作授权。现有 portal、消息与附件产品调用均使用 `device_for_actor` 的 creation scope，跨 scope API 不隐式启动额外产品工作流。
-
-此 runtime 的 Realm 消息与加密 portal 由主体 Device 原签。协议允许的 Service 自身写入仍须引用覆盖实际 action/resource 的有效安装授权，Service 签名本身不授予权限。完整 MLS 发起端 worker、主体控制轮换／恢复、持续授权与全部消费者仍需独立验收，不声明全部已登记 operation 的 runtime 已交付。
-
-设备撤销使用 `ManagedDeviceRuntime::revoke_device`，以稳定本地操作标识保存 controller 原签申请；重复标识不能改变目标或原因代码。申请的 Commit 只表示登记，必须由私有材料中的 `device_revoke` 结果确认 pending／accepted／rejected。`reconcile_device_revocations` 与 host worker 会冷续跑原申请及结果查询，pending 不删除密钥。若治理站已接受但本地未保存回执，先由管理 Service 读取已签结果及精确原件，核验后恢复，无须重发控制签名申请。永久 accepted 后，已收取的队列工作完成才通过 `erase_revoked_device` 删除设备私钥、MLS 私态和附件私有检查点；保留公开授权原件、最终材料和退役标记，原设备创建操作不能自动换钥重建。拒绝与未知结果不视为永久撤销。此前真实 HTTPS 与 PostgreSQL 联合测试已覆盖丢回执冷恢复、pending 保留密钥、生产终态任务、清理和防重建；其它生命周期与完整 operation 验收仍在进行。
-
-Managed Principal custody and the canonical Bot/Ghost author operation live in
-`arkret-bridge-runtime` behind `managed-authoring`.
-`ManagedActorManagerService` owns candidate authoring and archive management;
-the messaging layer only
-adapts first-seen external users to that same authority. The private identity and
-exact authoring ledger use its existing atomic `AuthoringStore` host port. The root,
-next-root and operational controller seeds remain separate and encrypted with the
-explicit deployment key. Principal custody alone does not provide the MLS runner.
-
-原生归档使用独立的 `ManagerArchiveVault`。部署须设置
-`ARKRET_MANAGER_ARCHIVE_DATABASE`（独立 redb 文件）与
-`ARKRET_MANAGER_ARCHIVE_KEY_FILE`（独立部署 keystore 中的原始 32-byte wrapping key 文件）。
-该 key 不进入共享 Config，不能与日常 authoring KEK 或 Service signing seed 相同。
-vault 绑定完整 Applet／Service，旧新管理者不得共用同一库。嵌入式 host 在打开新库前应先调用
-`ManagedActorManagerService::validate_archive_wrapping_key(&edge, &key)`，避免错误部署密钥先创建不可用的库；
-此纯预检不授予管理权限，`new` 仍验证真实已持有的 vault 与 owner。嵌入式 host 可用
-`ManagedActorManagerService::new(edge, Arc<ManagerArchiveVault>)` 显式注入，
-再传给 `managed_applet_router_with_manager`／`ManagedAppletHttpHost::with_manager`。
-日常 `ManagedDeviceRuntime`、RootStore 与配置接受重放器不持 vault。
-共享管理路由已启动并持有维护 guard；宿主需要显式退役时，可保留同一个
-`start_maintenance()` guard 并调用其幂等 `stop()`，无需等待所有 in-flight router 引用释放。
-这只停止本地维护任务，不撤销远端已经接纳的原件或事务。
-
-首次创建先耐久归档私钥，再将公钥写入原生 inception 的 keyAgreement 并签候选。
-管理者通过正式 Service maintenance 选择已知 scope 的 series；Device 不选 pointer。
-加密发布重新取得当前 prepare/head，实际 PUT 或当前 head 的 exact unlock 后才引用备份。
-旧 ACK 修复只恢复历史记录，不能替代当前发布资格；未知旧包与原 bytes 会保留。
-可用 `ManagedDeviceRuntime::repair_content_root_publication` 在原 Device 凭证仍有效时
-重投原私有日志中的 exact PUT，冷恢复固定回执；返回历史结果不授予业务发布资格。
-管理者替换使用 `ManagedActorManagerService::prepare_management_transfer_to`／
-`complete_management_transfer`；独立 vault 实际 HPKE 开包、完整来源／原私钥导入与耐久确认
-先于新 Service 的公开 acceptance。管理者变更后仍 paused，不能把新归档密钥或 fresh series
-当成已经完成 MLS 旧 leaf／epoch 的安全收尾。
-
-`ManagedActorManagerService::restore_history_for_event` 先以目标 Device 实际读取历史 Event，
-验证原件、披露权限及完整归档来源，再将解出的根仅写入该 Device 的历史 RootStore。
-恢复后不安装 MLS 私态、leaf 或 ratchet；调用结果为恢复数量，不返回原始根密钥。
-
-The authoring router also publishes the retained Principal's native
-`/webvh/<local_id>/did.json` and `did.jsonl` resources. The publication URL index is
-written atomically with private custody and only returns its verified public
-inception history. Configure the Principal endpoint's HTTPS origin to reach this
-host. Unknown identities return no material; rotation remains a separate native
-history installation obligation.
-
-受管 Bot 的首 Device 可通过 `managed_actor_authoring.device` 显式启用：
-`actions` 为非空 capability 列表，`lifetime_seconds` 为正数有限时长。默认关闭。
-共享 runtime 在验证原创建 completion 后，先于请求保存加密 Device／HPKE 私钥与
-Principal 原签授权；后台重试与重启沿用同一原件、exact 创建 scope 和期限。
-Device接纳不授予业务权，也不自动加入 Realm。显式device.mls启用独立Welcome worker；消息stream、附件与回复由同一原生设备 runtime 分别核验和处理。
-
-启用 MLS 消息／portal 发布的 host 还须在 Controller 原签的相同 exact scope 中显式配置
-`ak.self.keys.backup.resource.replace.v1`、`ak.self.keys.backup.read.list.v1`、
-`ak.self.keys.backup.unlock_challenge.command.issue.v1`、`ak.self.keys.backup.command.unlock.v1`。
-runtime 不自动扩 scope，也不为这四个 subject-only non-Event 动作铸造业务 Grant。
-这只是高层 publisher 所用操作的配置要求；服务端每次动作仍只检查其自身原签动作上界。
+配置 `managed_actor_authoring.device` 可启动受管端点。`actions` 指定操作范围，`lifetime_seconds` 指定本地有效期。服务端仍须检查当前安装、成员资格、业务授权和端点状态。端点被移除或暂停后，工作进程停止消费。MLS 内容根加密保存在本地，发送消息和附件无需账户备份权限。
 
 `device.mls = true` 启用耐久原生MLS KeyPackage库存与每个Device独立的Welcome worker，
 `key_package_inventory_target` 默认为 8（1..=1000），每周期最多补 20 个。

@@ -61,8 +61,6 @@ mod managed_actor_store;
 mod managed_authoring;
 #[cfg(feature = "managed-authoring")]
 pub mod managed_device;
-#[cfg(feature = "managed-authoring")]
-pub mod manager_archive;
 mod realm_governance;
 mod replay_guard;
 mod service_identity;

@@ -1,12 +1,10 @@
 //! The host's encrypted atomic journal backs history roots and crypto intents.
-//! Accepted originals supply backup references; local persistence never claims
-//! a successful remote PUT or broadens the receiving Device's authority.
 
 use arkret::EventPayloadExt as _;
 use arkret::mls::ArkretMlsGroup;
 use arkret_event_draft::EventContentEnvelopesExt as _;
 use arkret_models_crypto::{ContentRootBackupEntry, ContentRootContext, ContentRootItemKind};
-use arkret_wire::{CommittedEventFullView, EndpointId, EventId, Hash};
+use arkret_wire::{CommittedEventFullView, EndpointId, EventId};
 use garth::{SecureKeyStore, SecureKeyStoreBackendInfo, SecureKeyStoreError, SecureKeyStoreResult};
 
 use super::*;
@@ -105,61 +103,6 @@ impl SecureKeyStore for RootStore {
 }
 
 impl ManagedDeviceRuntime {
-    fn root_publication_operation(
-        device: &ManagedDevice,
-        operation: &str,
-        root: &ContentRootBackupEntry,
-    ) -> Result<String> {
-        Ok(format!(
-            "native-root/v1/{}",
-            canonical_sha256(&(
-                &device.actor_id,
-                &device.operation_id,
-                operation,
-                &root.root_context,
-                &root.root_ref,
-            ))?
-        ))
-    }
-
-    /// Repair original unknown ACKs with the original current credential. This
-    /// deliberately returns historical records, never business publication refs.
-    /// No new MLS, prepare, epoch, recipient or business gate is read first.
-    pub async fn repair_content_root_publication(
-        &self,
-        device: &ManagedDevice,
-        business_operation: &str,
-        root_ref: &Hash,
-    ) -> Result<Vec<garth::mls::content_roots::NativeRootPublicationHistory>> {
-        let reader = self.open_reader(device).await?;
-        let store = self.content_root_store(device)?;
-        let endpoint = EndpointId::Device {
-            device_id: device.device_id.clone(),
-        };
-        let vault =
-            garth::mls::content_roots::ContentRootVault::new(&store, &device.actor_id, &endpoint);
-        let root = vault
-            .root(root_ref)
-            .await
-            .map_err(invalid)?
-            .ok_or_else(|| invalid("original durable publication root is unavailable"))?;
-        if root.root_context.effective_scope != device.effective_scope {
-            return Err(invalid(
-                "original publication belongs to another Device scope",
-            ));
-        }
-        let operation = Self::root_publication_operation(device, business_operation, &root)?;
-        let history = garth::mls::content_roots::retry_frozen_native_root_publication(
-            reader.client(),
-            &vault,
-            &operation,
-        )
-        .await
-        .map_err(invalid)?;
-        reader.check_device(device)?;
-        Ok(history)
-    }
-
     pub(crate) async fn retain_history_root(
         &self,
         device: &ManagedDevice,
@@ -180,59 +123,6 @@ impl ManagedDeviceRuntime {
             garth::mls::content_roots::ContentRootVault::new(&store, &device.actor_id, &endpoint);
         vault.retain_root(root).await.map_err(invalid)?;
         reader.check_device(device)
-    }
-
-    pub(super) async fn publish_content_root(
-        &self,
-        device: &ManagedDevice,
-        reader: &ManagedDeviceReader,
-        operation: &str,
-        root: &ContentRootBackupEntry,
-        created_at: Timestamp,
-    ) -> Result<garth::mls::content_roots::NativeRootPublicationOutcome> {
-        reader.check_device(device)?;
-        let (_, _, record) = self.accepted_device_record(device).await?;
-        let signing_key = SigningKey::from_bytes(&seed(&record.device_seed)?);
-        let route = self
-            .edge
-            .realm_route(device.effective_scope.require_realm_id()?)
-            .await?;
-        let store = self.content_root_store(device)?;
-        let endpoint = EndpointId::Device {
-            device_id: device.device_id.clone(),
-        };
-        let vault =
-            garth::mls::content_roots::ContentRootVault::new(&store, &device.actor_id, &endpoint);
-        let publication_operation = Self::root_publication_operation(device, operation, root)?;
-        let publication = garth::mls::content_roots::publish_native_content_root(
-            reader.client(),
-            &vault,
-            garth::mls::content_roots::NativeRootPublicationParameters {
-                operation: &publication_operation,
-                root,
-                created_at,
-                author: arkret::crypto::backup::KeyBackupAuthorizationBinding {
-                    device_id: device.device_id.clone(),
-                    verification_method: arkret::DidUrl::new(device.signer.verification_method())
-                        .map_err(invalid)?,
-                    signature_algorithm: arkret_models_crypto::KeyBackupSignatureAlgorithm::Ed25519,
-                    device_authorize_event_id: device.authorization_event_id.clone(),
-                },
-                domain_separation: arkret_models_crypto::KeyBackupDomainSeparation {
-                    subdomain: "key_backup".into(),
-                    aead_aad_extensions: Default::default(),
-                },
-                authority: &route.authority,
-                station_resolution: &route.resolution,
-                authority_keys: &route.keys,
-            },
-            |bytes| Ok(signing_key.sign(bytes).to_bytes().to_vec()),
-        )
-        .await
-        .map_err(invalid)?;
-        reader.check_device(device)?;
-        publication.backup_refs().map_err(invalid)?;
-        Ok(publication)
     }
 
     pub(super) fn content_root_store(&self, device: &ManagedDevice) -> Result<RootStore> {
@@ -311,13 +201,11 @@ impl ManagedDeviceRuntime {
         let root = group.export_content_root(context).map_err(invalid)?;
         let reference =
             arkret::crypto::content_history::content_root_ref(&root, context).map_err(invalid)?;
-        let mut backups = std::collections::BTreeSet::new();
         for carrier in original.event.event_content_envelopes().map_err(invalid)? {
             let arkret_models_crypto::EncryptedEnvelopeEncryptionContext::EpochContent {
                 root_ref,
                 epoch,
                 group_state_ref,
-                protection,
                 ..
             } = carrier.envelope.encryption_context;
             if epoch != context.epoch
@@ -328,10 +216,6 @@ impl ManagedDeviceRuntime {
                     "received content root differs from its exact accepted epoch",
                 ));
             }
-            backups.extend(protection.backup_refs);
-        }
-        if backups.is_empty() {
-            return Ok(());
         }
         let store = self.content_root_store(device)?;
         let endpoint = EndpointId::Device {
