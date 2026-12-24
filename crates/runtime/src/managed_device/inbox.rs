@@ -123,11 +123,11 @@ impl ReceivedRoster {
         Ok(self.pages[0].roster.manifest.genesis_event_ref.clone())
     }
 
-    fn claim_issuer(
+    fn verify_claim(
         &self,
         delivery: &MlsWelcomeDelivery,
         outcome: &arkret::KeyPackagesClaimResponseBody,
-    ) -> Result<&arkret::AuthenticatedServiceResolution> {
+    ) -> Result<()> {
         let mut matches = self
             .pages
             .iter()
@@ -136,18 +136,17 @@ impl ReceivedRoster {
                 arkret::MlsRosterRecord::Add {
                     commit_event_ref,
                     claim_attestation: attestation,
-                    claim_issuer_resolution: resolution,
                     ..
                 } if commit_event_ref == &delivery.commit_event_ref
                     && attestation.actor_id == delivery.recipient_actor_id
                     && attestation.endpoint == delivery.recipient_endpoint
                     && attestation.claim_id == delivery.keypackage_claim_ref =>
                 {
-                    Some((resolution, attestation))
+                    Some(attestation)
                 }
                 _ => None,
             });
-        let (resolution, attestation) = matches.next().ok_or_else(|| {
+        let attestation = matches.next().ok_or_else(|| {
             invalid("Welcome claim has no exact imported historical issuer closure")
         })?;
         if matches.next().is_some() {
@@ -169,7 +168,9 @@ impl ReceivedRoster {
                 "Welcome claim differs from its frozen historical receipt",
             ));
         }
-        Ok(resolution)
+        arkret::VerifiedMlsMemberRoster::verify(&self.pages, &self.request)
+            .and_then(|verified| verified.verify_claim_outcome(attestation, outcome))
+            .map_err(invalid)
     }
 }
 
@@ -584,11 +585,7 @@ impl ManagedDeviceRuntime {
             .realm_route(delivery.effective_scope.require_realm_id()?)
             .await?;
         let roster = self.read_received_roster(device, reader, &accepted).await?;
-        // The frozen Add closure carries the original issuer's native history.
-        // A current governor's key or a live fetch from the former Station
-        // cannot replace that historical signature evidence after handoff.
-        let resolution = roster.claim_issuer(delivery, &outcome)?;
-        arkret::verify_keypackage_claim_outcome(&outcome, resolution)?;
+        roster.verify_claim(delivery, &outcome)?;
         let claim = garth::mls::verify_welcome_claim(
             delivery,
             &garth::LocalMlsEndpoint::device(
