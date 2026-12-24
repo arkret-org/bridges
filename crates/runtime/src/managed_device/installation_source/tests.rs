@@ -159,10 +159,7 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
             registration_event_ref: registration.event_id.clone(),
             registration_epoch: epoch.clone(),
             capability_grant_refs: vec![id],
-            e2ee_authorization_refs: vec![],
-            widget_policy_ref: None,
             effective_status: AppletInstallEffectiveStatus::Installed,
-            rejections: vec![],
         },
     };
     let material = AppletAuthorityMaterialResponseBody {
