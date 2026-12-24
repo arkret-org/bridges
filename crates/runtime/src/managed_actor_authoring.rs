@@ -284,7 +284,7 @@ impl ManagedActorAuthoringService {
             .map_err(|e| BridgeError::Database(e.to_string()))?;
         if candidate.active_endpoint_keys.len() != 1
             || endpoint.device_id != identity.device_id
-            || endpoint.device_public_key_did
+            || endpoint.device_public_key_did.as_str()
                 != format!(
                     "did:key:{}",
                     arkret::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
@@ -414,10 +414,11 @@ impl ManagedActorAuthoringService {
             },
             active_endpoint_keys: vec![arkret_models_applet::RealmActorEndpointKey {
                 device_id: identity.device_id.clone(),
-                device_public_key_did: format!(
+                device_public_key_did: arkret_wire::DidKey::new(format!(
                     "did:key:{}",
                     arkret::ed25519_pubkey_to_did_key_multibase(key.verifying_key().as_bytes())
-                ),
+                ))
+                .map_err(|error| BridgeError::Arkret(error.into()))?,
                 hpke_key: arkret::identity_root::x25519_public_multikey(&hpke),
                 possession_signature: String::new(),
             }],

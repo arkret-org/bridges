@@ -403,8 +403,8 @@ impl ManagedDeviceRuntime {
             .map_err(invalid)?;
         if crate::managed_authoring::creation_actor(&record.creation)? != record.plan.actor_id
             || record.creation_commit.event_ref != record.creation.event_id
-            || endpoint.device_public_key_did != record.endpoint_did.as_str()
-            || endpoint.device_public_key_did
+            || endpoint.device_public_key_did.as_str() != record.endpoint_did.as_str()
+            || endpoint.device_public_key_did.as_str()
                 != format!(
                     "did:key:{}",
                     arkret::ed25519_pubkey_to_did_key_multibase(signer.verifying_key().as_bytes())
@@ -455,7 +455,7 @@ impl ManagedDeviceRuntime {
                     plan: plan.clone(),
                     creation: original.event.clone(),
                     creation_commit: original.commit.clone(),
-                    endpoint_did: Did::new(endpoint.device_public_key_did.clone())?,
+                    endpoint_did: Did::new(endpoint.device_public_key_did.as_str())?,
                     device_seed: arkret::base64url_encode(local.seed),
                     hpke_private_key: arkret::base64url_encode(local.hpke),
                     mls: Default::default(),
