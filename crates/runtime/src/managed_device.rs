@@ -171,7 +171,7 @@ impl ManagedDeviceRuntime {
         let request = arkret::RealmActorMaterialRequestBody::Current {
             actor_id: actor.clone(),
             request_nonce: crate::realm_governance::nonce()?,
-            selectors: vec![control_selector.clone()],
+            selector: control_selector.clone(),
         };
         let verified = route
             .material(
@@ -179,8 +179,7 @@ impl ManagedDeviceRuntime {
                 &ActorId::service(self.edge.service_actor_id().clone()),
             )
             .await?;
-        let arkret::RealmActorMaterial::Current { entries, .. } = &verified.material().material
-        else {
+        let arkret::RealmActorMaterial::Current { entry } = &verified.material().material else {
             return Err(invalid("current control query returned another purpose"));
         };
         let row = |target: &arkret::CurrentSelector| -> Result<(
@@ -188,22 +187,20 @@ impl ManagedDeviceRuntime {
             &serde_json::Value,
             &arkret::CommittedEventRef,
         )> {
-            entries
-                .iter()
-                .find_map(|entry| match entry {
-                    arkret::RealmActorMaterialCurrentEntry::Present {
-                        current_state:
-                            arkret::CurrentState::Value {
-                                selector,
-                                revision,
-                                value,
-                                ..
-                            },
-                        source_ref,
-                    } if selector == target => Some((revision, value, source_ref)),
-                    _ => None,
-                })
-                .ok_or_else(|| invalid("required current Realm control row missing"))
+            match entry {
+                arkret::RealmActorMaterialCurrentEntry::Present {
+                    current_state:
+                        arkret::CurrentState::Value {
+                            selector,
+                            revision,
+                            value,
+                            ..
+                        },
+                    source_ref,
+                } if selector == target => Some((revision, value, source_ref)),
+                _ => None,
+            }
+            .ok_or_else(|| invalid("required current Realm control row missing"))
         };
         let (_, control, _) = row(&control_selector)?;
         let state: arkret_models_applet::RealmActorStateValue =

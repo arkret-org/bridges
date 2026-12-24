@@ -209,30 +209,27 @@ impl AppletConfigurationService {
                 &arkret::RealmActorMaterialRequestBody::Current {
                     actor_id: actor.clone(),
                     request_nonce: crate::realm_governance::nonce()?,
-                    selectors: vec![selector.clone()],
+                    selector: selector.clone(),
                 },
                 &ActorId::service(intent.service_id.clone()),
             )
             .await?;
-        let arkret::RealmActorMaterial::Current { entries, .. } = &material.material().material
-        else {
+        let arkret::RealmActorMaterial::Current { entry } = &material.material().material else {
             return Err(invalid("selected identity manager result is unavailable"));
         };
-        let manager = entries
-            .iter()
-            .find_map(|entry| match entry {
-                arkret::RealmActorMaterialCurrentEntry::Present {
-                    current_state:
-                        arkret::CurrentState::Value {
-                            selector: found,
-                            value,
-                            ..
-                        },
-                    ..
-                } if found == &selector => Some(value.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| invalid("selected identity has no current manager"))?;
+        let manager = match entry {
+            arkret::RealmActorMaterialCurrentEntry::Present {
+                current_state:
+                    arkret::CurrentState::Value {
+                        selector: found,
+                        value,
+                        ..
+                    },
+                ..
+            } if found == &selector => Some(value.clone()),
+            _ => None,
+        }
+        .ok_or_else(|| invalid("selected identity has no current manager"))?;
         let manager: arkret_models_applet::RealmActorStateValue = serde_json::from_value(manager)?;
         if manager.service_id != intent.service_id
             || manager.registration_ref != intent.registration_ref.event_id
@@ -391,30 +388,27 @@ impl AppletConfigurationRecovery {
                 &arkret::RealmActorMaterialRequestBody::Current {
                     actor_id: crate::managed_authoring::creation_actor(event)?.clone(),
                     request_nonce: crate::realm_governance::nonce()?,
-                    selectors: vec![selector.clone()],
+                    selector: selector.clone(),
                 },
                 &requester,
             )
             .await?;
-        let arkret::RealmActorMaterial::Current { entries, .. } = &current.material().material
-        else {
+        let arkret::RealmActorMaterial::Current { entry } = &current.material().material else {
             return Err(invalid("configuration identity current is unavailable"));
         };
-        let target = entries
-            .iter()
-            .find_map(|entry| match entry {
-                arkret::RealmActorMaterialCurrentEntry::Present {
-                    current_state:
-                        arkret::CurrentState::Value {
-                            selector: found, ..
-                        },
-                    source_ref,
-                } if found == &selector && source_ref.event_id == event.event_id => {
-                    Some(source_ref.clone())
-                }
-                _ => None,
-            })
-            .ok_or_else(|| invalid("configuration identity has not been accepted"))?;
+        let target = match entry {
+            arkret::RealmActorMaterialCurrentEntry::Present {
+                current_state:
+                    arkret::CurrentState::Value {
+                        selector: found, ..
+                    },
+                source_ref,
+            } if found == &selector && source_ref.event_id == event.event_id => {
+                Some(source_ref.clone())
+            }
+            _ => None,
+        }
+        .ok_or_else(|| invalid("configuration identity has not been accepted"))?;
         let original = route
             .material(
                 &arkret::RealmActorMaterialRequestBody::Event {

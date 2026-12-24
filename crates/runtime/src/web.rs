@@ -687,29 +687,27 @@ async fn managed_actor_view(
             &arkret::RealmActorMaterialRequestBody::Current {
                 actor_id: actor.clone(),
                 request_nonce: crate::realm_governance::nonce()?,
-                selectors: vec![selector.clone()],
+                selector: selector.clone(),
             },
             &arkret::ActorId::service(state.edge.service_actor_id().clone()),
         )
         .await?;
-    let arkret::RealmActorMaterial::Current { entries, .. } = &material.material().material else {
+    let arkret::RealmActorMaterial::Current { entry } = &material.material().material else {
         return Err(BridgeError::App("manager current unavailable".into()));
     };
-    let manager = entries
-        .iter()
-        .find_map(|entry| match entry {
-            arkret::RealmActorMaterialCurrentEntry::Present {
-                current_state:
-                    arkret::CurrentState::Value {
-                        selector: found,
-                        value,
-                        ..
-                    },
-                ..
-            } if *found == selector => Some(value.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| BridgeError::App("manager current unavailable".into()))?;
+    let manager = match entry {
+        arkret::RealmActorMaterialCurrentEntry::Present {
+            current_state:
+                arkret::CurrentState::Value {
+                    selector: found,
+                    value,
+                    ..
+                },
+            ..
+        } if *found == selector => Some(value.clone()),
+        _ => None,
+    }
+    .ok_or_else(|| BridgeError::App("manager current unavailable".into()))?;
     let manager: arkret_models_applet::RealmActorStateValue = serde_json::from_value(manager)?;
     if manager.service_id != *state.edge.service_actor_id() {
         return Err(BridgeError::App("manager changed".into()));

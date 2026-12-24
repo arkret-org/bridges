@@ -432,9 +432,8 @@ impl ManagedActorAuthoringService {
         };
         let input = arkret::identity::realm_actor_endpoint_possession_input(
             &scope,
-            arkret::EventKind::RealmActorCreate,
+            arkret::identity::RealmActorEndpointOperation::Create(&payload),
             &identity.device_id,
-            &serde_json::to_value(&payload)?,
         )
         .map_err(|e| BridgeError::App(e.to_string()))?;
         payload.active_endpoint_keys[0].possession_signature =
