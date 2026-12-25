@@ -451,7 +451,7 @@ async fn applet_configuration(req: &mut Request, depot: &mut Depot, res: &mut Re
                 applet_error(
                     res,
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
+                    arkret_wire::ErrorCode::TEMPORARILY_UNAVAILABLE,
                     "configuration temporarily unavailable",
                 );
             } else {
@@ -571,8 +571,14 @@ async fn applet_transactions(req: &mut Request, depot: &mut Depot, res: &mut Res
     {
         Ok(completion) => completion,
         Err(error) => {
-            let status = if error.code == "duplicate_conflict" {
+            let status = if error.code == arkret_wire::ErrorCode::DUPLICATE_CONFLICT {
                 StatusCode::CONFLICT
+            } else if error.code == arkret_wire::ErrorCode::TEMPORARILY_UNAVAILABLE {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else if error.code == arkret_wire::ErrorCode::RATE_LIMITED {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if error.code == arkret_wire::ErrorCode::CAPABILITY_DENIED {
+                StatusCode::FORBIDDEN
             } else {
                 StatusCode::UNAUTHORIZED
             };
