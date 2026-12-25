@@ -15,15 +15,15 @@ impl MessageStore {
         let mut conn = self.db.queries();
         let key = (
             &channel.protocol,
-            &channel.instance_id,
-            &channel.location_id,
+            &channel.external_instance_id,
+            &channel.external_location_id,
             event,
         );
         let inserted = diesel::insert_into(dsl::outbound_intents)
             .values((
                 dsl::protocol.eq(&channel.protocol),
-                dsl::instance_id.eq(&channel.instance_id),
-                dsl::app_channel_id.eq(&channel.location_id),
+                dsl::instance_id.eq(&channel.external_instance_id),
+                dsl::app_channel_id.eq(&channel.external_location_id),
                 dsl::event_id.eq(event),
                 dsl::created_at.eq(now_ts()),
                 dsl::disposition.eq("sending"),
@@ -124,8 +124,8 @@ impl MessageStore {
             dsl::outbound_intents
                 .find((
                     &channel.protocol,
-                    &channel.instance_id,
-                    &channel.location_id,
+                    &channel.external_instance_id,
+                    &channel.external_location_id,
                     event,
                 ))
                 .filter(dsl::attempt.eq(attempt))
@@ -153,8 +153,8 @@ impl MessageStore {
         let mut conn = self.db.queries();
         let key = (
             &channel.protocol,
-            &channel.instance_id,
-            &channel.location_id,
+            &channel.external_instance_id,
+            &channel.external_location_id,
             event,
         );
         let (realm, sender, state, prior, parent) = dsl::outbound_intents

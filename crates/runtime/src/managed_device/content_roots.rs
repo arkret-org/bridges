@@ -226,7 +226,7 @@ impl ManagedDeviceRuntime {
         vault
             .retain_root(&ContentRootBackupEntry {
                 item_kind: ContentRootItemKind::ContentEpochRoot,
-                secret_id: format!("root_{}", reference.as_str().trim_start_matches("sha256:")),
+                secret_key: format!("root_{}", reference.as_str().trim_start_matches("sha256:")),
                 root_context: context.clone(),
                 root_ref: reference.clone(),
                 root_base64url: root,

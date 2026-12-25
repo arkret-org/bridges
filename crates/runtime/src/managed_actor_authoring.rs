@@ -537,7 +537,8 @@ impl ManagedActorManagerService {
                                 .as_ref()
                                 .is_some_and(|ns| {
                                     ns.protocol == external_ref.protocol
-                                        && ns.instance_id == external_ref.instance_id
+                                        && ns.external_instance_id
+                                            == external_ref.external_instance_id
                                 })
                     })
             })
@@ -562,7 +563,7 @@ impl ManagedActorManagerService {
             authorization_ref: grant.id.clone(),
             external_ref: GhostExternalRef {
                 protocol: external_ref.protocol.clone(),
-                instance_id: external_ref.instance_id.clone(),
+                external_instance_id: external_ref.external_instance_id.clone(),
                 external_user_id: external_ref.external_id.clone(),
             },
             display_name: resolved_display_name,

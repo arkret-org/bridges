@@ -306,7 +306,7 @@ fn verify_delivery_signature(
         }
     };
     Ok(AppletDeliveryAuthenticationRecord {
-        operation_id: ServiceOperationId::from_wire(
+        operation: ServiceOperationId::from_wire(
             ServiceOperationId::EDGE_APPLET_TRANSACTION_COMMAND_SUBMIT_V1,
         )
         .ok_or_else(|| CompletionAdmissionError::invalid("missing operation descriptor"))?,

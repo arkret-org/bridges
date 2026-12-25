@@ -276,7 +276,7 @@ impl MessageStore {
         self.db.block_on(async {
             use schema::message_mappings::dsl;
 
-            if app_channel.location_id.is_empty() {
+            if app_channel.external_location_id.is_empty() {
                 return Err(BridgeError::App("app_channel must not be empty".into()));
             }
             if !receipt.valid() {
@@ -298,8 +298,8 @@ impl MessageStore {
                         let inserted = diesel::insert_into(dsl::message_mappings)
                             .values(NewMessageMapping {
                                 protocol: &app_channel.protocol,
-                                instance_id: &app_channel.instance_id,
-                                app_channel_id: &app_channel.location_id,
+                                instance_id: &app_channel.external_instance_id,
+                                app_channel_id: &app_channel.external_location_id,
                                 app_message_id,
                                 part_index,
                                 media_caption,
@@ -315,8 +315,8 @@ impl MessageStore {
                         if inserted == 0 {
                             let same = dsl::message_mappings
                                 .filter(dsl::protocol.eq(&app_channel.protocol))
-                                .filter(dsl::instance_id.eq(&app_channel.instance_id))
-                                .filter(dsl::app_channel_id.eq(&app_channel.location_id))
+                                .filter(dsl::instance_id.eq(&app_channel.external_instance_id))
+                                .filter(dsl::app_channel_id.eq(&app_channel.external_location_id))
                                 .filter(dsl::part_index.eq(part_index))
                                 .filter(dsl::media_caption.eq(media_caption))
                                 .filter(dsl::app_message_id.eq(app_message_id))
@@ -366,8 +366,8 @@ impl MessageStore {
             let mut conn = self.db.queries();
             Ok(dsl::message_mappings
                 .filter(dsl::protocol.eq(&app_channel.protocol))
-                .filter(dsl::instance_id.eq(&app_channel.instance_id))
-                .filter(dsl::app_channel_id.eq(&app_channel.location_id))
+                .filter(dsl::instance_id.eq(&app_channel.external_instance_id))
+                .filter(dsl::app_channel_id.eq(&app_channel.external_location_id))
                 .filter(dsl::app_message_id.eq(app_message_id))
                 .filter(dsl::normalized_sender.eq(normalized_sender))
                 .select(dsl::arkret_event_id)
@@ -428,8 +428,8 @@ impl MessageStore {
             let mut conn = self.db.queries();
             let mut targets = dsl::message_mappings
                 .filter(dsl::protocol.eq(&app_channel.protocol))
-                .filter(dsl::instance_id.eq(&app_channel.instance_id))
-                .filter(dsl::app_channel_id.eq(&app_channel.location_id))
+                .filter(dsl::instance_id.eq(&app_channel.external_instance_id))
+                .filter(dsl::app_channel_id.eq(&app_channel.external_location_id))
                 .filter(dsl::app_message_id.eq(app_message_id))
                 .filter(dsl::arkret_realm_id.eq(realm_id))
                 .limit(2)
@@ -494,8 +494,8 @@ impl MessageStore {
             let mut conn = self.db.queries();
             Ok(dsl::message_mappings
                 .filter(dsl::protocol.eq(&channel.protocol))
-                .filter(dsl::instance_id.eq(&channel.instance_id))
-                .filter(dsl::app_channel_id.eq(&channel.location_id))
+                .filter(dsl::instance_id.eq(&channel.external_instance_id))
+                .filter(dsl::app_channel_id.eq(&channel.external_location_id))
                 .filter(dsl::arkret_realm_id.eq(realm_id))
                 .filter(dsl::arkret_event_id.eq(arkret_event_id))
                 .filter(dsl::part_index.eq(0))

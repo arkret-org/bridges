@@ -494,7 +494,7 @@ fn delivery_key(record: &arkret::AppletDeliveryAuthenticationRecord) -> Result<S
     Ok(format!(
         "managed-authoring/delivery/{}",
         encoded(&(
-            record.operation_id,
+            record.operation,
             record.direction,
             &record.source_id,
             &record.destination_id,
@@ -528,7 +528,7 @@ mod delivery_receipt_tests {
 
     fn record() -> arkret::AppletDeliveryAuthenticationRecord {
         serde_json::from_value(serde_json::json!({
-            "operation_id":"ak.edge.applet.transaction.command.submit.v1", "direction":"node_to_applet",
+            "operation":"ak.edge.applet.transaction.command.submit.v1", "direction":"node_to_applet",
             "source_id":"ak:did_core:webvh:zstation", "destination_id":"ak:did_core:webvh:zapplet",
             "signature_label":"sig1", "verification_method":"did:webvh:zstation:station.example#key-1",
             "verification_key_digest":format!("sha256:{}", "1".repeat(64)), "signature_algorithm":"ed25519",

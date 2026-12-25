@@ -374,7 +374,7 @@ impl ManagedDeviceRuntime {
             .external_ref
             .as_ref()
             .ok_or_else(|| invalid("reaction origin missing"))?;
-        if ["protocol", "instance_id", "location_id"]
+        if ["protocol", "external_instance_id", "external_location_id"]
             .iter()
             .any(|key| previous.get(*key) != origin.get(*key))
         {

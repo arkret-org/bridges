@@ -64,9 +64,13 @@ impl AppletResolver for MessageResolver {
             "Text. Outbound attachments are represented by a text notice."
         };
         let field_definitions = [
-            ("instance_id", "External installation or workspace.", true),
             (
-                "location_id",
+                "external_instance_id",
+                "External installation or workspace.",
+                true,
+            ),
+            (
+                "external_location_id",
                 "External channel bound to the portal strand.",
                 true,
             ),
@@ -108,7 +112,7 @@ impl AppletResolver for MessageResolver {
             icon_blob_ref: None,
             field_definitions,
             instances: vec![ProtocolInstance {
-                instance_id: self.instance_id.clone(),
+                external_instance_id: self.instance_id.clone(),
                 display_name: self.instance_id.clone(),
                 external_ref: None,
             }]
@@ -174,7 +178,7 @@ impl MessageResolver {
             external_ref: Some(arkret::ExternalRef {
                 protocol: self.protocol.clone(),
                 external_id: row.app_channel_id,
-                instance_id: Some(self.instance_id.clone()),
+                external_instance_id: Some(self.instance_id.clone()),
                 display_name: None,
                 url: None,
             }),
@@ -216,7 +220,7 @@ mod tests {
             let view = resolver.resolve_realm(alias).unwrap();
             let origin = view.external_ref.unwrap();
             assert_eq!(origin.external_id, channel);
-            assert_eq!(origin.instance_id.as_deref(), Some("tenant"));
+            assert_eq!(origin.external_instance_id.as_deref(), Some("tenant"));
             let location = resolver
                 .resolve_location("teams", Some("tenant"), channel)
                 .unwrap()

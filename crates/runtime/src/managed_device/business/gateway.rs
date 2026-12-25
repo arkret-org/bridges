@@ -1,5 +1,5 @@
 //! Gateway publication keeps the represented author out of Device custody.
-use arkret::EventPayloadExt as _;
+use arkret::{CurrentSelector, CurrentState, EventPayloadExt as _};
 use arkret_wire::GhostActorId;
 
 use super::*;
@@ -60,7 +60,7 @@ pub(super) fn gateway_binding(
     if external.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "protocol" | "instance_id" | "location_id" | "event_id"
+            "protocol" | "external_instance_id" | "external_location_id" | "external_event_id"
         )
     }) {
         return Err(invalid("unregistered Ghost provenance field"));
@@ -73,13 +73,13 @@ pub(super) fn gateway_binding(
             .map(str::to_owned)
             .ok_or_else(|| invalid("missing or invalid Ghost provenance"))
     };
-    if external.contains_key("event_id") {
-        field("event_id")?;
+    if external.contains_key("external_event_id") {
+        field("external_event_id")?;
     }
     let binding = GhostChannelBinding {
         protocol: field("protocol")?,
-        instance_id: field("instance_id")?,
-        location_id: field("location_id")?,
+        external_instance_id: field("external_instance_id")?,
+        external_location_id: field("external_location_id")?,
         strand_id,
     };
     binding.validate()?;
@@ -105,8 +105,8 @@ impl ManagedDeviceRuntime {
         }
         let binding = GhostChannelBinding {
             protocol: protocol.to_owned(),
-            instance_id: instance.to_owned(),
-            location_id: location.to_owned(),
+            external_instance_id: instance.to_owned(),
+            external_location_id: location.to_owned(),
             strand_id: strand.clone(),
         };
         binding.validate()?;
@@ -239,14 +239,23 @@ impl ManagedDeviceRuntime {
     ) -> Result<Option<String>> {
         Self::validate_message(scope, payload.content.as_ref())?;
         let origin = serde_json::to_value(external)?;
-        if origin.get("event_id").is_some() || revision <= 0 {
+        if origin.get("external_event_id").is_some() || revision <= 0 {
             return Err(invalid("invalid unnumbered external edit"));
         }
         let key = format!(
             "managed-edit-watermark/v1/{}",
             canonical_sha256(&(gateway, ghost, scope, &origin, &payload.message_id))?
         );
-        let digest = canonical_sha256(&payload)?;
+        let digest = canonical_sha256(&(
+            &payload.message_id,
+            &payload.creation_context,
+            &payload.track_name,
+            &payload.content,
+            &payload.encrypted_content,
+            &payload.metadata,
+            &payload.encrypted_metadata,
+            &payload.reason,
+        ))?;
         let coordinate = format!("revision/{revision}");
         for _ in 0..8 {
             let previous = self.read(&key).await?;
@@ -310,8 +319,9 @@ impl ManagedDeviceRuntime {
         .await
     }
 
-    /// Recover creation facts before the edit digest and signature are frozen.
-    /// An external message mapping provides only the ID used for this read.
+    /// Recover creation facts and current revision precondition before the edit
+    /// digest and signature are frozen. An external message mapping provides
+    /// only the ID used for this read.
     pub async fn ghost_revision_context(
         &self,
         gateway: &ActorId,
@@ -319,7 +329,7 @@ impl ManagedDeviceRuntime {
         scope: &ScopeRef,
         message: &arkret::MessageId,
         external: &impl Serialize,
-    ) -> Result<arkret_wire::MessageCreationContext> {
+    ) -> Result<(arkret_wire::MessageCreationContext, arkret::StreamCommitId)> {
         let device = self.device_for_actor(gateway).await?;
         if &device.effective_scope != scope {
             return Err(invalid(
@@ -333,14 +343,43 @@ impl ManagedDeviceRuntime {
         let author = ActorId::ghost(ghost.realm_ghost_id().clone());
         self.ensure_realm_membership(&device).await?;
         let reader = self.open_reader(&device).await?;
-        Self::read_ghost_creation(
+        let creation_context = Self::read_ghost_creation(
             &reader,
             &device,
             Some(&author),
             &message.event_id(),
             external,
         )
-        .await
+        .await?;
+        let stream = arkret::StreamRef::from_scope(&device.effective_scope, None)?;
+        let response = reader.client().snapshot_head(&stream).await?;
+        let snapshot = garth::own_station_results::consume_own_station_device_snapshot(&response)
+            .map_err(invalid)?;
+        if snapshot.current_state_entries.iter().any(|row| {
+            matches!(row, CurrentState::Value {
+                selector: CurrentSelector::ObjectRedaction { target_ref }, ..
+            } if target_ref == message.as_str())
+        }) {
+            return Err(BridgeError::App(
+                "message revision target is already redacted".into(),
+            ));
+        }
+        let expected_commit_id = snapshot
+            .current_state_entries
+            .iter()
+            .find_map(|row| match row {
+                CurrentState::Value {
+                    selector: CurrentSelector::MessageRevision { message_id },
+                    revision,
+                    ..
+                } if message_id == message => Some(revision.commit_id.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                BridgeError::App("message revision target is not currently visible".into())
+            })?;
+        reader.check_device(&device)?;
+        Ok((creation_context, expected_commit_id))
     }
 
     /// Only the committed create establishes the channel and strand.
@@ -359,8 +398,8 @@ impl ManagedDeviceRuntime {
         let binding = gateway_binding(external, context.strand_id)?;
         let location = serde_json::json!({
             "protocol": binding.protocol,
-            "instance_id": binding.instance_id,
-            "location_id": binding.location_id,
+            "external_instance_id": binding.external_instance_id,
+            "external_location_id": binding.external_location_id,
         });
         self.find_portal_strand(
             &device.actor_id,
@@ -394,7 +433,7 @@ impl ManagedDeviceRuntime {
             || event.scope_ref != device.effective_scope
             || required_author.is_some_and(|author| &event.actor_id != author)
             || !event.external_ref.as_ref().is_some_and(|origin| {
-                ["protocol", "instance_id", "location_id"]
+                ["protocol", "external_instance_id", "external_location_id"]
                     .iter()
                     .all(|key| origin.get(*key) == external.get(*key))
             })

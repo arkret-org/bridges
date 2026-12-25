@@ -20,7 +20,7 @@ impl MessageContext {
             applet_id: AppletId::new(config.arkret.applet_id.clone())?,
             realm_id: realm.clone(),
             protocol: bridge_protocol(config),
-            instance_id: bridge_tenant(config),
+            external_instance_id: bridge_tenant(config),
             external_id: user.to_owned(),
         };
         // A revoked or unavailable identity must not become a ping or
@@ -81,7 +81,7 @@ impl MessageContext {
                 continue;
             };
             if row.protocol != channel.protocol
-                || row.instance_id != channel.instance_id
+                || row.instance_id != channel.external_instance_id
                 || &row.realm_id != realm
             {
                 continue;
@@ -98,8 +98,8 @@ impl MessageContext {
                 .can_forward_ghost_mention(
                     recipient,
                     &channel.protocol,
-                    &channel.instance_id,
-                    &channel.location_id,
+                    &channel.external_instance_id,
+                    &channel.external_location_id,
                     strand,
                 )
                 .await?

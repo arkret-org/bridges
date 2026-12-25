@@ -855,7 +855,7 @@ async fn applet_location(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let result = run_blocking(move || {
         let Some(location) = handler.resolve_location(
             &query.protocol,
-            query.instance_id.as_deref(),
+            query.external_instance_id.as_deref(),
             &query.external_id,
         )?
         else {
@@ -868,8 +868,8 @@ async fn applet_location(req: &mut Request, depot: &mut Depot, res: &mut Respons
         if origin.protocol != query.protocol
             || origin.external_id != query.external_id
             || query
-                .instance_id
-                .is_some_and(|id| Some(id) != origin.instance_id)
+                .external_instance_id
+                .is_some_and(|id| Some(id) != origin.external_instance_id)
         {
             return Ok(None);
         }
@@ -891,7 +891,7 @@ async fn applet_location(req: &mut Request, depot: &mut Depot, res: &mut Respons
             res,
             StatusCode::BAD_REQUEST,
             "param_invalid",
-            "ambiguous location; specify instance_id",
+            "ambiguous location; specify external_instance_id",
         ),
         Err(_) => internal_error(res, "portal lookup unavailable"),
     }
@@ -902,7 +902,7 @@ async fn applet_location(req: &mut Request, depot: &mut Depot, res: &mut Respons
 struct LocationQuery {
     protocol: String,
     external_id: String,
-    instance_id: Option<String>,
+    external_instance_id: Option<String>,
 }
 
 fn location_query(req: &Request) -> Option<LocationQuery> {
@@ -924,7 +924,7 @@ fn location_query(req: &Request) -> Option<LocationQuery> {
     let valid = |id: &str| arkret_wire::validate_bounded_non_typed_identifier(id, 256).is_ok();
     (arkret_wire::valid_ghost_protocol(&query.protocol)
         && valid(&query.external_id)
-        && query.instance_id.as_deref().is_none_or(valid))
+        && query.external_instance_id.as_deref().is_none_or(valid))
     .then_some(query)
 }
 

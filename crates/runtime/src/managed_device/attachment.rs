@@ -382,7 +382,7 @@ impl ManagedDeviceRuntime {
                 reader,
                 &arkret_models_crypto::ContentRootBackupEntry {
                     item_kind: arkret_models_crypto::ContentRootItemKind::ContentEpochRoot,
-                    secret_id: format!("root_{}", root_ref.as_str().trim_start_matches("sha256:")),
+                    secret_key: format!("root_{}", root_ref.as_str().trim_start_matches("sha256:")),
                     root_context,
                     root_ref: root_ref.clone(),
                     root_base64url: root,

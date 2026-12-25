@@ -57,7 +57,7 @@ fn json_scalar_id_string_rejects_empty_or_non_scalar_ids() {
 
 fn media_attachment() -> Attachment {
     Attachment {
-        blob_ref: format!("ak:blob:sha256:{}", "a".repeat(64)),
+        blob_ref: "ak:blob:Aaqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_owned(),
         media_type: Some("image/png".to_owned()),
         filename: Some("shot.png".to_owned()),
         size: Some(2048),
@@ -161,12 +161,12 @@ fn extraction_handles_composite_payloads() {
                 {
                     "kind": "ak.content.file",
                     "body": "spec.pdf",
-                    "blob_ref": format!("ak:blob:sha256:{}", "b".repeat(64)),
+                    "blob_ref": "ak:blob:Abu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7",
                     "media_type": "application/pdf",
                     "filename": "spec.pdf",
                     "size_bytes": 7
                 },
-                {"kind":"ak.content.image","body":"chart","blob_ref":format!("ak:blob:sha256:{}", "c".repeat(64)), "media_type":"image/png","size_bytes":12}
+                {"kind":"ak.content.image","body":"chart","blob_ref":"ak:blob:AczMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM", "media_type":"image/png","size_bytes":12}
             ]
         }
     }))

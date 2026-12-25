@@ -99,6 +99,9 @@ trait ManagedContentPayload: Sized {
     fn bind_created_at(self, _at: arkret_canonical::Timestamp) -> Self {
         self
     }
+    fn bind_saved_event(self, _saved: &arkret::Event) -> Self {
+        self
+    }
 }
 
 impl ManagedContentPayload for MessageCreatePayload {
@@ -110,6 +113,16 @@ impl ManagedContentPayload for MessageCreatePayload {
 impl ManagedContentPayload for MessageRevisePayload {
     fn ghost_publication_subject(&self) -> GhostPublicationSubject<'_> {
         GhostPublicationSubject::Message(self.message_id.as_str())
+    }
+    fn bind_saved_event(mut self, saved: &arkret::Event) -> Self {
+        if let Some(expected) = saved
+            .payload
+            .get("expected_commit_id")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+        {
+            self.expected_commit_id = expected;
+        }
+        self
     }
 }
 
@@ -174,7 +187,7 @@ fn ghost_publication_slot(
         }
         GhostPublicationSubject::MessageCreate => (
             external
-                .get("event_id")
+                .get("external_event_id")
                 .filter(|id| !id.is_null())
                 .cloned()
                 .ok_or_else(|| invalid("missing Ghost publication target"))?,
@@ -207,7 +220,7 @@ fn ghost_batch_partitions_targets_and_reaction_steps_without_signed_action_ids()
         &id(2),
     ));
     let scope = ScopeRef::realm(realm);
-    let origin = serde_json::json!({"protocol":"test","instance_id":"tenant","location_id":"room"});
+    let origin = serde_json::json!({"protocol":"test","external_instance_id":"tenant","external_location_id":"room"});
     let slot = |kind, subject: GhostPublicationSubject<'_>, delivery: &str| {
         ghost_publication_slot(&actor, &actor, &scope, kind, &origin, delivery, subject).unwrap()
     };
@@ -1123,7 +1136,10 @@ impl ManagedDeviceRuntime {
             || arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now()),
             |(_, _, saved)| saved.event.created_at,
         );
-        let content = content.bind_created_at(at);
+        let mut content = content.bind_created_at(at);
+        if let Some((_, _, saved)) = &saved {
+            content = content.bind_saved_event(saved.event.event());
+        }
         let digest = canonical_sha256(&(&author, scope, K::KIND, &content, &external))?;
         if let Some((_, _, saved)) = saved {
             if saved.event.actor_id != author || saved.input_digest != digest {
@@ -1316,7 +1332,7 @@ impl ManagedDeviceRuntime {
                     &reader,
                     &arkret_models_crypto::ContentRootBackupEntry {
                         item_kind: arkret_models_crypto::ContentRootItemKind::ContentEpochRoot,
-                        secret_id: format!(
+                        secret_key: format!(
                             "root_{}",
                             root_ref.as_str().trim_start_matches("sha256:")
                         ),

@@ -220,12 +220,12 @@ impl MessageContext {
         let config = &self.inner.config;
         let applet = AppletId::new(config.arkret.applet_id.clone())?;
         let protocol = bridge_protocol(config);
-        let instance_id = bridge_tenant(config);
+        let external_instance_id = bridge_tenant(config);
         let query = arkret_models_applet::AppletGhostLookupQuery {
             applet_id: applet,
             realm_id: realm.clone(),
             protocol,
-            instance_id,
+            external_instance_id,
             external_id: user.to_owned(),
         };
         query.validate()?;
@@ -240,7 +240,7 @@ impl MessageContext {
                     .ghost_actor_for_app_user_async(
                         realm.clone(),
                         query.protocol.clone(),
-                        query.instance_id.clone(),
+                        query.external_instance_id.clone(),
                         user.to_owned(),
                     )
                     .await?;
@@ -283,7 +283,7 @@ impl MessageContext {
                     .upsert_user_async(
                         realm.clone(),
                         query.protocol,
-                        query.instance_id,
+                        query.external_instance_id,
                         user.to_owned(),
                         actor_id.clone(),
                         creation,
@@ -477,7 +477,7 @@ impl MessageContext {
                                 )
                                 .await?;
                             let message_id = target()?;
-                            let creation_context = managed_devices
+                            let (creation_context, expected_commit_id) = managed_devices
                                 .ghost_revision_context(
                                     &gateway_actor,
                                     &ghost,
@@ -488,6 +488,7 @@ impl MessageContext {
                                 .await?;
                             let payload = arkret::MessageRevisePayload {
                                 message_id,
+                                expected_commit_id,
                                 creation_context,
                                 content: Some(content),
                                 track_name: None,

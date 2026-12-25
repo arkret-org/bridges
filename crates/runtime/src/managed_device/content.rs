@@ -573,7 +573,7 @@ mod checkpoint_tests {
                     "signature_key_base64url": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
                 },
                 "key_commitment": "sha256:86d8d60a4221e0eac8bfdfcaef2260dcf926b064ed63b4239b8c6336dd3dc342",
-                "blob_ref": "ak:blob:sha256:4eabd04a9b2e39b502e0e3f9153b46f61aeff41123978e3a1a563ca2d790c78f"
+                "blob_ref": "ak:blob:AU6r0EqbLjm1AuDj-RU7RvYa7_QRI5eOOhpWPKLXkMeP"
             }
         });
         let mut payload = json!({

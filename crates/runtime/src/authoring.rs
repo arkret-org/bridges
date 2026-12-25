@@ -305,7 +305,7 @@ impl AuthoringJournal {
                     let key = ghost_key(
                         &record.authored.require_realm_id()?,
                         &external.protocol,
-                        &external.instance_id,
+                        &external.external_instance_id,
                         &external.external_user_id,
                     )?;
                     let value = serde_json::to_string(record.authored.event_id())?;

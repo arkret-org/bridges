@@ -58,7 +58,7 @@ impl ManagedDeviceRuntime {
     ) -> Result<Option<StrandId>> {
         if !valid_location(location) {
             return Err(invalid(
-                "portal location requires exactly protocol, instance_id and location_id",
+                "portal location requires exactly protocol, external_instance_id and external_location_id",
             ));
         }
         let device = self.device_for_actor(actor).await?;
@@ -155,7 +155,7 @@ fn location_matches(
     location: &Value,
 ) -> bool {
     external.len() == 3
-        && ["protocol", "instance_id", "location_id"]
+        && ["protocol", "external_instance_id", "external_location_id"]
             .iter()
             .all(|key| external.get(*key) == location.get(*key))
 }
@@ -165,7 +165,7 @@ fn valid_location(location: &Value) -> bool {
         && location["protocol"]
             .as_str()
             .is_some_and(arkret_wire::valid_ghost_protocol)
-        && ["instance_id", "location_id"].iter().all(|key| {
+        && ["external_instance_id", "external_location_id"].iter().all(|key| {
             location[*key]
                 .as_str()
                 .is_some_and(|s| arkret_wire::validate_bounded_non_typed_identifier(s, 256).is_ok())
@@ -224,11 +224,11 @@ mod tests {
 
     #[test]
     fn signed_portal_roundtrip_requires_exact_instance_and_location() {
-        let location = json!({"protocol":"teams","instance_id":"A","location_id":"C"});
+        let location = json!({"protocol":"teams","external_instance_id":"A","external_location_id":"C"});
         assert!(valid_location(&location));
         let signed = serde_json::from_value(location.clone()).unwrap();
         assert!(location_matches(&signed, &location));
-        for key in ["instance_id", "location_id"] {
+        for key in ["external_instance_id", "external_location_id"] {
             let mut different = location.clone();
             different[key] = json!("other");
             assert!(!location_matches(&signed, &different));

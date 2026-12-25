@@ -153,7 +153,7 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
     let hint = InstallationHint {
         effective_scope: scope.clone(),
         outcome: AppletInstallResponseBody {
-            install_id: "actual-install-result".into(),
+            install_handle: "actual-install-result".into(),
             applet_id: applet.clone(),
             service_id: "ak:did_core:web:applet.example".parse().unwrap(),
             registration_event_ref: registration.event_id.clone(),

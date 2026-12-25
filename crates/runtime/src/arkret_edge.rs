@@ -719,7 +719,7 @@ fn unique_location<'a, T>(
             && found.replace(row).is_some()
         {
             return Err(BridgeError::Rejected(
-                "ambiguous location; specify instance_id".into(),
+                "ambiguous location; specify external_instance_id".into(),
             ));
         }
     }
@@ -764,7 +764,7 @@ impl BridgeAppletHandler {
             metadata
                 .instances
                 .iter()
-                .map(|entry| entry.instance_id.as_str()),
+                .map(|entry| entry.external_instance_id.as_str()),
             instance,
             |id| resolver.resolve_location(protocol, Some(id), external),
         )

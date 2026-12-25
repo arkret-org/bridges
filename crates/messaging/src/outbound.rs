@@ -89,9 +89,10 @@ impl<M: MessageBridge> MessageAdapter<M> {
                     let config = &self.ctx.core().config;
                     source.get("protocol").and_then(Value::as_str)
                         == Some(bridge_protocol(config).as_str())
-                        && source.get("instance_id").and_then(Value::as_str)
+                        && source.get("external_instance_id").and_then(Value::as_str)
                             == Some(bridge_tenant(config).as_str())
-                        && source.get("location_id").and_then(Value::as_str) == Some(channel)
+                        && source.get("external_location_id").and_then(Value::as_str)
+                            == Some(channel)
                 })
         };
         if event.kind != EventKind::MessageCreate {

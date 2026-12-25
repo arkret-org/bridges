@@ -48,8 +48,8 @@ fn ghost_provision_idempotency_key(
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct MessageChannel {
     pub protocol: String,
-    pub instance_id: String,
-    pub location_id: String,
+    pub external_instance_id: String,
+    pub external_location_id: String,
 }
 
 impl MessageChannel {
@@ -61,18 +61,18 @@ impl MessageChannel {
         Ok(serde_json::to_string(&(operation, self))?)
     }
 
-    pub fn new(protocol: String, instance_id: String, channel: &str) -> Result<Self> {
+    pub fn new(protocol: String, external_instance_id: String, channel: &str) -> Result<Self> {
         if !arkret_wire::valid_ghost_protocol(&protocol) {
             return Err(BridgeError::App("invalid bridge protocol".into()));
         }
-        for id in [instance_id.as_str(), channel] {
+        for id in [external_instance_id.as_str(), channel] {
             arkret_wire::validate_bounded_non_typed_identifier(id, 256)
                 .map_err(|reason| BridgeError::App(reason.into()))?;
         }
         Ok(Self {
             protocol,
-            instance_id,
-            location_id: channel.to_owned(),
+            external_instance_id,
+            external_location_id: channel.to_owned(),
         })
     }
 }
@@ -82,13 +82,13 @@ pub(crate) struct ChannelOrigin {
     #[serde(flatten)]
     channel: MessageChannel,
     #[serde(skip_serializing_if = "Option::is_none")]
-    event_id: Option<String>,
+    external_event_id: Option<String>,
 }
 
 impl ChannelOrigin {
     fn new(
         protocol: String,
-        instance_id: String,
+        external_instance_id: String,
         channel: &str,
         event: Option<&str>,
     ) -> Result<Self> {
@@ -96,8 +96,8 @@ impl ChannelOrigin {
             return Err(BridgeError::App("invalid external event identity".into()));
         }
         Ok(Self {
-            channel: MessageChannel::new(protocol, instance_id, channel)?,
-            event_id: event.map(str::to_owned),
+            channel: MessageChannel::new(protocol, external_instance_id, channel)?,
+            external_event_id: event.map(str::to_owned),
         })
     }
 }
@@ -129,7 +129,7 @@ pub(crate) async fn provision_ghost_actor(
     external_ref: GhostExternalTuple,
 ) -> Result<ProvisionedGhostActor> {
     if !arkret_wire::valid_ghost_protocol(&external_ref.protocol)
-        || external_ref.instance_id.is_empty()
+        || external_ref.external_instance_id.is_empty()
         || external_ref.external_id.is_empty()
     {
         return Err(BridgeError::App(
@@ -147,7 +147,7 @@ pub(crate) async fn provision_ghost_actor(
         authoring_request.applet_id.as_str(),
         authoring_request.realm_id.as_str(),
         &authoring_request.external_ref.protocol,
-        &authoring_request.external_ref.instance_id,
+        &authoring_request.external_ref.external_instance_id,
         &authoring_request.external_ref.external_id,
     );
     let request_json = match store
@@ -307,7 +307,7 @@ fn business_origin_is_closed_and_channel_scoped() {
     let value = serde_json::to_value(origin("a", "channel").unwrap()).unwrap();
     assert_eq!(
         value,
-        json!({"protocol":"slack","instance_id":"a","location_id":"channel","event_id":"42"})
+        json!({"protocol":"slack","external_instance_id":"a","external_location_id":"channel","external_event_id":"42"})
     );
     assert_ne!(
         value,
@@ -319,14 +319,14 @@ fn business_origin_is_closed_and_channel_scoped() {
     assert_eq!(
         serde_json::to_value(location_only).unwrap(),
         json!({
-            "protocol":"slack", "instance_id":" a ", "location_id":" channel "
+            "protocol":"slack", "external_instance_id":" a ", "external_location_id":" channel "
         })
     );
     assert!(origin("a", &"x".repeat(257)).is_err());
 }
 
 /// The external location reference identifying one app channel, in the §10.1
-/// match vocabulary (`protocol` / `instance_id` / `location_id`).
+/// match vocabulary (`protocol` / `external_instance_id` / `external_location_id`).
 pub(crate) fn portal_location_ref(config: &runtime::Config, app_channel: &str) -> Result<Value> {
     Ok(serde_json::to_value(MessageChannel::configured(
         config,

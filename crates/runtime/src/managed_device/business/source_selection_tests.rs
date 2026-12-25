@@ -220,8 +220,8 @@ fn gateway_requires_current_executor_and_explicit_channel_and_strand() {
     let service = ActorId::service("ak:did_core:web:applet.example".parse().unwrap());
     let channel = GhostChannelBinding {
         protocol: "slack".into(),
-        instance_id: "team".into(),
-        location_id: "channel".into(),
+        external_instance_id: "team".into(),
+        external_location_id: "channel".into(),
         strand_id: arkret::StrandId::from_event_id(&event(32)),
     };
     let mut grant = GrantConstraint::new(
@@ -240,7 +240,7 @@ fn gateway_requires_current_executor_and_explicit_channel_and_strand() {
     assert!(permitted(&grant, &gateway, &channel));
     assert!(!permitted(&grant, &service, &channel));
     let mut other = channel.clone();
-    other.location_id = "other".into();
+    other.external_location_id = "other".into();
     assert!(!permitted(&grant, &gateway, &other));
     other = channel.clone();
     other.strand_id = arkret::StrandId::from_event_id(&event(33));

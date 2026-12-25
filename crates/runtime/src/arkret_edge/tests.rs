@@ -194,7 +194,7 @@ fn ghost_payload(
         authorization_ref: grant,
         external_ref: GhostExternalRef {
             protocol: "slack".into(),
-            instance_id: "T123".into(),
+            external_instance_id: "T123".into(),
             external_user_id: "U123".into(),
         },
         display_name: "Alice".into(),
