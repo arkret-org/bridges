@@ -89,7 +89,10 @@ fn accepted_refs(publication: &Publication) -> Result<BTreeSet<String>> {
     if submitted.len() != entries.len()
         || outcome.accepted_count as usize != entries.len()
         || (!outcome.keypackage_refs.is_empty()
-            && !outcome.keypackage_refs.iter().eq(entries.iter().map(|entry| &entry.keypackage_ref)))
+            && !outcome
+                .keypackage_refs
+                .iter()
+                .eq(entries.iter().map(|entry| &entry.keypackage_ref)))
     {
         return Err(invalid(
             "MLS publication response does not bind its original batch",

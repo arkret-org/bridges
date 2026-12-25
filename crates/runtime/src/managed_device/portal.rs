@@ -165,11 +165,13 @@ fn valid_location(location: &Value) -> bool {
         && location["protocol"]
             .as_str()
             .is_some_and(arkret_wire::valid_ghost_protocol)
-        && ["external_instance_id", "external_location_id"].iter().all(|key| {
-            location[*key]
-                .as_str()
-                .is_some_and(|s| arkret_wire::validate_bounded_non_typed_identifier(s, 256).is_ok())
-        })
+        && ["external_instance_id", "external_location_id"]
+            .iter()
+            .all(|key| {
+                location[*key].as_str().is_some_and(|s| {
+                    arkret_wire::validate_bounded_non_typed_identifier(s, 256).is_ok()
+                })
+            })
 }
 
 fn require_portal_access(strand: &Value, access: PortalAccess) -> Result<()> {
@@ -224,7 +226,8 @@ mod tests {
 
     #[test]
     fn signed_portal_roundtrip_requires_exact_instance_and_location() {
-        let location = json!({"protocol":"teams","external_instance_id":"A","external_location_id":"C"});
+        let location =
+            json!({"protocol":"teams","external_instance_id":"A","external_location_id":"C"});
         assert!(valid_location(&location));
         let signed = serde_json::from_value(location.clone()).unwrap();
         assert!(location_matches(&signed, &location));
