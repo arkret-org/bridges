@@ -45,6 +45,7 @@ mod arkret_edge;
 mod authoring;
 pub use arkret_bridge_scheduling::{backoff, queue};
 pub mod blocking;
+pub mod bot_commands;
 pub mod cache;
 mod completion_delivery;
 mod config;

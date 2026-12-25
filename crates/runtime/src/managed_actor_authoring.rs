@@ -411,6 +411,7 @@ impl ManagedActorAuthoringService {
             profile: arkret_models_applet::RealmActorProfile {
                 display_name: b.display_name.clone().unwrap_or_else(|| "Bot".into()),
                 avatar_blob_ref: None,
+                applet_interaction: None,
             },
             active_endpoint_keys: vec![arkret_models_applet::RealmActorEndpointKey {
                 device_id: identity.device_id.clone(),

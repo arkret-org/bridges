@@ -73,6 +73,7 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
             delegation_policy: Default::default(),
             e2ee_policy: Default::default(),
             widget: None,
+            command_catalog: None,
             registration_epoch_evidence: evidence,
         },
         proof: arkret_models_applet::DetachedProof {
