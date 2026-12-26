@@ -468,7 +468,6 @@ pub(super) fn mark_welcome_package(
                 || !matches!(&package.endpoint, MlsEndpointIdentity::RealmDevice { realm_actor_id, device_id }
                     if claim.actor_id.as_realm_actor_id() == Some(realm_actor_id)
                         && claim.device_id.as_ref() == Some(device_id)
-                        && claim.principal_id.is_none()
                         && claim.agent_verification_method.is_none())
             {
                 return Err(invalid(
