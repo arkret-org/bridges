@@ -494,3 +494,36 @@ async fn managed_only_and_full_hosts_advertise_only_their_mounted_surfaces() {
         }
     }
 }
+
+#[tokio::test]
+async fn applet_subjects_are_selected_before_body_decode_and_service_lookup() {
+    let service = salvo::Service::new(applet_routes());
+    for extra in [
+        "Arkret-Realm-Actor-Control",
+        "X-Arkret-Other",
+        "Authorization",
+        "DPoP",
+        "Arkret-Managed-Device",
+    ] {
+        let mut response =
+            TestClient::post("https://applet.example/_arkret/edge/applets/transactions")
+                .add_header("Source-Service-ID", "ak:did_core:web:sender.example", true)
+                .add_header(extra, "invalid", true)
+                .body("{")
+                .send(&service)
+                .await;
+        let body: serde_json::Value = response.take_json().await.unwrap();
+        assert_eq!(
+            response.status_code,
+            Some(StatusCode::UNAUTHORIZED),
+            "{body}"
+        );
+        assert_eq!(body["type"], "https://arkret.org/problems/unauthenticated");
+        assert!(body.get("reason_code").is_none());
+    }
+    let response = TestClient::get("https://applet.example/_arkret/edge/applets/describe")
+        .add_header("authorization", "DPoP unexpected", true)
+        .send(&service)
+        .await;
+    assert_eq!(response.status_code, Some(StatusCode::UNAUTHORIZED));
+}

@@ -105,6 +105,37 @@ pub(crate) fn admit_authenticated_json(
     })
 }
 
+fn reject_ineligible_subject(
+    operation: ServiceOperationId,
+    req: &Request,
+    res: &mut Response,
+) -> bool {
+    use arkret::server::http_selector::{self, SelectorError};
+    match http_selector::check(
+        operation,
+        req.headers().keys().map(|name| name.as_str()),
+        req.queries().iter_all().any(|(name, _)| name == "presign"),
+        false,
+    ) {
+        Ok(()) => return false,
+        Err(SelectorError::Unauthenticated) => {
+            unauthorized_code(res, "unauthenticated", "invalid Applet subject selector")
+        }
+        Err(SelectorError::SignatureRequired) => unauthorized_code(
+            res,
+            "http_signature_required",
+            "Applet HTTP signature required",
+        ),
+        Err(SelectorError::PresignWithAuthorization) => applet_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            "param_invalid",
+            "presign conflicts with Authorization",
+        ),
+    }
+    true
+}
+
 /// Select the exact registered operation before its handler reads a body.
 pub(crate) struct OperationBinding(pub &'static str);
 
@@ -162,6 +193,10 @@ impl Handler for OperationBinding {
                     return;
                 }
             };
+            if reject_ineligible_subject(operation, req, res) {
+                ctrl.skip_rest();
+                return;
+            }
             // No business decode, retained-state lookup or governance discovery
             // before local source authentication. Realm checks follow separately.
             let (config, authority, command) = match self.0 {
@@ -224,6 +259,9 @@ impl Handler for OperationBinding {
                 operation: self.0,
                 bytes: bytes.to_vec(),
             });
+        } else if reject_ineligible_subject(operation, req, res) {
+            ctrl.skip_rest();
+            return;
         }
         ctrl.call_next(req, depot, res).await;
     }
