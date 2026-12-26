@@ -40,6 +40,7 @@ mod content;
 mod content_roots;
 mod inbox;
 mod installation_source;
+pub(crate) use installation_source::installation_grants;
 mod mls;
 mod portal;
 pub use portal::PortalAccess;

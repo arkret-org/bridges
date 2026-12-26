@@ -483,7 +483,7 @@ impl ManagedActorManagerService {
             GhostExternalRef, RealmGhostCreatePayload,
         };
         use arkret_models_kernel::governance::grant_constraint::{
-            CapabilitySubject, GrantConstraintSubkind,
+            CapabilitySubject, GrantConstraintEffect, GrantConstraintSubkind,
         };
 
         let arkret::ScopeRef::Realm { realm_id } = scope else {
@@ -513,13 +513,10 @@ impl ManagedActorManagerService {
                 create_event,
             });
         }
-        let route = self.authoring.edge.realm_route(realm_id).await?;
-        let list = route.client.effective_grants(realm_id, &service).await?;
-        let mut grants: Vec<_> = list
-            .grants
+        let grant = crate::managed_device::installation_grants(&self.authoring.edge, scope)
+            .await?
             .into_iter()
-            .map(|row| row.grant)
-            .filter(|grant| {
+            .find(|grant| {
                 matches!(&grant.subject, CapabilitySubject::Actor(subject) if subject == &service)
                     && grant.realm_id.as_ref() == Some(realm_id)
                     && grant.resources.as_slice()
@@ -531,6 +528,11 @@ impl ManagedActorManagerService {
                     && grant.constraints.iter().any(|constraint| {
                         constraint.constraint_subkind
                             == Some(GrantConstraintSubkind::AppletAuthority)
+                            && constraint.effect == GrantConstraintEffect::Allow
+                            && (constraint.applies_to_actions.is_empty()
+                                || constraint.applies_to_actions.iter().any(|action| {
+                                    action == arkret_wire::CapabilityActionId::REALM_GHOST_CREATE
+                                }))
                             && constraint.applet_id.as_ref() == Some(applet_id)
                             && constraint.executed_by.as_ref() == Some(&service)
                             && constraint
@@ -543,13 +545,11 @@ impl ManagedActorManagerService {
                                 })
                     })
             })
-            .collect();
-        grants.sort_by(|a, b| a.id.cmp(&b.id));
-        let grant = grants.into_iter().next().ok_or_else(|| {
-            BridgeError::App(
-                "no active standing ak.realm.ghost.create Grant covers this namespace".into(),
-            )
-        })?;
+            .ok_or_else(|| {
+                BridgeError::App(
+                    "no active standing ak.realm.ghost.create Grant covers this namespace".into(),
+                )
+            })?;
         // An opaque identifier may contain characters forbidden in display text.
         // Only the presentation field can fall back to a neutral label.
         let resolved_display_name = display_name

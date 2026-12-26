@@ -484,6 +484,45 @@ impl NativeContentRecipient {
         self.check_incarnation()
     }
 
+    /// Only the receiving Device may disclose its active terminal delegations.
+    /// A missing row is not evidence of authority, even for a locally authored grant.
+    pub(super) async fn current_grants(
+        &self,
+    ) -> Result<Vec<arkret_models_kernel::governance::grant_constraint::CapabilityGrant>> {
+        use arkret_models_kernel::governance::grant_constraint::{
+            CapabilityGrant, CapabilitySubject,
+        };
+        self.check_incarnation()?;
+        let response = self
+            .client
+            .snapshot_head(&arkret::StreamRef::from_scope(&self.scope, None)?)
+            .await?;
+        let snapshot = garth::own_station_results::consume_own_station_device_snapshot(&response)
+            .map_err(invalid)?;
+        let mut grants = Vec::new();
+        for entry in &snapshot.current_state_entries {
+            let arkret::CurrentState::Value {
+                selector: arkret::CurrentSelector::CapabilityGrant { grant_id },
+                value,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let grant: CapabilityGrant = serde_json::from_value(value.clone())?;
+            if &grant.id != grant_id {
+                return Err(invalid("native grant differs from its current selector"));
+            }
+            if matches!(&grant.subject, CapabilitySubject::Actor(actor) if actor == self.actor_id())
+                && crate::installation_grant::active_at(&grant, Timestamp::now())
+            {
+                grants.push(grant);
+            }
+        }
+        self.check_incarnation()?;
+        Ok(grants)
+    }
+
     pub async fn validate_current(&self) -> Result<()> {
         self.check_incarnation()?;
         let current = self

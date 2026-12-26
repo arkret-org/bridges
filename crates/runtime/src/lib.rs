@@ -53,6 +53,7 @@ mod config;
 pub mod did_binding;
 mod error;
 mod file_authoring_store;
+#[cfg(feature = "managed-authoring")]
 mod installation_grant;
 pub mod logging;
 #[cfg(feature = "managed-authoring")]

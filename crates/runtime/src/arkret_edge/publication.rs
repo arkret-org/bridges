@@ -326,6 +326,13 @@ impl ArkretEdge {
         }
     }
 
+    #[cfg(not(feature = "managed-authoring"))]
+    pub(super) async fn audit_grant(&self, _realm: &RealmId) -> Result<arkret::GrantId> {
+        // The protocol-only edge has no sealed installation receipt custody.
+        Err(BridgeError::AuditUnauthorized)
+    }
+
+    #[cfg(feature = "managed-authoring")]
     /// Only the governing Station can confirm installation liveness and
     /// revocation at commit time. Select an effective, precisely bound Service
     /// grant before authoring. Never infer authority from a Device or Ghost.
@@ -335,18 +342,13 @@ impl ArkretEdge {
             GrantConstraintSubkind,
         };
         const ACTION: &str = "ak.applet.bridge_error";
-        let route = self.realm_route(realm).await?;
         let actor = ActorId::service(self.service_actor_id.clone());
         let scope = ScopeRef::realm(realm.clone());
-        let snapshot = route
-            .client
-            .effective_grants(realm, &actor)
+        let grants = crate::managed_device::installation_grants(self, &scope)
             .await
             .map_err(|error| match error {
-                arkret::http_client::Error::Api {
-                    status: 403 | 404, ..
-                } => BridgeError::AuditUnauthorized,
-                other => BridgeError::from(other),
+                BridgeError::App(_) => BridgeError::AuditUnauthorized,
+                other => other,
             })?;
         let audit_epoch = |grant: &CapabilityGrant| {
             if grant.realm_id.as_ref() != Some(realm)
@@ -372,25 +374,11 @@ impl ArkretEdge {
                     || binding.applies_to_actions.iter().any(|a| a == ACTION)))
             .then_some(epoch)
         };
-        let mut candidates: Vec<_> = snapshot
-            .grants
+        grants
             .into_iter()
-            .filter_map(|row| {
-                let epoch = audit_epoch(&row.grant)?;
-                Some((row.grant.id, epoch))
-            })
-            .collect();
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
-        for (id, epoch) in candidates {
-            match crate::installation_grant::verified_source_grant(self, &route, &scope, &id, None)
-                .await
-            {
-                Ok(current) if audit_epoch(&current) == Some(epoch) => return Ok(id),
-                Ok(_) | Err(BridgeError::App(_)) => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Err(BridgeError::AuditUnauthorized)
+            .find(|grant| audit_epoch(grant).is_some())
+            .map(|grant| grant.id)
+            .ok_or(BridgeError::AuditUnauthorized)
     }
 
     /// Emit a `ak.applet.bridge_error` Event so a bridging failure is durable

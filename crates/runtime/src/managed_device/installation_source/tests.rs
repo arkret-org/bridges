@@ -229,15 +229,15 @@ fn same_scope_source_ignores_a_business_parent_that_sorts_first() {
         assert_eq!(request.grant_ids, vec![source.clone()]);
         assert!(registration.is_none());
         assert_eq!(
-            source_grant(
+            source_grants(
                 &hint.outcome.applet_id,
                 &"ak:did_core:web:applet.example".parse().unwrap(),
                 &request,
                 &material,
                 None
             )
-            .unwrap()
-            .id,
+            .unwrap()[0]
+                .id,
             *source
         );
         effective_ids.reverse();
@@ -302,7 +302,7 @@ fn inactive_missing_wrong_scope_epoch_or_service_material_fails_closed() {
     };
     let service = "ak:did_core:web:applet.example".parse().unwrap();
     let verify = |candidate: &AppletAuthorityMaterialResponseBody, epoch: &arkret::Hash| {
-        source_grant(
+        source_grants(
             &hint.outcome.applet_id,
             &service,
             &request,
@@ -380,4 +380,78 @@ fn replacement_service_never_reuses_the_creation_services_installation_source() 
         )
         .unwrap()
     );
+}
+
+#[test]
+fn service_authoring_requires_complete_unique_current_installation_grants() {
+    use arkret_models_kernel::governance::grant_constraint::CapabilityGrantStatus;
+    let (hint, mut material) = fixture();
+    let outcome = &hint.outcome;
+    let mut request = AppletAuthorityMaterialRequestBody {
+        effective_scope: hint.effective_scope,
+        grant_ids: outcome.capability_grant_refs.clone(),
+    };
+    let verify = |query: &AppletAuthorityMaterialRequestBody,
+                  evidence: &AppletAuthorityMaterialResponseBody| {
+        source_grants(
+            &outcome.applet_id,
+            &outcome.service_id,
+            query,
+            evidence,
+            Some((&outcome.registration_event_ref, &outcome.registration_epoch)),
+        )
+    };
+    let grants = verify(&request, &material).unwrap();
+    assert_eq!(grants[0].id, outcome.capability_grant_refs[0]);
+    request.grant_ids.push(grants[0].id.clone());
+    assert!(verify(&request, &material).is_err());
+    request.grant_ids[1] = arkret::GrantId::from_event_id(&arkret::EventId::from_digest(
+        arkret_canonical::DigestSuite::Sha256,
+        [56; 32],
+    ));
+    assert!(verify(&request, &material).is_err());
+    request.grant_ids.pop();
+    for status in [
+        CapabilityGrantStatus::Revoked,
+        CapabilityGrantStatus::Relinquished,
+    ] {
+        let ExactCurrentStateReadResponseBody::Present {
+            current_state: ExactCurrentState::CapabilityGrant(row),
+            ..
+        } = &mut material.current_states[0]
+        else {
+            unreachable!()
+        };
+        row.value.status = status;
+        assert!(verify(&request, &material).is_err());
+    }
+}
+
+#[test]
+fn service_candidates_observe_the_inclusive_start_and_exclusive_expiry() {
+    use arkret_models_kernel::governance::grant_constraint::{
+        GrantConstraintEffect, GrantConstraintKind,
+    };
+    let (_, material) = fixture();
+    let ExactCurrentStateReadResponseBody::Present {
+        current_state: ExactCurrentState::CapabilityGrant(row),
+        ..
+    } = &material.current_states[0]
+    else {
+        unreachable!()
+    };
+    let mut grant = row.value.clone();
+    let mut window =
+        GrantConstraint::new(GrantConstraintKind::Temporal, GrantConstraintEffect::Allow);
+    let start: Timestamp = "2026-10-21T01:00:00.000Z".parse().unwrap();
+    let end: Timestamp = "2026-10-21T02:00:00.000Z".parse().unwrap();
+    window.not_before = Some(start);
+    window.expires_at = Some(end);
+    grant.constraints.as_option_mut().unwrap().push(window);
+    assert!(!crate::installation_grant::active_at(
+        &grant,
+        "2026-10-21T00:59:59.999Z".parse().unwrap()
+    ));
+    assert!(crate::installation_grant::active_at(&grant, start));
+    assert!(!crate::installation_grant::active_at(&grant, end));
 }

@@ -353,32 +353,6 @@ impl ManagedDeviceRuntime {
         device_step(|| self.bootstrap_actor(actor, &actions, lifetime)).await
     }
 
-    async fn service_grants(&self, device: &ManagedDevice) -> Result<Vec<CapabilityGrant>> {
-        let route = self
-            .edge
-            .realm_route(device.effective_scope.require_realm_id()?)
-            .await?;
-        let service = ActorId::service(self.edge.service_actor_id().clone());
-        let list = route
-            .client
-            .effective_grants(device.effective_scope.require_realm_id()?, &service)
-            .await?;
-        let mut grants: Vec<_> = list
-            .grants
-            .into_iter()
-            .map(|row| row.grant)
-            .filter(|grant| {
-                matches!(&grant.subject, CapabilitySubject::Actor(actor) if actor == &service)
-                    && grant
-                        .realm_id
-                        .as_ref()
-                        .is_some_and(|id| Some(id) == device.effective_scope.realm_id())
-            })
-            .collect();
-        grants.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(grants)
-    }
-
     /// Select only an actual Service parent; the governing Station validates
     /// its current installation, role, narrowing, quotas and approval constraints.
     async fn terminal_child(
@@ -394,7 +368,7 @@ impl ManagedDeviceRuntime {
         };
         let service = ActorId::service(self.edge.service_actor_id().clone());
         let parent = self
-            .service_grants(device)
+            .edge.installation_grants(&device.effective_scope)
             .await?
             .into_iter()
             .find(|grant| {
@@ -405,6 +379,8 @@ impl ManagedDeviceRuntime {
                     return false;
                 };
                 authorities.next().is_none()
+                    && matches!(&grant.subject, CapabilitySubject::Actor(actor) if actor == &service)
+                    && grant.realm_id.as_ref() == device.effective_scope.realm_id()
                     && applet_authority_permits(
                         authority,
                         &creation.applet_id,
@@ -432,14 +408,6 @@ impl ManagedDeviceRuntime {
             })?;
         let mut operation = format!("managed-child/{}/{action}/{}", device.actor_id, parent.id);
         if let Some(binding) = binding {
-            // Read the Service parent from its accepted installation material, not
-            // just the effective-grant index. A child is never an install source.
-            let current = self
-                .exact_source_grant(&device.effective_scope, &parent.id, None)
-                .await?;
-            if canonical_sha256(&current)? != canonical_sha256(&parent)? {
-                return Err(invalid("gateway parent changed during selection"));
-            }
             operation.push('/');
             operation.push_str(&canonical_sha256(binding)?);
         }

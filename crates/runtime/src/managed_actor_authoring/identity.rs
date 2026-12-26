@@ -74,6 +74,14 @@ impl ManagedActorAuthoringService {
         subject_key: &str,
         encoded: &str,
     ) -> Result<T> {
+        Self::decrypt_record(self.key_encryption_key, subject_key, encoded)
+    }
+
+    pub(super) fn decrypt_record<T: for<'de> Deserialize<'de>>(
+        encryption_key: [u8; 32],
+        subject_key: &str,
+        encoded: &str,
+    ) -> Result<T> {
         let mut parts = encoded.split('.');
         if parts.next() != Some("v1") {
             return Err(BridgeError::Database(
@@ -87,7 +95,7 @@ impl ManagedActorAuthoringService {
                 "managed actor encrypted key material is malformed".to_owned(),
             ));
         }
-        let key = Key::from(self.key_encryption_key);
+        let key = Key::from(encryption_key);
         let cipher = XChaCha20Poly1305::new(&key);
         let nonce = XNonce::try_from(nonce.as_slice()).expect("nonce length was validated");
         let plaintext = cipher

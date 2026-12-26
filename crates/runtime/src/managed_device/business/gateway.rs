@@ -110,10 +110,9 @@ impl ManagedDeviceRuntime {
             strand_id: strand.clone(),
         };
         binding.validate()?;
-        let route = self.edge.realm_route(realm).await?;
         let service = ActorId::service(self.edge.service_actor_id().clone());
-        let children = route.client.effective_grants(realm, gateway).await?;
-        let parents = route.client.effective_grants(realm, &service).await?;
+        let children = recipient.current_grants().await?;
+        let parents = self.edge.installation_grants(scope).await?;
         let action = "ak.message.create";
         let authority = |grant: &CapabilityGrant, who: &ActorId| {
             let mut found = grant
@@ -135,8 +134,7 @@ impl ManagedDeviceRuntime {
                 ))
             .then(|| current.clone())
         };
-        for row in &children.grants {
-            let child = &row.grant;
+        for child in &children {
             let [IssuerAuthorityRef::Grant { grant_id }] = child.issuer_authority_refs.as_slice()
             else {
                 continue;
@@ -155,15 +153,15 @@ impl ManagedDeviceRuntime {
             let Some(c) = authority(child, gateway) else {
                 continue;
             };
-            let Some(row) = parents.grants.iter().find(|r| &r.grant.id == grant_id) else {
+            let Some(parent) = parents.iter().find(|grant| &grant.id == grant_id) else {
                 continue;
             };
-            let Some(p) = authority(&row.grant, &service) else {
+            let Some(p) = authority(parent, &service) else {
                 continue;
             };
             if p.permits_gateway_child(&c)
-                && canonical_sha256(&self.exact_source_grant(scope, grant_id, None).await?)?
-                    == canonical_sha256(&row.grant)?
+                && child.authority_root_ref == parent.authority_root_ref
+                && parent.authority_depth.checked_add(1) == Some(child.authority_depth)
             {
                 recipient.validate_current().await?;
                 return Ok(true);

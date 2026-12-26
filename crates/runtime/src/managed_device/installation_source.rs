@@ -14,7 +14,7 @@ use arkret_models_kernel::governance::grant_constraint::CapabilityGrant;
 
 use super::*;
 #[cfg(test)]
-use crate::installation_grant::source_grant;
+use crate::installation_grant::source_grants;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,9 +85,27 @@ fn source_request(
     ))
 }
 
+pub(crate) async fn installation_grants(
+    edge: &ArkretEdge,
+    scope: &ScopeRef,
+) -> Result<Vec<CapabilityGrant>> {
+    let key = hint_key(edge.applet_id(), edge.service_actor_id(), scope)?;
+    let hint = DeviceStore::read_sealed::<InstallationHint>(edge, key)
+        .await?
+        .ok_or_else(|| {
+            BridgeError::App(
+                "an accepted installation outcome is required for Service authoring".into(),
+            )
+        })?;
+    if &hint.effective_scope != scope {
+        return Err(invalid("installation hint belongs to another scope"));
+    }
+    crate::installation_grant::verify_installation_outcome(edge, scope, &hint.outcome).await
+}
+
 impl ManagedDeviceRuntime {
-    /// Remember the result returned by an actual installation operation for a
-    /// second scope or replacement Service. The host passes the exact SDK install
+    /// Remember the result returned by an actual installation operation for
+    /// each installed scope and Service. The host passes the exact SDK install
     /// result before starting that Service's managed business work. This is a
     /// local source hint, not proof of membership in
     /// the installation aggregate or a cached business allow. Every use reads
@@ -101,13 +119,15 @@ impl ManagedDeviceRuntime {
             effective_scope: effective_scope.clone(),
             outcome: outcome.clone(),
         };
-        self.read_installation_hint(&hint).await?;
         let key = hint_key(
             self.edge.applet_id(),
             self.edge.service_actor_id(),
             effective_scope,
         )?;
         let current = self.read(&key).await?;
+        self.edge
+            .verify_installation_outcome(effective_scope, outcome)
+            .await?;
         let next = self.store.seal(&key, &hint)?;
         if !self.cas(&key, current, next).await? {
             return Err(invalid(
@@ -115,29 +135,6 @@ impl ManagedDeviceRuntime {
             ));
         }
         Ok(())
-    }
-
-    async fn read_installation_hint(&self, hint: &InstallationHint) -> Result<CapabilityGrant> {
-        if !matches!(hint.effective_scope, ScopeRef::Realm { .. })
-            || hint.outcome.applet_id.as_str() != self.edge.applet_id()
-            || hint.outcome.service_id != *self.edge.service_actor_id()
-        {
-            return Err(invalid(
-                "installation hint belongs to another Applet or scope",
-            ));
-        }
-        let id = hint.outcome.capability_grant_refs.first().ok_or_else(|| {
-            invalid("accepted installation outcome has no capability grant source")
-        })?;
-        self.exact_source_grant(
-            &hint.effective_scope,
-            id,
-            Some((
-                &hint.outcome.registration_event_ref,
-                &hint.outcome.registration_epoch,
-            )),
-        )
-        .await
     }
 
     pub(super) async fn subject_installation_source(

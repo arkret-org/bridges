@@ -8,7 +8,8 @@ use arkret_models_applet::exact_current_state::{
     ExactCurrentState, ExactCurrentStateReadResponseBody,
 };
 use arkret_models_kernel::governance::grant_constraint::{
-    CapabilityGrant, CapabilityGrantStatus, GrantConstraintKind, GrantConstraintSubkind,
+    CapabilityGrant, CapabilityGrantStatus, GrantConstraintEffect, GrantConstraintKind,
+    GrantConstraintSubkind,
 };
 
 use crate::{BridgeError, Result};
@@ -17,18 +18,37 @@ fn invalid(detail: impl std::fmt::Display) -> BridgeError {
     BridgeError::Database(detail.to_string())
 }
 
+/// Candidate discovery uses the same global lifetime as the Station. Action
+/// constraints, approval and lineage are rechecked by the governing Station.
+pub(crate) fn active_at(grant: &CapabilityGrant, now: arkret_canonical::Timestamp) -> bool {
+    grant.status == CapabilityGrantStatus::Active
+        && grant
+            .constraints
+            .iter()
+            .filter(|c| {
+                c.constraint_kind == GrantConstraintKind::Temporal
+                    && c.effect == GrantConstraintEffect::Allow
+                    && c.applies_to_actions.is_empty()
+                    && c.recurrence.is_none()
+            })
+            .all(|c| {
+                c.not_before.is_none_or(|start| start <= now)
+                    && c.expires_at.is_none_or(|end| now < end)
+            })
+}
+
 /// Check current registration and grant evidence. Callers needing an original
 /// installation source must additionally use an independently retained hint.
 /// `current_binding` alone does not prove that an arbitrary business parent
 /// belongs to the installation aggregate; the hint comes from its actual
 /// install outcome, or from an already accepted creation's authorization ref.
-pub(crate) fn source_grant(
+pub(crate) fn source_grants(
     applet: &arkret::AppletId,
     service: &arkret::DidCoreId,
     request: &AppletAuthorityMaterialRequestBody,
     material: &AppletAuthorityMaterialResponseBody,
     registration: Option<(&arkret::EventId, &arkret::Hash)>,
-) -> Result<CapabilityGrant> {
+) -> Result<Vec<CapabilityGrant>> {
     material.validate_for_request(applet, request)?;
     let AppletInstallationCurrentBinding::Active {
         registration_ref,
@@ -58,47 +78,44 @@ pub(crate) fn source_grant(
             "installation source differs from its current registration",
         ));
     }
-    let [id] = request.grant_ids.as_slice() else {
-        return Err(invalid("installation source requires one exact grant"));
-    };
-    let mut rows = material
-        .current_states
-        .iter()
-        .filter_map(|entry| match entry {
-            ExactCurrentStateReadResponseBody::Present {
-                current_state: ExactCurrentState::CapabilityGrant(row),
-                ..
-            } if &row.selector.grant_id == id => Some(row),
-            _ => None,
-        });
-    let row = rows
-        .next()
-        .ok_or_else(|| invalid("installation source has no exact current grant"))?;
-    if rows.next().is_some() {
-        return Err(invalid(
-            "installation source repeats the exact current grant",
-        ));
-    }
-    let bindings: Vec<_> = row
-        .value
-        .constraints
-        .iter()
-        .filter(|constraint| {
+    // SDK validation binds the full set of originals and unique current rows.
+    // A revoked sibling cannot authorize business, nor hide an active sibling.
+    let mut grants = Vec::new();
+    let now = arkret_canonical::Timestamp::now();
+    for entry in &material.current_states {
+        let ExactCurrentStateReadResponseBody::Present {
+            current_state: ExactCurrentState::CapabilityGrant(row),
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        let mut bindings = row.value.constraints.iter().filter(|constraint| {
             constraint.constraint_kind == GrantConstraintKind::AuthorityControl
                 && constraint.constraint_subkind == Some(GrantConstraintSubkind::AppletAuthority)
-        })
-        .collect();
-    if &row.selector.grant_id != id
-        || &row.value.id != id
-        || row.value.status != CapabilityGrantStatus::Active
-        || bindings.len() != 1
-        || bindings[0].registration_epoch.as_ref() != Some(registration_epoch)
-    {
+        });
+        if row.selector.grant_id != row.value.id
+            || bindings
+                .next()
+                .and_then(|binding| binding.registration_epoch.as_ref())
+                != Some(registration_epoch)
+            || bindings.next().is_some()
+        {
+            return Err(invalid(
+                "installation grant differs from the active registration",
+            ));
+        }
+        if active_at(&row.value, now) {
+            grants.push(row.value.clone());
+        }
+    }
+    if grants.is_empty() {
         return Err(BridgeError::App(
             "installation source grant is not active".into(),
         ));
     }
-    Ok(row.value.clone())
+    grants.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(grants)
 }
 
 pub(crate) async fn verified_source_grant(
@@ -113,9 +130,47 @@ pub(crate) async fn verified_source_grant(
         grant_ids: vec![id.clone()],
     };
 
+    verified_source_grants(edge, route, &request, registration)
+        .await?
+        .pop()
+        .ok_or_else(|| invalid("installation source has no exact current grant"))
+}
+
+pub(crate) async fn verify_installation_outcome(
+    edge: &crate::ArkretEdge,
+    scope: &ScopeRef,
+    outcome: &arkret_models_applet::AppletInstallResponseBody,
+) -> Result<Vec<CapabilityGrant>> {
+    if &outcome.applet_id != edge.applet_identifier()
+        || &outcome.service_id != edge.service_actor_id()
+    {
+        return Err(invalid("installation belongs to another Applet or Service"));
+    }
+    let request = AppletAuthorityMaterialRequestBody {
+        effective_scope: scope.clone(),
+        grant_ids: outcome.capability_grant_refs.clone(),
+    };
+    request.validate()?;
+    let route = edge.realm_route(scope.require_realm_id()?).await?;
+    verified_source_grants(
+        edge,
+        &route,
+        &request,
+        Some((&outcome.registration_event_ref, &outcome.registration_epoch)),
+    )
+    .await
+}
+
+async fn verified_source_grants(
+    edge: &crate::ArkretEdge,
+    route: &crate::realm_governance::RealmRoute,
+    request: &AppletAuthorityMaterialRequestBody,
+    registration: Option<(&arkret::EventId, &arkret::Hash)>,
+) -> Result<Vec<CapabilityGrant>> {
+    request.validate()?;
     let material = route
         .client
-        .applet_authority_material(edge.applet_identifier(), &request)
+        .applet_authority_material(edge.applet_identifier(), request)
         .await
         .map_err(|error| match error {
             arkret::http_client::Error::Api {
@@ -154,10 +209,10 @@ pub(crate) async fn verified_source_grant(
             "installation current belongs to another governance cut",
         ));
     }
-    source_grant(
+    source_grants(
         &arkret::AppletId::new(edge.applet_id())?,
         edge.service_actor_id(),
-        &request,
+        request,
         &material,
         registration,
     )

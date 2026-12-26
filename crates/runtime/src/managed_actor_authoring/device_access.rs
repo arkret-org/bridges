@@ -124,6 +124,25 @@ impl DeviceStore {
         }
         Ok(records)
     }
+    /// Service-side readers have no Device lease. Use the same sealed
+    /// record partition and associated data without opening a Device.
+    pub(crate) async fn read_sealed<T: DeviceValue + DeserializeOwned>(
+        edge: &ArkretEdge,
+        key: String,
+    ) -> Result<Option<T>> {
+        require_value::<T>(&key)?;
+        let journal = edge.authoring_store();
+        let read_key = key.clone();
+        let Some(raw) = crate::run_blocking(move || journal.load(&read_key)).await? else {
+            return Ok(None);
+        };
+        let kek = edge
+            .config()
+            .arkret
+            .managed_actor_authoring
+            .key_encryption_key()?;
+        ManagedActorAuthoringService::decrypt_record(kek, &key, &raw).map(Some)
+    }
     pub(crate) fn open<T: DeviceValue + DeserializeOwned>(
         &self,
         key: &str,
@@ -206,6 +225,21 @@ impl DeviceEdge {
     ) -> Result<AuthoredEvent> {
         self.0.author_and_sign(realm, operation, intent).await
     }
+    pub(crate) async fn installation_grants(
+        &self,
+        scope: &ScopeRef,
+    ) -> Result<Vec<CapabilityGrant>> {
+        crate::managed_device::installation_grants(&self.0, scope).await
+    }
+
+    pub(crate) async fn verify_installation_outcome(
+        &self,
+        scope: &ScopeRef,
+        outcome: &arkret_models_applet::AppletInstallResponseBody,
+    ) -> Result<Vec<CapabilityGrant>> {
+        crate::installation_grant::verify_installation_outcome(&self.0, scope, outcome).await
+    }
+
     pub(crate) async fn source_grant(
         &self,
         route: &RealmRoute,
