@@ -182,8 +182,8 @@ impl RealmRoute {
 #[cfg(test)]
 mod tests {
     use arkret_signatures::webvh::{
-        ServiceRegistrationInceptionInput, ServiceRotationInput,
-        prepare_service_registration_inception, prepare_service_rotation,
+        ServiceInceptionInput, ServiceRotationInput,
+        prepare_service_inception, prepare_service_rotation,
     };
     use rand_chacha::rand_core::SeedableRng as _;
     use serde_json::json;
@@ -219,16 +219,11 @@ mod tests {
     ) -> NativeRotation {
         let at: Timestamp = "2026-11-15T00:00:00Z".parse().unwrap();
         let mut rng = rand_chacha::ChaCha20Rng::from_seed([42; 32]);
-        let registration = arkret::ServiceRegistrationKey::new(
-            arkret::ServiceKind::Station,
-            arkret::CanonicalServiceUrl::new("https://archive.example/").unwrap(),
-        )
-        .unwrap();
-        let inception = prepare_service_registration_inception(
+        let inception = prepare_service_inception(
             &mut rng,
-            &ServiceRegistrationInceptionInput {
-                provider_endpoint: &"https://identity.example/".parse().unwrap(),
-                registration_key: &registration,
+            &ServiceInceptionInput {
+                principal_endpoint: &"https://archive.example/".parse().unwrap(),
+                local_id: "service",
                 also_known_as: &[],
                 version_created_at: at,
                 did_key_fragment: None,
