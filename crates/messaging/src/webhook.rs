@@ -55,21 +55,6 @@ pub fn unix_timestamp_is_fresh(timestamp: &str, max_skew: Duration) -> bool {
     (now.as_secs() as i64).abs_diff(ts) <= max_skew.as_secs()
 }
 
-/// Parse a Unix timestamp in milliseconds and verify that it is within
-/// `max_skew` of the local clock. Malformed timestamps and clock errors fail
-/// closed.
-pub fn unix_timestamp_millis_is_fresh(timestamp: &str, max_skew: Duration) -> bool {
-    let Ok(ts) = timestamp.trim().parse::<i64>() else {
-        return false;
-    };
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return false;
-    };
-    let now_ms = now.as_millis().min(i64::MAX as u128) as i64;
-    let max_skew_ms = max_skew.as_millis().min(i64::MAX as u128) as u64;
-    now_ms.abs_diff(ts) <= max_skew_ms
-}
-
 // Signed event time is the original occurrence, including on redelivery.
 // Keep a bounded retry horizon, with room for future skew and second rounding.
 const SIGNED_EVENT_AGE_SECS: u64 = 7 * 24 * 60 * 60;

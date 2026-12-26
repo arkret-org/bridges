@@ -138,15 +138,6 @@ pub fn external_id(value: Option<String>) -> Option<String> {
     value.filter(|id| !id.is_empty())
 }
 
-/// Trim an optional platform string field to an owned value, treating an empty
-/// result as absent. Shared by adapters whose payloads carry the same value
-/// under several alternative fields.
-pub fn non_empty_owned(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
 /// Strand §4.3 and v1 `message_create_payload.track_name` allow only discussion.
 /// Profile and primary-track choices cannot override the Message schema.
 pub(crate) const PORTAL_STRAND_TRACK: &str = "discussion";
