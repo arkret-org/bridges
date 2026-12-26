@@ -110,8 +110,7 @@ fn validate_publication(
     request.validate_shape().map_err(invalid)?;
     let p = payload(record)?;
     if request.actor_id != record.plan.actor_id.clone()
-        || request.device_id.as_ref() != Some(&p.device_id)
-        || request.agent_verification_method.is_some()
+        || request.endpoint.device_id() != Some(&p.device_id)
         || request.agent_key_authorize_event_id.is_some()
         || !request.endpoint_auth_bundles.is_empty()
         || batch.records.len() != request.keypackages.len()
@@ -467,8 +466,8 @@ pub(super) fn mark_welcome_package(
                 || package.actor_id != claim.actor_id
                 || !matches!(&package.endpoint, MlsEndpointIdentity::RealmDevice { realm_actor_id, device_id }
                     if claim.actor_id.as_realm_actor_id() == Some(realm_actor_id)
-                        && claim.device_id.as_ref() == Some(device_id)
-                        && claim.agent_verification_method.is_none())
+                        && claim.endpoint.device_id() == Some(device_id)
+                        && claim.endpoint.agent_verification_method().is_none())
             {
                 return Err(invalid(
                     "Welcome claim differs from original published KeyPackage",

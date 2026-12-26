@@ -7,7 +7,7 @@ use arkret::{
     DeviceMessagesGetResponseBody, KeyPackageClaimRecord, KeyPackagesClaimQueryRequestBody,
     KeyPackagesConsumeResponseBody, MlsEndpointIdentity, MlsGroupStateRecord,
     MlsMemberRosterAuthorityReadRequestBody, MlsWelcomeDelivery, RecipientDelivery,
-    RecipientMlsDurableReceipt, RecipientMlsDurableSigner,
+    RecipientMlsDurableReceipt,
 };
 
 use super::*;
@@ -639,11 +639,13 @@ impl ManagedDeviceRuntime {
         let consume = garth::mls::signed_welcome_consume(
             delivery,
             &outcome,
-            RecipientMlsDurableSigner::RealmDevice {
-                recipient_actor_id: device.actor_id.clone(),
-                recipient_device_id: device.device_id.clone(),
-                device_verification_method: method.clone(),
-            },
+            (
+                device.actor_id.clone(),
+                arkret_wire::EndpointId::Device {
+                    device_id: device.device_id.clone(),
+                },
+                method.clone(),
+            ),
             &outcome.claim_receipt.destination_id,
             group.epoch(),
             arkret::canonical::normalize_timestamp_canonical(arkret_canonical::Timestamp::now()),
@@ -912,16 +914,13 @@ impl ManagedDeviceRuntime {
                 "consume original is outside its frozen claim or current lease",
             ));
         }
-        let RecipientMlsDurableSigner::RealmDevice {
-            recipient_actor_id,
-            recipient_device_id,
-            device_verification_method,
-        } = &request.recipient
-        else {
-            return Err(invalid("managed consume requires a Realm Device"));
-        };
-        if recipient_actor_id != &device.actor_id
-            || recipient_device_id != &device.device_id
+        let device_verification_method = &request.signature.kid;
+        if request.recipient_actor_id != device.actor_id
+            || request.recipient_endpoint
+                != (arkret_wire::EndpointId::Device {
+                    device_id: device.device_id.clone(),
+                })
+            || request.authorization_event_id != device.authorization_event_id
             || device_verification_method.as_str() != device.signer().verification_method()
             || request.effective_scope != device.effective_scope
             || request.welcome_ref.as_str() != id
