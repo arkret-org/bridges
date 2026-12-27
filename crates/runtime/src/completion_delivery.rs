@@ -442,7 +442,6 @@ mod tests {
         };
         let outcome = AppletTransactionResponseBody::Accepted {
             committed_event_refs: Vec::new(),
-            rejections: Vec::new(),
             retry_after_ms: None,
         };
         arkret::TransactionIdempotencyStore::record(

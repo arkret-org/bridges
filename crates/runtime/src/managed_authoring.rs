@@ -485,7 +485,6 @@ fn delivery_receipt_conflicts(
 fn completion_outcome() -> arkret::AppletTransactionResponseBody {
     arkret::AppletTransactionResponseBody::Accepted {
         committed_event_refs: Vec::new(),
-        rejections: Vec::new(),
         retry_after_ms: None,
     }
 }

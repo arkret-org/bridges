@@ -243,7 +243,6 @@ async fn standing_ghost_grant_carries_the_frozen_service_event_in_a_transaction(
     };
     let outcome = AppletTransactionResponseBody::Accepted {
         committed_event_refs: vec![reference.clone()],
-        rejections: vec![],
         retry_after_ms: None,
     };
     let scope = scope_key(&realm, &signed.actor_id).unwrap();

@@ -627,7 +627,6 @@ async fn applet_transactions(req: &mut Request, depot: &mut Depot, res: &mut Res
     let outcome = verified_completion.retained_outcome().cloned().unwrap_or(
         arkret_models_applet::AppletTransactionResponseBody::Accepted {
             committed_event_refs: Vec::new(),
-            rejections: Vec::new(),
             retry_after_ms: None,
         },
     );
