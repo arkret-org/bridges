@@ -161,7 +161,7 @@ impl ManagedContentPayload for StrandCreatePayload {
         GhostPublicationSubject::Unsupported
     }
     fn bind_created_at(mut self, at: arkret_canonical::Timestamp) -> Self {
-        self.object.created_at = at;
+        self.object.created_at = Some(at);
         self
     }
 }
