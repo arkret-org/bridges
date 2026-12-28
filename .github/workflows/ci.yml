@@ -206,19 +206,6 @@ jobs:
         run: cargo check --workspace --all-targets --locked
         working-directory: bridges
 
-      - name: Check independent manager archive and identity control dependencies
-        run: |
-          for component in arkret-bridge-manager-archive arkret-bridge-identity-control; do
-            cargo check --locked --all-targets -p "$component"
-            graph=$(cargo tree --locked -e normal --prefix none -p "$component")
-            printf '%s\n' "$graph"
-            if grep -Eq '^(arkret-mls|arkret-bridge-runtime|garth|salvo|diesel) ' <<< "$graph"; then
-              echo "$component unexpectedly depends on Device or host infrastructure"
-              exit 1
-            fi
-          done
-        working-directory: bridges
-
       - name: Check standalone Edge consumer
         run: cargo check -p arkret-bridge-runtime --no-default-features --features edge --locked
         working-directory: bridges

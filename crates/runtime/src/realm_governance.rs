@@ -8,7 +8,6 @@ use arkret_models_applet::{RealmActorMaterialRequestBody, RealmActorMaterialResp
 
 use crate::{ArkretEdge, BridgeError, Result};
 
-mod historical_keys;
 pub(crate) fn invalid(error: impl std::fmt::Display) -> BridgeError {
     BridgeError::App(error.to_string())
 }

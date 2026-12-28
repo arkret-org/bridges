@@ -504,47 +504,19 @@ fn hmac_sha256_known_vector() {
 }
 
 #[test]
-fn timestamped_hmac_sha256_binds_timestamp_and_body() {
-    let body = br#"{"hello":"world"}"#;
-    let signature = "d3d89618b58441bc1f9fbbcaae8435ebd7a6eebbf9fb96c3b87302a69f0d6ed9";
-    assert!(verify_timestamped_hmac_sha256(
-        b"secret",
-        "1700000000",
-        body,
-        signature,
-        SigEncoding::Hex
-    ));
-    assert!(!verify_timestamped_hmac_sha256(
-        b"secret",
-        "1700000001",
-        body,
-        signature,
-        SigEncoding::Hex
-    ));
-    assert!(!verify_timestamped_hmac_sha256(
-        b"secret",
-        "1700000000",
-        br#"{"hello":"tampered"}"#,
-        signature,
-        SigEncoding::Hex
-    ));
-}
-
-#[test]
 fn meta_x_hub_signature_requires_prefix_and_match() {
     let secret = b"app-secret";
     let body = br#"{"object":"page"}"#;
-    // Compute the reference signature via the same primitive.
-    let mut mac = HmacSha256::new_from_slice(secret).unwrap();
-    mac.update(body);
-    let signature = hex::encode(mac.finalize().into_bytes());
-    assert!(verify_meta_x_hub_signature_256(
+    let signature = "ae958d6f00b134dd32b95a9a76bedaaeb068c0949769358355023f7d1a0c580b";
+    let header = format!("sha256={signature}");
+    assert!(verify_meta_x_hub_signature_256(secret, body, &header));
+    assert!(!verify_meta_x_hub_signature_256(
         secret,
-        body,
-        &format!("sha256={signature}")
+        br#"{"object":"Page"}"#,
+        &header
     ));
     // Missing prefix is rejected.
-    assert!(!verify_meta_x_hub_signature_256(secret, body, &signature));
+    assert!(!verify_meta_x_hub_signature_256(secret, body, signature));
     // Wrong digest is rejected.
     assert!(!verify_meta_x_hub_signature_256(secret, body, "sha256=00"));
 }
