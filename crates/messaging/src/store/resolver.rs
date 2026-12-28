@@ -192,7 +192,8 @@ mod tests {
 
     #[test]
     fn portal_realm_returns_only_unique_coordinates() {
-        let store = Arc::new(super::super::tests::sqlite_store("portal-resolution").unwrap());
+        let (_database, store) = super::super::tests::test_store("portal-resolution");
+        let store = Arc::new(store);
         let realm = arkret::RealmId::from_event_id(&arkret::EventId::from_digest(
             arkret::DigestSuite::Sha256,
             [33; 32],

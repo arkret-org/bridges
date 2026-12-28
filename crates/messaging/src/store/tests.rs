@@ -5,23 +5,77 @@ use arkret_bridge_runtime::DatabaseConfig;
 
 use super::*;
 
-pub(super) fn sqlite_store(name: &str) -> Result<MessageStore> {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
+#[cfg(feature = "sqlite")]
+pub(super) struct TestDatabase(std::path::PathBuf);
+
+#[cfg(feature = "sqlite")]
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn isolated_database(name: &str) -> (TestDatabase, String) {
+    let path = std::env::temp_dir().join(format!(
         "arkret-bridge-messaging-{name}-{}-{}.sqlite",
         std::process::id(),
         arkret_canonical::Timestamp::now().as_nanosecond()
     ));
-    let db = DatabaseManager::connect(&DatabaseConfig {
-        url: format!("sqlite://{}", path.display()),
-        pool_size: 1,
-    })?;
-    MessageStore::new(Arc::new(db), "teams".into(), "tenant".into())
+    let url = format!("sqlite://{}", path.display());
+    (TestDatabase(path), url)
+}
+
+#[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+pub(super) struct TestDatabase {
+    admin: diesel::PgConnection,
+    schema: String,
+}
+
+#[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        use diesel::connection::SimpleConnection;
+        let _ = self
+            .admin
+            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema));
+    }
+}
+
+#[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+fn isolated_database(_name: &str) -> (TestDatabase, String) {
+    use diesel::connection::SimpleConnection;
+
+    let raw = std::env::var("BRIDGES_TEST_DATABASE_URL").expect("isolated test database required");
+    let mut admin = diesel::PgConnection::establish(&raw).unwrap();
+    // Migrations and pooled queries use separate connections. Both must
+    // select the same private schema, including tests that update every row.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let schema = format!(
+        "messaging_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .unwrap();
+    let mut url = url::Url::parse(&raw).unwrap();
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={schema}"));
+    (TestDatabase { admin, schema }, url.into())
+}
+
+pub(super) fn test_store(name: &str) -> (TestDatabase, MessageStore) {
+    let (database, url) = isolated_database(name);
+    let db = DatabaseManager::connect(&DatabaseConfig { url, pool_size: 1 }).unwrap();
+    let store = MessageStore::new(Arc::new(db), "teams".into(), "tenant".into()).unwrap();
+    (database, store)
 }
 
 #[test]
 fn confirmed_retry_and_receipt_survive_reopen() {
-    let store = sqlite_store("delivery").unwrap();
+    let (_database, store) = test_store("delivery");
     let channel = MessageChannel::new("teams".into(), "tenant".into(), "channel").unwrap();
     store.db.block_on(async {
         let claim = || store.claim_outbound(&channel, "event", "realm", "sender", None);
@@ -49,7 +103,7 @@ fn confirmed_retry_and_receipt_survive_reopen() {
 
 #[test]
 fn app_message_for_event_preserves_channel_and_message_id() {
-    let store = sqlite_store("message-target").unwrap();
+    let (_database, store) = test_store("message-target");
     let channel = MessageChannel::new("discord".into(), "workspace".into(), "123456").unwrap();
     let other = MessageChannel::new("discord".into(), "other".into(), "123456").unwrap();
     let event = "ak:event:AcuTkvesoi9I-a82lRObr46_TuorpNOfeSLt8XCCajYY";
@@ -94,7 +148,7 @@ fn app_message_for_event_preserves_channel_and_message_id() {
 
 #[test]
 fn separate_channels_share_a_realm_and_route_by_strand() {
-    let store = sqlite_store("multiple-portals").unwrap();
+    let (_database, store) = test_store("multiple-portals");
     let (_, realm, ..) = identity(9);
     for (channel, strand) in [("a", "one"), ("b", "two")] {
         store
@@ -124,7 +178,7 @@ fn separate_channels_share_a_realm_and_route_by_strand() {
 
 #[test]
 fn ghost_provision_preparation_preserves_first_signed_bytes() {
-    let store = sqlite_store("ghost-provision").unwrap();
+    let (_database, store) = test_store("ghost-provision");
     assert_eq!(store.prepared_ghost_provision("tuple-1").unwrap(), None);
     assert_eq!(
         store
@@ -174,7 +228,7 @@ fn identity(seed: u8) -> (AppletId, RealmId, GhostActorId, CommittedEventRef) {
 
 #[test]
 fn ghost_mapping_is_realm_scoped_and_can_be_restored_from_lookup() {
-    let store = sqlite_store("ghost-realm-isolation").unwrap();
+    let (_database, store) = test_store("ghost-realm-isolation");
     for seed in [1, 2] {
         let (_, realm, actor, creation) = identity(seed);
         let known = (seed == 1).then_some(&creation);
@@ -198,7 +252,7 @@ fn ghost_mapping_is_realm_scoped_and_can_be_restored_from_lookup() {
 
 #[test]
 fn persisted_creation_cannot_change_realms() {
-    let store = sqlite_store("ghost-invalid-creation").unwrap();
+    let (_database, store) = test_store("ghost-invalid-creation");
     let (_, realm, actor, creation) = identity(1);
     store
         .upsert_user(&realm, "p", "t", "user", &actor, Some(&creation), None)
@@ -224,7 +278,8 @@ fn persisted_creation_cannot_change_realms() {
 
 #[test]
 fn album_replay_preserves_order_and_each_reply_target() {
-    let db = sqlite_store("album").unwrap().db;
+    let (_database, initial) = test_store("album");
+    let db = initial.db;
     let store = MessageStore::new(db, "telegram".into(), "tenant".into()).unwrap();
     let channel = MessageChannel::new("telegram".into(), "tenant".into(), "123").unwrap();
     let (_, realm, ..) = identity(9);

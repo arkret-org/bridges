@@ -761,7 +761,7 @@ impl MessageStore {
     }
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
 mod tests;
 
 mod resolver;
