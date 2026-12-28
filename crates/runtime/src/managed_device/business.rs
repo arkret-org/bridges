@@ -388,7 +388,7 @@ impl ManagedDeviceRuntime {
                         action,
                         binding,
                     )
-                    && !grant.actions.iter().any(|a| a == "ak.realm.ghost.resolve")
+                    && !grant.actions.iter().any(|a| a == arkret_wire::CapabilityActionId::REALM_GHOST_RESOLVE)
                     && parent_scope_candidate(grant, &device.effective_scope)
                     && grant.actions.iter().any(|item| item == action)
                     && grant.constraints.iter().any(|c| {

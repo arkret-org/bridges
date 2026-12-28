@@ -113,7 +113,7 @@ impl ManagedDeviceRuntime {
         let service = ActorId::service(self.edge.service_actor_id().clone());
         let children = recipient.current_grants().await?;
         let parents = self.edge.installation_grants(scope).await?;
-        let action = "ak.message.create";
+        let action = arkret_wire::CapabilityActionId::MESSAGE_CREATE;
         let authority = |grant: &CapabilityGrant, who: &ActorId| {
             let mut found = grant
                 .constraints

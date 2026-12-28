@@ -341,7 +341,7 @@ impl ArkretEdge {
             CapabilityGrant, CapabilitySubject, GrantConstraintEffect, GrantConstraintKind,
             GrantConstraintSubkind,
         };
-        const ACTION: &str = "ak.applet.bridge_error";
+        const ACTION: &str = arkret_wire::CapabilityActionId::APPLET_BRIDGE_ERROR;
         let actor = ActorId::service(self.service_actor_id.clone());
         let scope = ScopeRef::realm(realm.clone());
         let grants = crate::managed_device::installation_grants(self, &scope)
