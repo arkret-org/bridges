@@ -665,6 +665,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
+ "zeroize",
 ]
 
 [[package]]
@@ -702,7 +703,6 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
- "subtle",
  "thiserror 2.0.21",
 ]
 
@@ -796,11 +796,9 @@ version = "0.3.0"
 dependencies = [
  "arkret-canonical",
  "arkret-wire",
- "curve25519-dalek",
  "hex",
  "hkdf",
  "jiff",
- "regex",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -894,7 +892,6 @@ name = "arkret-schema"
 version = "0.3.0"
 dependencies = [
  "arkret-canonical",
- "arkret-identifiers",
  "arkret-wire",
  "serde",
  "serde_json",
@@ -933,7 +930,6 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "jiff",
- "p256",
  "rand_core 0.10.1",
  "serde",
  "serde_json",
@@ -984,7 +980,6 @@ dependencies = [
  "idna",
  "jiff",
  "precis-profiles",
- "regex",
  "serde",
  "serde_json",
  "sha2 0.11.1",
