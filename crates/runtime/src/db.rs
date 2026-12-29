@@ -66,7 +66,27 @@ impl DatabaseManager {
             })
             .as_ref()
             .map_err(|error| BridgeError::Database(error.to_string()))?;
-        let url = normalize_url(&cfg.url);
+        #[cfg(feature = "sqlite")]
+        let url = {
+            if cfg.url.contains("://") && !cfg.url.starts_with("sqlite://") {
+                return Err(BridgeError::Config(
+                    "expected a SQLite database path or sqlite:// URL".into(),
+                ));
+            }
+            tracing::info!("database backend: SQLite");
+            cfg.url
+                .strip_prefix("sqlite://")
+                .unwrap_or(&cfg.url)
+                .to_owned()
+        };
+        #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+        let url = {
+            if !cfg.url.starts_with("postgres://") && !cfg.url.starts_with("postgresql://") {
+                return Err(BridgeError::Config("expected a PostgreSQL URL".into()));
+            }
+            tracing::info!("database backend: PostgreSQL");
+            cfg.url.clone()
+        };
         let manager = AsyncDieselConnectionManager::<AsyncDbConnection>::new(url.clone());
         let budget = Duration::from_secs(5);
         let pool = Pool::builder(manager)
@@ -106,7 +126,13 @@ impl DatabaseManager {
     where
         F::Output: Send,
     {
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if crate::blocking::in_blocking_task() {
+            self.runtime.block_on(future)
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                return tokio::task::block_in_place(|| self.runtime.block_on(future));
+            }
+            // Only synchronous hosts nested in a current-thread executor need isolation.
             std::thread::scope(|scope| {
                 scope
                     .spawn(|| self.runtime.block_on(future))
@@ -138,6 +164,7 @@ impl DatabaseManager {
         }
         #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
         {
+            // libpq supports TCP options the async driver may reject on Windows.
             let url = bounded_postgres_url(&self.database_url)?;
             self.block_on(async {
                 tokio::task::spawn_blocking(move || {
@@ -155,36 +182,34 @@ impl DatabaseManager {
         }
     }
 
-    pub fn cleanup_expired_runtime_rows(&self) -> Result<usize> {
-        self.block_on(async {
-            let mut db = self.queries();
-            let now = now_ts();
-            db.transaction(async |conn| {
-                let mut deleted = diesel::delete(
-                    schema::webhook_replay_guard::table
-                        .filter(schema::webhook_replay_guard::expires_at.le(now)),
-                )
-                .execute(conn)
-                .await?;
-                deleted += diesel::delete(
-                    schema::token_cache::table
-                        .filter(schema::token_cache::expires_at.le(now))
-                        .filter(schema::token_cache::refresh_until.le(now))
-                        .filter(schema::token_cache::retry_at.le(now)),
-                )
-                .execute(conn)
-                .await?;
-                deleted += diesel::delete(
-                    schema::vendor_cooldowns::table
-                        .filter(schema::vendor_cooldowns::until_ms.le(now.saturating_mul(1000))),
-                )
-                .execute(conn)
-                .await?;
-                Ok::<_, horme::Error>(deleted)
-            })
-            .await
-            .map_err(Into::into)
+    pub async fn cleanup_expired_runtime_rows(&self) -> Result<usize> {
+        let mut db = self.queries();
+        let now = now_ts();
+        db.transaction(async |conn| {
+            let mut deleted = diesel::delete(
+                schema::webhook_replay_guard::table
+                    .filter(schema::webhook_replay_guard::expires_at.le(now)),
+            )
+            .execute(conn)
+            .await?;
+            deleted += diesel::delete(
+                schema::token_cache::table
+                    .filter(schema::token_cache::expires_at.le(now))
+                    .filter(schema::token_cache::refresh_until.le(now))
+                    .filter(schema::token_cache::retry_at.le(now)),
+            )
+            .execute(conn)
+            .await?;
+            deleted += diesel::delete(
+                schema::vendor_cooldowns::table
+                    .filter(schema::vendor_cooldowns::until_ms.le(now.saturating_mul(1000))),
+            )
+            .execute(conn)
+            .await?;
+            Ok::<_, horme::Error>(deleted)
         })
+        .await
+        .map_err(Into::into)
     }
 }
 
@@ -227,8 +252,6 @@ mod wait_bound_tests {
     }
 }
 
-/// Normalize `sqlite://path` into the plain path diesel sqlite accepts; other
-/// URLs are returned unchanged.
 #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
 fn bounded_postgres_url(raw: &str) -> Result<String> {
     let mut url = url::Url::parse(raw)
@@ -258,14 +281,6 @@ fn bounded_postgres_url(raw: &str) -> Result<String> {
         ("tcp_user_timeout", "5000"),
     ]);
     Ok(url.into())
-}
-
-fn normalize_url(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("sqlite://") {
-        rest.to_owned()
-    } else {
-        url.to_owned()
-    }
 }
 
 mod schema {
@@ -384,6 +399,30 @@ mod vendor;
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_refuses_foreign_urls_before_opening_a_file() {
+        let cfg = DatabaseConfig {
+            url: "postgres://user:password@host/db".into(),
+            pool_size: 1,
+        };
+        assert!(matches!(
+            DatabaseManager::connect(&cfg),
+            Err(BridgeError::Config(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn synchronous_contract_uses_the_blocking_pool_thread() {
+        let db = memory_db();
+        crate::run_blocking(move || {
+            let owner = std::thread::current().id();
+            assert_eq!(owner, db.block_on(async { std::thread::current().id() }));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn query_handles_release_a_single_connection_and_transaction_rolls_back() {

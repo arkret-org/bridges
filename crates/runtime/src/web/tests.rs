@@ -124,6 +124,7 @@ const INVALIDATE_URL: &str = "http://127.0.0.1/admin/did-bindings/invalidate";
 
 fn admin_service(authority: Arc<DidAuthority>) -> salvo::Service {
     salvo::Service::new(Router::new().push(admin_did_bindings_router(AdminWebState {
+        token: Arc::new(zeroize::Zeroizing::new("test-operator".to_owned())),
         did_authority: authority,
     })))
 }
@@ -141,8 +142,23 @@ async fn the_admin_endpoint_invalidates_the_accepted_binding() {
         "precondition: the seeded binding answers lookups"
     );
     let service = admin_service(authority.clone());
+    for value in ["", "Bearer wrong"] {
+        let response = TestClient::post(INVALIDATE_URL)
+            .add_header("authorization", value, true)
+            .json(&json!({"did":server_did().to_string()}))
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::UNAUTHORIZED));
+        assert!(
+            authority
+                .bindings()
+                .source_service(&server_did(), &server_verification_method(), now)
+                .is_ok()
+        );
+    }
 
     let mut response = TestClient::post(INVALIDATE_URL)
+        .add_header("authorization", "Bearer test-operator", true)
         .json(&json!({ "did": server_did().to_string() }))
         .send(&service)
         .await;
@@ -168,6 +184,7 @@ async fn a_matching_trust_domain_guard_still_sweeps() {
     let service = admin_service(authority.clone());
 
     let mut response = TestClient::post(INVALIDATE_URL)
+        .add_header("authorization", "Bearer test-operator", true)
         .json(&json!({
             "did": server_did().to_string(),
             "trust_domain": trust_domain().as_str(),
@@ -187,6 +204,7 @@ async fn a_foreign_trust_domain_is_refused_and_the_binding_survives() {
     let service = admin_service(authority.clone());
 
     let response = TestClient::post(INVALIDATE_URL)
+        .add_header("authorization", "Bearer test-operator", true)
         .json(&json!({
             "did": server_did().to_string(),
             "trust_domain": "ak:trust_domain:other.example",
@@ -211,6 +229,7 @@ async fn an_invalid_did_is_rejected_without_touching_the_store() {
     let service = admin_service(authority.clone());
 
     let response = TestClient::post(INVALIDATE_URL)
+        .add_header("authorization", "Bearer test-operator", true)
         .json(&json!({ "did": "not-a-did" }))
         .send(&service)
         .await;
@@ -229,6 +248,7 @@ async fn sweeping_a_did_with_no_acceptance_is_an_idempotent_success() {
     let service = admin_service(authority);
 
     let mut response = TestClient::post(INVALIDATE_URL)
+        .add_header("authorization", "Bearer test-operator", true)
         .json(&json!({ "did": actor_did().to_string() }))
         .send(&service)
         .await;

@@ -1,5 +1,7 @@
 # arkret-bridge-feishu
 
+平台回调路径为 `/webhooks/feishu`。将平台回调订阅到已授权企业，频道以 `chat_id` 映射。
+
 开启 `bridge.forward_ghost_mentions` 并具备查询权限后，可转换同实例、同 Realm 的有效 Ghost 提及。仅接收与签名回调租户一致的 `mentions[].id.open_id`。出站转义正文与署名中的尖括号，再为已授权的 Open ID 生成 `<at>`。出站提醒须有网关与上级授权覆盖原频道和 Strand。编辑不重新提醒。
 
 Rust 实现的 **arkret ⇄ 飞书(Feishu / Lark)** 桥接。基于共享核心
@@ -45,12 +47,5 @@ cargo run -p arkret-bridge-feishu -- --config config.yaml
   (1) 验签;(2) 时间戳新鲜度(±300s);(3) 解密 `{"encrypt":...}` 信封并核对 Token;(4) 重放窗口去重。
   明文回调无逐次来源签名,违反 bridge 合约,故 `encrypt_key` 留空时 webhook 路由**不挂载**(fail closed)。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。
-
-## 待完善(TODO)
-
-- 入站事件订阅 webhook 已接入(`webhook_router`,含每条投递强制 `X-Lark-Signature` 验签、
-  时间戳新鲜度、重放窗口、challenge 校验与事件分发)。
-- `tenant_access_token` 经 `TokenCache` 缓存,按 `expire` 提前 60s 刷新(不再每次现取)。
-- 出站 `receive_id_type` 默认 `chat_id`,实际可能为 `open_id`/`user_id`,需按频道键格式确定。
 
 契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

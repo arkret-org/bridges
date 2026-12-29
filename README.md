@@ -23,6 +23,14 @@ cargo run --locked -p arkret-bridge-discord -- --config config.yaml
 
 Expose only the required vendor callbacks. Keep operator endpoints private. Public Applet discovery is available through `describe`. Protected operations require authenticated requests.
 
+Chat bridges do not execute Bot commands by default. Hosts that manage a command catalog and durable activation state can opt into `arkret-bridge-runtime/bot-commands` for matching and deduplication.
+
 ## Deployment
 
 See [platform configuration](README.zh.md#结构), [container images](docs/container-images.md) and [release instructions](RELEASING.md). Before upgrading, drain pending deliveries and frozen uploads. Provision the current schema and preserve verified tenant and message mappings. Editing the bootstrap SQL does not migrate an existing database.
+
+## Listener configuration
+
+Station and discovery routes use `bridge.admin_bind` and `bridge.admin_port`. Move health and metrics probes to loopback on `bridge.ops_port` (default `bridge.port + 2000`). Only a configured `BRIDGES_ADMIN_TOKEN` enables DID invalidation. Supply at least 32 random printable non-space ASCII characters and send the token as an Authorization Bearer credential. Keep this listener private.
+
+For platform callbacks behind a reverse proxy, list the trusted proxy CIDRs in `bridge.webhook_rate_limit.trusted_proxies`. Ensure the edge proxy appends the actual peer or overwrites incoming forwarding headers. The limiter walks the chain from the right. See the [deployment guide](README.zh.md) for platform-specific settings.

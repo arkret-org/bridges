@@ -26,6 +26,7 @@ struct AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> WeChat bridge",
+    "webhooks/wechat",
     |app: AppConfig, ctx| {
         let cache = ctx.token_cache(&format!("wechat:{}:{:?}", app.credential_id, app.agent_id));
         WechatApp::new(

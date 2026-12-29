@@ -47,6 +47,13 @@ pub struct FeishuApp {
     token_cache: TokenCache,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(
+    FeishuApp,
+    app_secret,
+    verification_token,
+    encrypt_key
+);
+
 impl FeishuApp {
     pub fn new(
         app_id: impl Into<String>,
@@ -384,6 +391,13 @@ struct FeishuWebhookState {
     replay: Arc<webhook::ReplayWindow>,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(
+    FeishuWebhookState,
+    verification_token,
+    encrypt_key,
+    encrypt_aes_key
+);
+
 /// Decrypt a Feishu Encrypt Key payload. The `encrypt` field is base64; the
 /// decoded bytes are `IV(16) || AES-256-CBC ciphertext` under
 /// `key = SHA256(encrypt_key)`. Returns the decrypted plaintext JSON string, or
@@ -499,118 +513,177 @@ async fn feishu_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
         webhook::ok_json(res, json!({"challenge":challenge}));
         return;
     }
-    let Some(event) = body.get("event") else {
-        webhook::bad_request(res, "Missing Feishu event");
-        return;
-    };
-    if let Some(kind @ ("im.message.reaction.created_v1" | "im.message.reaction.deleted_v1")) =
-        webhook::str_at(&body, "/header/event_type")
-    {
-        let Some(reaction) = feishu_reaction(event, kind == "im.message.reaction.created_v1")
-        else {
-            webhook::ok_json(res, json!({"ok":true}));
+    let identity = json!(["envelope", nonce, timestamp, signature]);
+    webhook::verified_delivery(&state.ctx, &state.replay, identity, res, async move |res| {
+        let Some(event) = body.get("event") else {
+            webhook::bad_request(res, "Missing Feishu event");
             return;
         };
-        let (Some(delivery), Some(target), Some(actor)) = (
-            webhook::non_empty_string_at(&body, "/header/event_id"),
-            webhook::non_empty_string_at(event, "/message_id"),
-            webhook::non_empty_string_at(event, "/user_id/open_id"),
-        ) else {
-            webhook::bad_request(res, "missing Feishu reaction identity");
-            return;
-        };
-        let channel = match state.ctx.channel_for_app_message(&target).await {
-            Ok(Some(channel)) => channel,
-            Ok(None) => {
-                // No uniquely mapped local destination. Never infer one from the actor.
+        if let Some(kind @ ("im.message.reaction.created_v1" | "im.message.reaction.deleted_v1")) =
+            webhook::str_at(&body, "/header/event_type")
+        {
+            let Some(reaction) = feishu_reaction(event, kind == "im.message.reaction.created_v1")
+            else {
                 webhook::ok_json(res, json!({"ok":true}));
                 return;
-            }
-            Err(_) => {
+            };
+            let (Some(delivery), Some(target), Some(actor)) = (
+                webhook::non_empty_string_at(&body, "/header/event_id"),
+                webhook::non_empty_string_at(event, "/message_id"),
+                webhook::non_empty_string_at(event, "/user_id/open_id"),
+            ) else {
+                webhook::bad_request(res, "missing Feishu reaction identity");
+                return;
+            };
+            let channel = match state.ctx.channel_for_app_message(&target).await {
+                Ok(Some(channel)) => channel,
+                Ok(None) => {
+                    // No uniquely mapped local destination. Never infer one from the actor.
+                    webhook::ok_json(res, json!({"ok":true}));
+                    return;
+                }
+                Err(_) => {
+                    webhook::submission_retry(res);
+                    return;
+                }
+            };
+            let change = InboundAppChange {
+                app_channel: channel,
+                app_user: actor,
+                app_message_id: target,
+                source_event_id: Some(delivery.clone()),
+                change: AppMessageChange::Reaction(reaction),
+            };
+            let outcome = webhook::submit_change_deduped(
+                &state.ctx,
+                "feishu",
+                &state.replay,
+                &delivery,
+                change,
+            )
+            .await;
+            webhook::respond_submit(res, outcome);
+            return;
+        }
+        if webhook::str_at(&body, "/header/event_type") != Some("im.message.receive_v1")
+            || webhook::str_at(event, "/sender/sender_type") != Some("user")
+        {
+            webhook::ok_json(res, json!({ "ok": true }));
+            return;
+        }
+        let (Some(channel), Some(user)) = (
+            webhook::non_empty_string_at(event, "/message/chat_id"),
+            webhook::non_empty_string_at(event, "/sender/sender_id/open_id"),
+        ) else {
+            webhook::bad_request(res, "Feishu chat ID and actor open_id required");
+            return;
+        };
+        let Some(message_id) = webhook::non_empty_string_at(event, "/message/message_id") else {
+            webhook::bad_request(res, "Feishu message_id missing");
+            return;
+        };
+        let message_type = webhook::str_at(event, "/message/message_type").unwrap_or_default();
+        if message_type != "text" {
+            if webhook::unsupported_media_deduped(
+                &state.ctx,
+                &state.replay,
+                "feishu",
+                channel,
+                user,
+                message_id,
+                message_type,
+            )
+            .await
+                == webhook::SubmitResponseBody::Retry
+            {
                 webhook::submission_retry(res);
                 return;
             }
-        };
-        let change = InboundAppChange {
-            app_channel: channel,
-            app_user: actor,
-            app_message_id: target,
-            source_event_id: Some(delivery.clone()),
-            change: AppMessageChange::Reaction(reaction),
-        };
-        let outcome =
-            webhook::submit_change_deduped(&state.ctx, "feishu", &state.replay, &delivery, change)
-                .await;
-        webhook::respond_submit(res, outcome);
-        return;
-    }
-    if webhook::str_at(&body, "/header/event_type") != Some("im.message.receive_v1")
-        || webhook::str_at(event, "/sender/sender_type") != Some("user")
-    {
-        webhook::ok_json(res, json!({ "ok": true }));
-        return;
-    }
-    let (Some(channel), Some(user)) = (
-        webhook::non_empty_string_at(event, "/message/chat_id"),
-        webhook::non_empty_string_at(event, "/sender/sender_id/open_id"),
-    ) else {
-        webhook::bad_request(res, "Feishu chat ID and actor open_id required");
-        return;
-    };
-    let Some(message_id) = webhook::non_empty_string_at(event, "/message/message_id") else {
-        webhook::bad_request(res, "Feishu message_id missing");
-        return;
-    };
-    let message_type = webhook::str_at(event, "/message/message_type").unwrap_or_default();
-    if message_type != "text" {
-        if webhook::unsupported_media_deduped(
-            &state.ctx,
-            &state.replay,
-            "feishu",
-            channel,
-            user,
-            message_id,
-            message_type,
-        )
-        .await
-            == webhook::SubmitResponseBody::Retry
-        {
-            webhook::submission_retry(res);
+            webhook::ok_json(res, json!({ "ok": true }));
             return;
         }
-        webhook::ok_json(res, json!({ "ok": true }));
-        return;
-    }
-    let content_raw = webhook::str_at(event, "/message/content").unwrap_or_default();
-    let text = webhook::body_text_from_json_string(content_raw, "text");
-    let outcome = webhook::submit_deduped(
-        state.ctx.clone(),
-        "feishu",
-        &state.replay,
-        InboundAppMessage {
-            mentioned_users: event["message"]["mentions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|mention| mention["tenant_key"] == body["header"]["tenant_key"])
-                .filter_map(|mention| mention["id"]["open_id"].as_str())
-                .filter(|id| feishu_user(id))
-                .map(str::to_owned)
-                .collect(),
-            reply_to_id: None,
-            app_channel: channel,
-            app_user: user,
-            app_message_id: message_id,
-            body: text,
-        },
-    )
+        let content_raw = webhook::str_at(event, "/message/content").unwrap_or_default();
+        let text = webhook::body_text_from_json_string(content_raw, "text");
+        let outcome = webhook::submit_deduped(
+            state.ctx.clone(),
+            "feishu",
+            &state.replay,
+            InboundAppMessage {
+                mentioned_users: event["message"]["mentions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|mention| mention["tenant_key"] == body["header"]["tenant_key"])
+                    .filter_map(|mention| mention["id"]["open_id"].as_str())
+                    .filter(|id| feishu_user(id))
+                    .map(str::to_owned)
+                    .collect(),
+                reply_to_id: None,
+                app_channel: channel,
+                app_user: user,
+                app_message_id: message_id,
+                body: text,
+            },
+        )
+        .await;
+        webhook::respond_submit(res, outcome);
+    })
     .await;
-    webhook::respond_submit(res, outcome);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn encrypted_route_checks_signed_bytes_tenant_freshness_and_replay() {
+        use arkret_bridge_messaging::test_support::{config, context};
+        use salvo::http::StatusCode;
+        use salvo::test::TestClient;
+
+        let mut cfg = config();
+        cfg.bridge.bridge_id = "feishu".into();
+        let ctx = context::<FeishuApp>(cfg).await;
+        let app = FeishuApp::new(
+            "app",
+            "secret",
+            "token",
+            Some("key".into()),
+            ctx.token_cache("feishu"),
+        );
+        let service = salvo::Service::new(Arc::new(app).webhook_router(ctx).unwrap().unwrap());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let tenant = "fixture-tenant";
+        for (time, who, tamper, expected) in [
+            ("1", tenant, false, StatusCode::UNAUTHORIZED),
+            (&now, "another", false, StatusCode::UNAUTHORIZED),
+            (&now, tenant, true, StatusCode::UNAUTHORIZED),
+            (&now, tenant, false, StatusCode::OK),
+            (&now, tenant, false, StatusCode::OK),
+        ] {
+            let event = json!({"schema":"2.0","header":{"app_id":"app","tenant_key":who,"token":"token","event_type":"ignored"},"event":{}});
+            let mut raw = json!({"encrypt":encrypt("key",&event.to_string())}).to_string();
+            let sig = hex_encode(&webhook::sha256_bytes(
+                format!("{time}noncekey{raw}").as_bytes(),
+            ));
+            if tamper {
+                raw.push(' ');
+            }
+            let response = TestClient::post("http://bridge.example/webhooks/feishu")
+                .add_header("x-lark-signature", sig, true)
+                .add_header("x-lark-request-nonce", "nonce", true)
+                .add_header("x-lark-request-timestamp", time, true)
+                .body(raw)
+                .send(&service)
+                .await;
+            assert_eq!(response.status_code, Some(expected));
+        }
+    }
 
     #[test]
     fn feishu_reactions_match_the_user_event_and_bot_resource_separately() {

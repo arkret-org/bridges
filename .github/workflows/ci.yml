@@ -32,7 +32,7 @@ jobs:
       matrix:
         include:
           - backend: sqlite
-            cargo-features: ''
+            cargo-features: --features arkret-bridge-runtime/bot-commands
           - backend: postgres
             cargo-features: --no-default-features --features postgres
     services:

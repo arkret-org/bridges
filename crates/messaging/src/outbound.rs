@@ -200,7 +200,7 @@ impl<M: MessageBridge> MessageAdapter<M> {
                                         .react_in_app(self.ctx.clone(), &channel, id, change)
                                         .await
                                 }
-                                Ok(None) => return Ok(()),
+                                Ok(None) => Ok(()),
                                 Err(error) => Err(error),
                             }
                         }

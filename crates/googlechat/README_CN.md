@@ -1,5 +1,7 @@
 # arkret-bridge-googlechat
 
+平台回调路径为 `/webhooks/googlechat`。`bridge.tenant_id` 标识桥接实例。先检查空间或话题映射，再回查消息。HTTP 地址模式的 `audience` 填写实际对外回调 URL，须包含路由路径。
+
 开启 `bridge.forward_ghost_mentions` 并具备查询权限后，可转换同实例、同 Realm 的有效 Ghost 提及。从 Google Chat API 回读的消息中提取 `USER_MENTION`，仅采用 `MENTION` 类型的人类用户编号。出站转义原文尖括号后附加已授权的 `<users/编号>`。出站提醒须有网关与上级授权覆盖原频道和 Strand。编辑不重新提醒。
 
 Rust 实现的 **arkret ⇄ Google Chat** 桥接。基于共享核心

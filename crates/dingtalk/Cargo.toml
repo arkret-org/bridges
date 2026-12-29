@@ -22,11 +22,14 @@ futures = { workspace = true }
 tracing = { workspace = true }
 tokio-tungstenite = { workspace = true, default-features=false, features=["connect","rustls-tls-webpki-roots"] }
 anyhow = { workspace = true }
-arkret-bridge-messaging = { workspace = true, default-features = false }
+arkret-bridge-messaging = { workspace = true, features = ["vendor-ws"], default-features = false }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+arkret-bridge-messaging = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

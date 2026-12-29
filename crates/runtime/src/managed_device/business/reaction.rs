@@ -85,6 +85,10 @@ fn exact_removal(message: &MessageId, source: ReactionCurrentEntry) -> ReactionR
 }
 
 impl ManagedDeviceRuntime {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keep the gateway, ghost, scope and delivery identity explicit"
+    )]
     pub async fn submit_ghost_reaction<E: Serialize>(
         &self,
         gateway: &ActorId,
@@ -140,6 +144,10 @@ impl ManagedDeviceRuntime {
     /// A single-valued platform reports a desired state. Freeze the old
     /// active source before either write. A retry of the second step reuses
     /// the first submission and cannot erase the newly installed value.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keep the gateway, ghost, scope and delivery identity explicit"
+    )]
     pub async fn submit_ghost_single_reaction<E: Serialize>(
         &self,
         gateway: &ActorId,
@@ -197,6 +205,10 @@ impl ManagedDeviceRuntime {
         Ok(removed)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keep the gateway, ghost, scope and delivery identity explicit"
+    )]
     async fn reaction_selection(
         &self,
         gateway: &ActorId,

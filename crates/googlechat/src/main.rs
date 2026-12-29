@@ -21,6 +21,7 @@ struct AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> Google Chat bridge",
+    "webhooks/googlechat",
     |app: AppConfig, ctx| {
         let policy = &app.inbound_jwt;
         let valid = match policy.issuer.as_str() {
@@ -32,7 +33,13 @@ arkret_bridge_messaging::declare_bridge!(
             }
             "https://accounts.google.com" | "accounts.google.com" => {
                 policy.jwks_url == "https://www.googleapis.com/oauth2/v3/certs"
-                    && policy.audience.starts_with("https://")
+                    && url::Url::parse(&policy.audience).is_ok_and(|uri| {
+                        uri.scheme() == "https"
+                            && uri.host().is_some()
+                            && uri.username().is_empty()
+                            && uri.password().is_none()
+                            && uri.fragment().is_none()
+                    })
             }
             _ => false,
         };

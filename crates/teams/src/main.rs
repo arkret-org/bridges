@@ -27,6 +27,7 @@ struct AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> Microsoft Teams bridge",
+    "api/messages",
     |app: AppConfig, ctx| {
         evidence::validate(&app)?;
         let graph_cache = ctx.token_cache(&format!(

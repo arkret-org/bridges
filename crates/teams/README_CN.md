@@ -1,5 +1,7 @@
 # arkret-bridge-teams
 
+平台回调路径为 `/api/messages`。`bridge.tenant_id` 标识桥接实例。须同时配置 `app.graph.tenant_id` 和 `app.graph.conversations`。仅回查已映射会话，按受信配置访问 Connector 和 Graph。
+
 Rust 实现的 **arkret ⇄ Microsoft Teams** 桥接。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧使用 **Bot Framework** REST API
 (`ctx.http` / reqwest)发送消息。
@@ -54,10 +56,5 @@ cargo run -p arkret-bridge-teams -- --config config.yaml
      重启/多副本下依然生效)。
 - **日志卫生是硬前提**:上述模型依赖 `Authorization` 头永不落日志、永不被中间层
   (TLS 终止代理、访问日志、APM)记录。反代与日志管道必须显式剥离/遮蔽该头。
-
-## 待完善(TODO)
-
-- `service_url` 实际值随会话由 Bot Framework 下发,出站前应以入站 Activity 携带的
-  serviceUrl 为准;当前实现要求显式配置。
 
 契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

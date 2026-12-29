@@ -93,6 +93,8 @@ Cargo workspace,所有 crate 位于 `crates/`(文件夹名去掉 `arkret-bridge-
 
 详见 [bridge-contract.md](docs/bridge-contract.md)(适配器编写契约)。
 
+聊天桥接默认不消费 Bot 指令。需要集成命令目录及持久激活记录的宿主可显式启用 `arkret-bridge-runtime/bot-commands`，该特性仅提供匹配和去重工具。
+
 ## 构建
 
 ```bash
@@ -102,7 +104,7 @@ cargo run -p arkret-bridge-discord -- --config config.yaml
 
 每个 crate 默认启用 `sqlite` feature。PostgreSQL 构建必须关闭默认 features，
 例如 `cargo check --workspace --all-targets --locked --no-default-features --features postgres`。
-仅追加 `--features postgres` 会同时保留 SQLite，不能验证 PostgreSQL 后端。
+仅追加 `--features postgres` 会同时保留 SQLite，编译时会拒绝这一组合。
 
 CI 的两组有效集合覆盖所有 provider binary、messaging 和 runtime：
 
@@ -115,8 +117,7 @@ Ubuntu 需要 `pkg-config`与 `libpq-dev`（PostgreSQL）；
 SQLite 由 runtime 的 `libsqlite3-sys/bundled` 编译。PostgreSQL 测试还需独立 UTF-8 数据库，
 通过 `BRIDGES_TEST_DATABASE_URL` 提供；CI 使用独立 PostgreSQL 18 service。
 MSRV 检查保留默认 SQLite 集合：`cargo check --workspace --all-targets --locked`。
-跨仓依赖证据继续使用 SDK 现有 compatibility manifest/runner；其 all-features 检查
-会保留 SQLite，不能替代这里的 PostgreSQL-only 集合。
+跨仓 SDK 兼容性检查也分别验证两种后端。
 配置文件使用 YAML。
 HTTP 宿主还必须配置 `arkret.service_resolution`：填写身份生成器导出的完整 SDK
 `AuthenticatedServiceResolution` 对象（YAML 中可直接嵌入 JSON），其中 `service_kind`
@@ -128,23 +129,15 @@ HTTP 宿主还必须配置 `arkret.service_resolution`：填写身份生成器�
 以及 Service DID 对应的 `did.json`、`did.jsonl` 和见证路径；这些路径由共享运行时发布。
 Service 轮换时保留历史验证材料，独立加密保管每个 Bot 的端点私钥。
 端点私钥不得写入 Service 的公开文档。
-所有桥都必须显式建立 app channel 到 Realm 的映射；没有 channel-realm mapping 的入站消息会直接失败,
-不再回退到默认 Realm。
+所有桥都必须显式建立外部频道到 Realm 的映射。未映射的消息不会转发到默认 Realm。Google Chat 和 Teams 对未映射的回调返回成功并跳过业务回查。
 推荐在配置文件的 `mappings` 段声明静态映射；各桥 `config.sample.yaml` 均包含注释样例,启动时会自动 upsert。
 
-三个信任面绑在**两个独立监听**上,默认即隔离,不再仅靠反代 path 规则:
+### 监听与访问控制
 
-- **公网 webhook 面**(`/webhooks/*`,Teams 另含 Bot Framework 的 `/api/messages`):
-  绑 `webhook_bind:port`,默认 `webhook_bind=0.0.0.0`,必须可被对应平台回调可达。
-- **内网 admin/edge 面**(受信协议面 `/_arkret/edge/applets/*`、运维面 `/health`、
-  `/metrics` 与 operator 命令面 `/admin/*`):绑 `admin_bind:admin_port`,默认
-  `admin_bind=127.0.0.1`(仅回环),`admin_port` 省略时回落到 `port + 1000`。即使不配
-  反向代理,协议面与运维面也默认不对公网开放。
-
-公开的 describe 不要求站点签名。受保护的请求配置 `trusted_server_did` 与 `trusted_verification_methods` 后会
-校验 HTTP Message Signature、source/destination DID 与 event proof;生产仍建议在反代/网络层
-进一步限制为仅可信 Arkret server 访问,并对 `/metrics` 做内网或认证访问控制。若需把 admin/edge
-面也对外(如 arkret server 在另一网段),显式设置 `admin_bind` 即可,但应自行收敛网络层暴露面。
+- 平台回调使用 `bridge.webhook_bind` 和 `bridge.port`。长连接适配器不启用回调监听。iMessage 只允许回环地址。
+- Station 协议及 Service 身份材料使用 `bridge.admin_bind` 和 `bridge.admin_port`，默认地址为 `127.0.0.1`，默认端口为 `port + 1000`。公开的 describe 无需站点签名。受保护请求仍须校验签名和来源。
+- 运维接口始终绑定 `127.0.0.1`，使用 `bridge.ops_port`，默认端口为 `port + 2000`。请把健康检查及指标采集迁移到此端口的 `/health` 和 `/metrics`。容器中应从同一网络命名空间访问。
+- 需要在线撤销绑定时，在启动前通过机密管理系统设置 `BRIDGES_ADMIN_TOKEN`，使用至少 32 个可打印、无空格的随机 ASCII 字符。未设置时不挂载撤销路由。不要将运维端口暴露给平台或站点。
 
 签名校验使用 `arkret.applet_base_url` 中的公开 HTTPS 协议、主机、端口和路径前缀。
 例如该值为 `https://shared.example/services/bridge/` 时，反向代理须保留公开 Host，
@@ -164,12 +157,14 @@ arkret:
 **DID binding 失效(operator 命令面)**:spec `identity/did-usage-and-verification.md`
 §5.6 要求 rotation / deactivation / witness fork / explicit revocation **必须**使受影响的
 DID binding 失效。bridge 不持有 resolver、也收不到上游 rotation 通知,因此**该义务的运行时
-触发责任在 operator**:得知受信 server DID 发生上述事件后,operator 必须在 admin 面调用失效
+触发责任在 operator**:得知受信 server DID 发生上述事件后,operator 必须在运维面调用失效
 端点(随后按新 key 更新 `arkret.trusted_verification_methods` 并重启;失效后、重新播种前的
 入站推送会 fail-closed 被拒——这正是 revocation 期望的行为):
 
 ```bash
-curl -sS -X POST http://127.0.0.1:<admin_port>/admin/did-bindings/invalidate \
+# 将 BRIDGES_OPS_PORT 设置为实际运维端口。
+curl -sS -X POST "http://127.0.0.1:$BRIDGES_OPS_PORT/admin/did-bindings/invalidate" \
+  -H "Authorization: Bearer $BRIDGES_ADMIN_TOKEN" \
   -H 'content-type: application/json' \
   -d '{"did": "did:webvh:...:server.example"}'
 # => {"ok":true,"did":"...","trust_domain":"...","invalidated_bindings":1}
@@ -177,15 +172,9 @@ curl -sS -X POST http://127.0.0.1:<admin_port>/admin/did-bindings/invalidate \
 
 body 可选 `trust_domain` 字段作误操作护栏:填写时必须等于该 bridge 配置的 trust domain,
 否则 409 拒绝且不清扫。清扫是 §5.6 认可的 `for_did` 粗粒度安全下界,幂等,
-`invalidated_bindings: 0` 也是成功。该端点与 `/health`、`/metrics` 同等暴露方式——仅靠
-admin 面默认回环绑定隔离,无请求级鉴权;若显式放宽 `admin_bind`,必须在网络层/反代收敛
-整个 admin 面的可达性。
+`invalidated_bindings: 0` 也是成功。若未开启在线撤销，请立即停服，更新受信配置后再启动，避免继续接受旧密钥。
 
-公网 webhook 面**默认启用每源 IP 速率限制**(`bridge.webhook_rate_limit`,默认
-`enabled: true`、`max_request_count: 600`、`window_secs: 60`,即每 IP 持续 10 rps),用于无反代
-裸跑时的基本抗泛洪;阈值刻意宽松,正常单租户回调远达不到。注意:部分平台的**重投风暴**
-(如 Meta 对 5xx 的批量重投)可能从少量回调 IP 集中打来,若观察到被限,应按平台回调 IP 段
-放宽 `max_request_count` 或置 `enabled: false` 改由反代限流。
+平台回调默认每源 IP 每分钟允许 600 次。使用反向代理时，在 `bridge.webhook_rate_limit.trusted_proxies` 中仅列出实际代理的 IP 网段，例如 `["10.0.0.8/32"]`。边界代理必须覆盖外来转发头或追加真实对端。运行时只从可信对端开始，从右向左读取 `X-Forwarded-For`，到第一个不受信地址即停止。该设置不改变签名目标。
 
 **重放守卫与 vendor token 缓存均持久化于桥数据库**(`webhook_replay_guard` / `token_cache`
 表):重启后 TTL 内的捕获报文无法重放,且同一桥的多副本共享同一守卫与同一 vendor access token

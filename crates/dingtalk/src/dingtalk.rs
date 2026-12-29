@@ -27,6 +27,8 @@ pub struct DingTalkApp {
     token_cache: TokenCache,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(DingTalkApp, app_secret);
+
 impl DingTalkApp {
     pub fn new(
         app_key: impl Into<String>,
@@ -213,16 +215,8 @@ impl DingTalkApp {
         }
         let ticket = webhook::non_empty_string_at(&response, "/ticket").ok_or_else(interrupted)?;
         url.query_pairs_mut().append_pair("ticket", &ticket);
-        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-            .max_message_size(Some(1024 * 1024))
-            .max_frame_size(Some(1024 * 1024));
-        let (mut socket, _) = tokio::time::timeout(
-            Duration::from_secs(20),
-            tokio_tungstenite::connect_async_with_config(url.as_str(), Some(config), false),
-        )
-        .await
-        .map_err(|_| interrupted())?
-        .map_err(|_| interrupted())?;
+        let mut socket =
+            arkret_bridge_messaging::transport::vendor_socket(url.as_str(), "dingtalk.com").await?;
         loop {
             let frame = tokio::time::timeout(Duration::from_secs(90), socket.next())
                 .await
@@ -335,4 +329,27 @@ impl DingTalkApp {
             200
         }
     }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[tokio::test]
+async fn missing_tenant_stops_before_factory() {
+    use arkret_bridge_messaging::run_message_bridge;
+    use arkret_bridge_messaging::test_support::config;
+    for tenant in [None, Some(" ".into())] {
+        let mut cfg = config();
+        cfg.bridge.tenant_id = tenant;
+        assert!(matches!(
+            run_message_bridge::<DingTalkApp, _>(cfg, |_| panic!("factory reached")).await,
+            Err(BridgeError::Config(_))
+        ));
+    }
+}
+
+#[test]
+fn stream_frames_require_robot_and_tenant_identity() {
+    let mut event = json!({"robotCode":"r","chatbotCorpId":"corp","senderCorpId":"corp","senderStaffId":"s","conversationType":"1","conversationId":"c","msgId":"m","msgtype":"text","text":{"content":"hi"}});
+    assert!(serde_json::from_value::<RobotEvent>(event.clone()).is_ok());
+    event.as_object_mut().unwrap().remove("chatbotCorpId");
+    assert!(serde_json::from_value::<RobotEvent>(event).is_err());
 }

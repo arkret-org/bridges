@@ -7,6 +7,7 @@ pub async fn serve(
     ctx: Arc<BridgeContext>,
     extra: Option<Router>,
     internal: Option<Router>,
+    stop: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     prometheus_handle()
         .map_err(|err| BridgeError::Runtime(format!("metrics recorder init failed: {err}")))?;
@@ -35,20 +36,25 @@ pub async fn serve(
         did_authority: did_authority.clone(),
     });
 
-    // Internal plane: the trusted applet protocol surface
-    // (`/_arkret/edge/applets/*`), the ops surface (`/health` + `/metrics`) and
-    // the operator command surface (`/admin/*`) share one loopback-by-default
-    // acceptor. Keeping these off the public webhook bind means "no reverse
-    // proxy configured" still isolates the trusted and ops planes from the
-    // public network (BRG-06-004); the operator invalidation endpoint relies on
-    // exactly that same network-isolation posture.
-    let mut admin_router = Router::new()
+    let mut ops = Router::new()
         .push(Router::with_path("health").get(health))
-        .push(Router::with_path("metrics").get(metrics_endpoint))
-        .push(admin_did_bindings_router(AdminWebState {
+        .push(Router::with_path("metrics").get(metrics_endpoint));
+    if let Some(token) = std::env::var_os("BRIDGES_ADMIN_TOKEN") {
+        let token = token
+            .into_string()
+            .ok()
+            .filter(|s| s.len() >= 32 && s.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or_else(|| {
+                BridgeError::Config(
+                    "BRIDGES_ADMIN_TOKEN requires 32+ printable non-space ASCII bytes".into(),
+                )
+            })?;
+        ops = ops.push(admin_did_bindings_router(AdminWebState {
             did_authority: did_authority.clone(),
-        }))
-        .push(applet);
+            token: Arc::new(zeroize::Zeroizing::new(token)),
+        }));
+    }
+    let mut admin_router = Router::new().push(applet);
     #[cfg(feature = "managed-authoring")]
     {
         admin_router = admin_router.push(managed_applet_router_with_manager_and_bundles(
@@ -66,14 +72,15 @@ pub async fn serve(
         admin_router = admin_router.push(internal);
     }
 
-    let admin_addr = ctx.config.bridge.admin_addr();
-    tracing::info!(addr = %admin_addr, "admin/edge plane listening (applet + health/metrics)");
-    let admin_acceptor = TcpListener::new(admin_addr).bind().await;
-    let admin_server = Server::new(admin_acceptor).serve(admin_router);
-
-    // Public plane: each adapter's webhook routes (`/webhooks/*`, plus Teams'
-    // Bot Framework `/api/messages`). This is the only plane that must face the
-    // external platform callbacks, so it binds `0.0.0.0` by default.
+    let bridge = &ctx.config.bridge;
+    let ops_port = bridge
+        .ops_port
+        .or_else(|| bridge.port.checked_add(2000))
+        .ok_or_else(|| BridgeError::Config("configure bridge.ops_port explicitly".into()))?;
+    let mut planes = vec![
+        (bridge.admin_addr(), admin_router),
+        (format!("127.0.0.1:{ops_port}"), ops),
+    ];
     if let Some(app_routes) = extra {
         // Default-on per-source-IP rate limiting (BRG-SOTA-01 posture: the
         // "isolated by default" dual-listener design extends to "rate-limited
@@ -82,9 +89,7 @@ pub async fn serve(
         // via `bridge.webhook_rate_limit`.
         let rate_limit = &ctx.config.bridge.webhook_rate_limit;
         let webhook_router = if rate_limit.enabled {
-            use salvo::rate_limiter::{
-                BasicQuota, FixedGuard, MokaStore, RateLimiter, RemoteIpIssuer,
-            };
+            use salvo::rate_limiter::{BasicQuota, FixedGuard, MokaStore, RateLimiter};
             tracing::info!(
                 max_request_count = rate_limit.max_request_count,
                 window_secs = rate_limit.window_secs,
@@ -93,7 +98,7 @@ pub async fn serve(
             let limiter = RateLimiter::new(
                 FixedGuard::default(),
                 MokaStore::default(),
-                RemoteIpIssuer,
+                ClientIp(rate_limit.trusted_proxies.clone()),
                 BasicQuota::set_seconds(
                     rate_limit.max_request_count,
                     rate_limit.window_secs as i64,
@@ -103,20 +108,98 @@ pub async fn serve(
         } else {
             Router::new().push(app_routes)
         };
-        let webhook_addr = ctx.config.bridge.webhook_addr();
-        tracing::info!(addr = %webhook_addr, "webhook plane listening (public platform callbacks)");
-        let webhook_acceptor = TcpListener::new(webhook_addr).bind().await;
-        let webhook_server = Server::new(webhook_acceptor).serve(webhook_router);
-        tokio::join!(admin_server, webhook_server);
-    } else {
-        // Gateway / long-poll bridges expose no public webhook plane; only the
-        // internal admin/edge acceptor runs.
-        admin_server.await;
+        planes.push((bridge.webhook_addr(), webhook_router));
     }
 
-    Err(BridgeError::Runtime(
-        "web service exited unexpectedly".into(),
-    ))
+    // Bind every listener before serving the first request.
+    let mut servers = Vec::new();
+    for (address, routes) in planes {
+        let listener = TcpListener::new(address.clone())
+            .try_bind()
+            .await
+            .map_err(|e| BridgeError::Runtime(format!("bind {address}: {e}")))?;
+        servers.push((Server::new(listener), routes));
+    }
+    let mut handles = Vec::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (server, routes) in servers {
+        handles.push(server.handle());
+        tasks.spawn(server.try_serve(routes));
+    }
+    let result = tokio::select! {
+        _ = stop.cancelled() => Ok(()),
+        exit = tasks.join_next() => Err(BridgeError::Runtime(format!("web listener exited: {exit:?}"))),
+    };
+    for handle in handles {
+        handle.stop_graceful(std::time::Duration::from_secs(10));
+    }
+    while let Some(exit) = tasks.join_next().await {
+        if !matches!(exit, Ok(Ok(()))) {
+            tracing::warn!(?exit, "web listener shutdown error");
+        }
+    }
+    result
+}
+
+#[cfg(feature = "runtime")]
+struct ClientIp(Vec<ipnet::IpNet>);
+
+#[cfg(feature = "runtime")]
+impl ClientIp {
+    fn resolve<'a>(
+        &self,
+        peer: std::net::IpAddr,
+        forwarded: impl DoubleEndedIterator<Item = &'a str>,
+    ) -> std::net::IpAddr {
+        let mut current = peer.to_canonical();
+        for header in forwarded.rev() {
+            for hop in header.rsplit(',') {
+                if !self.0.iter().any(|net| net.contains(&current)) {
+                    return current;
+                }
+                let Ok(ip) = hop.trim().parse::<std::net::IpAddr>() else {
+                    return current;
+                };
+                current = ip.to_canonical();
+            }
+        }
+        current
+    }
+}
+#[cfg(feature = "runtime")]
+impl salvo::rate_limiter::RateIssuer for ClientIp {
+    type Key = std::net::IpAddr;
+    async fn issue(&self, req: &mut Request, _: &Depot) -> Option<Self::Key> {
+        let peer = req.remote_addr().ip()?;
+        if self.0.is_empty() {
+            return Some(peer.to_canonical());
+        }
+        let chain: Vec<_> = req
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .map(|v| v.to_str().unwrap_or_default())
+            .collect();
+        Some(self.resolve(peer, chain.into_iter()))
+    }
+}
+
+#[cfg(all(feature = "runtime", test))]
+#[test]
+fn only_trusted_hops_can_extend_the_client_chain() {
+    let issuer = ClientIp(vec!["10.0.0.0/8".parse().unwrap()]);
+    for (peer, chain, expected) in [
+        ("192.0.2.1", "192.0.2.2", "192.0.2.1"),
+        ("10.0.0.1", "fake, 192.0.2.3, 10.0.0.2", "192.0.2.3"),
+        ("10.0.0.1", "192.0.2.2, invalid", "10.0.0.1"),
+    ] {
+        assert_eq!(
+            issuer
+                .resolve(peer.parse().unwrap(), std::iter::once(chain))
+                .to_string(),
+            expected
+        );
+    }
 }
 
 #[cfg(feature = "runtime")]
@@ -183,6 +266,7 @@ fn record_did_binding_invalidation(result: &'static str) {
 #[cfg(any(feature = "runtime", test))]
 #[derive(Clone)]
 pub(super) struct AdminWebState {
+    pub(super) token: Arc<zeroize::Zeroizing<String>>,
     pub(super) did_authority: Arc<DidAuthority>,
 }
 
@@ -206,10 +290,7 @@ struct InvalidateDidBindingsRequest {
 /// rotation notifications, so the runtime trigger for that obligation is the
 /// operator invoking this endpoint (see the README section on DID binding invalidation).
 ///
-/// Protection model: identical to `/health` and `/metrics` — the admin plane
-/// binds loopback by default (BRG-06-004) and carries no request-level
-/// authentication of its own. An operator who widens `admin_bind` is expected
-/// to gate the whole plane at the network / reverse-proxy layer.
+/// Mounted only on loopback with a configured operator bearer token.
 #[cfg(any(feature = "runtime", test))]
 pub(super) fn admin_did_bindings_router(state: AdminWebState) -> Router {
     Router::with_path("admin/did-bindings/invalidate")
@@ -225,6 +306,16 @@ async fn admin_invalidate_did_bindings(req: &mut Request, depot: &mut Depot, res
         internal_error(res, "admin web state missing");
         return;
     };
+    use subtle::ConstantTimeEq;
+    let supplied = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if !supplied.is_some_and(|v| bool::from(v.as_bytes().ct_eq(state.token.as_bytes()))) {
+        res.status_code(StatusCode::UNAUTHORIZED);
+        return;
+    }
     let body: InvalidateDidBindingsRequest = match req.parse_json().await {
         Ok(body) => body,
         Err(err) => {

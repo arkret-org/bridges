@@ -28,11 +28,15 @@ pub struct TelegramApp {
     bot: Bot,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(TelegramApp, token);
+
 impl TelegramApp {
-    pub fn new(token: impl Into<String>) -> Self {
+    pub fn new(token: impl Into<String>) -> Result<Self> {
         let token = token.into();
-        let bot = Bot::new(&token);
-        Self { token, bot }
+        let client =
+            arkret_bridge_messaging::transport::bot_client(std::time::Duration::from_secs(60))?;
+        let bot = Bot::with_client(&token, client);
+        Ok(Self { token, bot })
     }
 }
 

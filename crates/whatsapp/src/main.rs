@@ -28,6 +28,7 @@ struct AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> WhatsApp bridge",
+    "webhooks/whatsapp",
     |app: AppConfig, _ctx| {
         Ok(WhatsAppApp::new(
             app.phone_number_id,

@@ -69,8 +69,8 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Location {
-    fn message_url(&self, id: &str) -> Result<Url> {
-        let mut url = Url::parse("https://graph.microsoft.com/v1.0").map_err(|_| mismatch())?;
+    fn message_url(&self, base: &str, id: &str) -> Result<Url> {
+        let mut url = Url::parse(base).map_err(|_| mismatch())?;
         let mut path = url.path_segments_mut().map_err(|_| mismatch())?;
         match self {
             Self::Chat { chat_id } => {
@@ -184,7 +184,7 @@ impl TeamsApp {
         }
         let msg = send_json_expect_status(
             ctx.http
-                .get(location.message_url(target)?)?
+                .get(location.message_url(&self.graph_base, target)?)?
                 .bearer_auth(self.graph_token(ctx).await?),
             "Teams Graph message",
         )
@@ -204,11 +204,11 @@ impl TeamsApp {
             // The bearer token does not authenticate the caller's replyToId.
             // Only the Graph copy may determine the parent of a new message.
             let parent = msg["replyToId"].as_str();
-            if let Some(root) = self.root_message(conversation)? {
-                if (target == root && parent.is_some()) || (target != root && parent != Some(root))
-                {
-                    return Err(mismatch());
-                }
+            if let Some(root) = self.root_message(conversation)?
+                && ((target == root && parent.is_some())
+                    || (target != root && parent != Some(root)))
+            {
+                return Err(mismatch());
             }
             activity["replyToId"] = msg["replyToId"].clone();
             if activity["type"] == "messageUpdate" {
@@ -259,4 +259,82 @@ fn verify_reactions(activity: &mut Value, msg: &Value, aad: &str) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[tokio::test]
+async fn signed_delivery_checks_mapping_and_corroborates_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use arkret_bridge_messaging::MessageBridge;
+    use arkret_bridge_messaging::runtime::VendorHttp;
+    use arkret_bridge_messaging::test_support::{config, context, signed_callback};
+    use salvo::test::TestClient;
+    use serde_json::json;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (token, keys) = signed_callback(
+        json!({"iss":"connector","aud":"app","exp":now+300,"nbf":now-5,"serviceUrl":base}),
+    );
+    let (counter, mock) = arkret_bridge_messaging::test_support::serve_evidence(
+        listener,
+        move |path| match path {
+            "/keys" => keys.clone(),
+            "/v3/conversations/channel/members/user" => {
+                json!({"id":"user","aadObjectId":"aad","tenantId":"tenant"})
+            }
+            "/v1.0/chats/chat/messages/m" => {
+                json!({"id":"m","messageType":"message","from":{"user":{"id":"aad"}},"body":{"content":""},"attachments":[]})
+            }
+            path => panic!("unexpected request {path}"),
+        },
+    );
+    let mut cfg = config();
+    cfg.bridge.bridge_id = "teams".into();
+    cfg.extensions.insert("mappings".into(),json!([{"app_channel":"channel","realm_id":"ak:realm:AfF-hFqRoMbajXkPapH-xaq0xwK-UKt2ph2zTs9JZRAO"}]));
+    let mut ctx = context::<TeamsApp>(cfg).await;
+    Arc::get_mut(&mut ctx).unwrap().http = VendorHttp::loopback(&base).unwrap();
+    let jwt = webhook::JwtVerifier::local_fixture(webhook::JwtAuthConfig {
+        issuer: "connector".into(),
+        audience: "app".into(),
+        jwks_url: format!("{base}/keys"),
+    })
+    .await
+    .unwrap();
+    let bot = ctx.token_cache("bot");
+    let graph = ctx.token_cache("graph");
+    for cache in [&bot, &graph] {
+        cache
+            .get_or_try_refresh(|| async { Ok(("test".into(), Duration::from_secs(3600))) })
+            .await
+            .unwrap();
+    }
+    let cfg = serde_json::from_value(
+        json!({"tenant_id":"tenant","conversations":{"channel":{"kind":"chat","chat_id":"chat"}}}),
+    )
+    .unwrap();
+    let mut app = TeamsApp::new("app", "secret", &base, Arc::new(jwt), bot, cfg, graph);
+    app.graph_base = format!("{base}/v1.0");
+    let service = salvo::Service::new(Arc::new(app).webhook_router(ctx).unwrap().unwrap());
+    for (channel, expected) in [("unknown", 1), ("channel", 3), ("channel", 3)] {
+        let response=TestClient::post("http://bridge.example/api/messages")
+            .add_header("authorization",format!("Bearer {token}"),true)
+            .json(&json!({"type":"message","channelId":"msteams","id":"m","serviceUrl":base,"channelData":{"tenant":{"id":"tenant"}},"conversation":{"id":channel},"from":{"id":"user"}}))
+            .send(&service).await;
+        assert_eq!(
+            response.status_code,
+            Some(salvo::http::StatusCode::OK),
+            "channel {channel}, requests {}",
+            counter.load(Ordering::SeqCst)
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), expected);
+    }
+    mock.abort();
+    let _ = mock.await;
 }

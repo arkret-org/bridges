@@ -9,10 +9,15 @@ description = "Messaging helper layer for Arkret Applet bridges: channel/user/me
 
 [features]
 default = ["sqlite"]
+vendor-ws = ["dep:tokio-tungstenite"]
+bot-http = ["dep:reqwest12"]
+test-support = ["salvo/test"]
 sqlite = ["arkret-bridge-runtime/runtime", "arkret-bridge-runtime/managed-authoring", "arkret-bridge-runtime/sqlite"]
 postgres = ["arkret-bridge-runtime/runtime", "arkret-bridge-runtime/managed-authoring", "arkret-bridge-runtime/postgres"]
 
 [dependencies]
+tokio-tungstenite = { workspace = true, optional = true, features = ["rustls-tls-webpki-roots", "handshake"] }
+reqwest12 = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 arkret-canonical = { workspace = true }
 horme.workspace = true

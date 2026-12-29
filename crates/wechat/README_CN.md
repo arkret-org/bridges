@@ -1,5 +1,7 @@
 # arkret-bridge-wechat
 
+平台回调路径为 `/webhooks/wechat`。`bridge.tenant_id` 标识公众号或企业实例。公众号握手仅接受有界的字母、数字、短横线和下划线，每个有效签名只允许一次回显。
+
 Rust 实现的 **arkret ⇄ 微信(企业微信 / 公众号)** 桥接。基于共享核心
 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),应用侧**仅使用**
 [`reqwest`](https://crates.io/crates/reqwest)(不引入微信 SDK,也不另起端口)。

@@ -40,6 +40,8 @@ pub struct SlackApp {
     app_token: String,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(SlackApp, bot_token, app_token);
+
 impl SlackApp {
     pub fn new(bot_token: impl Into<String>, app_token: impl Into<String>) -> Self {
         Self {
@@ -392,14 +394,15 @@ impl MessageBridge for SlackApp {
                 }
             };
 
-            let (ws, _) = match tokio_tungstenite::connect_async(&url).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    tracing::warn!(error = %e, "Slack socket connection failed, retrying");
-                    reconnect.wait().await;
-                    continue;
-                }
-            };
+            let ws =
+                match arkret_bridge_messaging::transport::vendor_socket(&url, "slack.com").await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Slack socket connection failed, retrying");
+                        reconnect.wait().await;
+                        continue;
+                    }
+                };
             tracing::info!("Slack socket mode connected");
 
             let (mut write, mut read) = ws.split();

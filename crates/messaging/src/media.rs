@@ -223,10 +223,24 @@ impl InboundMediaFetcher for HttpInboundMediaFetcher {
                 "media fetch policy limits must be non-zero".to_owned(),
             ));
         }
+        // Bound aggregate in-flight downloads, including unknown content lengths.
+        const BUDGET: usize = 4 * MAX_EXTERNAL_MEDIA_BYTES;
+        static BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BUDGET);
+        if policy.max_bytes > BUDGET {
+            return Err(BridgeError::Config(
+                "media fetch exceeds shared byte budget".into(),
+            ));
+        }
         let mut last_error = None;
         for attempt in 0..policy.max_attempt_count {
-            let result =
-                tokio::time::timeout(policy.timeout, self.fetch_once(reference, policy)).await;
+            let result = tokio::time::timeout(policy.timeout, async {
+                let _budget = BYTES
+                    .acquire_many(policy.max_bytes as u32)
+                    .await
+                    .map_err(|_| FetchFailure::fatal("media budget unavailable"))?;
+                self.fetch_once(reference, policy).await
+            })
+            .await;
             match result {
                 Ok(Ok(media)) => return Ok(media),
                 Ok(Err(error)) if !error.retryable => return Err(BridgeError::App(error.message)),

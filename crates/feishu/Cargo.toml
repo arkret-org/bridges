@@ -26,8 +26,8 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+arkret-bridge-messaging = { workspace = true, features = ["test-support"] }
 aes = { workspace = true }
-arkret-bridge-messaging = { workspace = true, default-features = false }
 base64 = { workspace = true }
 cbc = { workspace = true }
 sha2 = { workspace = true }

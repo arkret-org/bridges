@@ -24,6 +24,7 @@ enum AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> QQ bridge",
+    "webhooks/qq",
     |app: AppConfig, ctx| {
         let config = &ctx.core().config.bridge;
         match app {

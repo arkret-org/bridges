@@ -342,14 +342,7 @@ impl ManagedDeviceRuntime {
         let config = self.edge.device_config().ok_or_else(|| {
             BridgeError::Config("native managed Device configuration is required".into())
         })?;
-        config.validate()?;
-        let seconds = i64::try_from(config.lifetime_seconds)
-            .map_err(|_| invalid("Device lifetime overflow"))?;
-        let lifetime = Some(jiff::SignedDuration::from_secs(seconds))
-            .ok_or_else(|| invalid("Device lifetime overflow"))?;
-        let mut actions = config.actions.clone();
-        actions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        actions.dedup();
+        let (actions, lifetime) = config.normalized()?;
         device_step(|| self.bootstrap_actor(actor, &actions, lifetime)).await
     }
 

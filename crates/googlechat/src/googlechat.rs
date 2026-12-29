@@ -39,6 +39,8 @@ pub struct ServiceAccountKey {
     pub token_uri: String,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(ServiceAccountKey, private_key);
+
 fn default_token_uri() -> String {
     GOOGLE_TOKEN_URL.to_owned()
 }
@@ -75,6 +77,8 @@ mod tests {
 pub struct GoogleChatApp {
     service_account: Box<ServiceAccountKey>,
     token_cache: TokenCache,
+    #[cfg(test)]
+    lookup_base: String,
     inbound_jwt: Arc<webhook::JwtVerifier>,
 }
 
@@ -95,6 +99,8 @@ impl GoogleChatApp {
     ) -> Self {
         Self {
             service_account,
+            #[cfg(test)]
+            lookup_base: CHAT_API_BASE.into(),
             token_cache,
             inbound_jwt,
         }
@@ -482,120 +488,214 @@ async fn googlechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Res
         webhook::bad_request(res, "Invalid Google Chat message location");
         return;
     };
-    // The webhook is only a lookup hint. Never publish unverified content.
-    let lookup: Result<Value> = async {
-        let token = state.app.bearer_token(&state.ctx).await?;
-        send_json_expect_status(
-            state.ctx.http.get(url)?.bearer_auth(token),
-            "Google Chat message lookup",
-        )
-        .await
+    let thread = webhook::str_at(&body, "/message/thread/name")
+        .filter(|name| thread_in_space(&channel, name));
+    let mapped = async {
+        if let Some(name) = thread
+            && state.ctx.has_portal(name).await?
+        {
+            return Ok(true);
+        }
+        state.ctx.has_portal(&channel).await
     }
     .await;
-    let message = match lookup {
-        Ok(value) => value,
-        Err(error) if error.is_retriable() => {
-            webhook::submission_retry(res);
-            return;
-        }
-        Err(_) => {
-            webhook::unauthorized(res, "Google Chat message unavailable");
-            return;
-        }
-    };
-    if message["name"] != message_id
-        || message["space"]["name"] != channel
-        || message["sender"]["name"] != user
-        || message["sender"]["type"] != "HUMAN"
-        || !message["deleteTime"].is_null()
-        || message["text"] != body["message"]["text"]
-        || body
-            .pointer("/message/sender/name")
-            .is_some_and(|v| v != &message["sender"]["name"])
-        || body
-            .pointer("/message/space/name")
-            .is_some_and(|v| v != &message["space"]["name"])
-    {
-        webhook::unauthorized(res, "Google Chat message mismatch");
-        return;
+    match mapped {
+        Ok(true) => {}
+        Ok(false) => return webhook::ok_json(res, json!({"ok":true})),
+        Err(_) => return webhook::submission_retry(res),
     }
-    // Use the server-read thread resource. A thread is not a Message ID.
-    let channel = if let Some(name) = webhook::str_at(&message, "/thread/name") {
-        if !thread_in_space(&channel, name) {
-            webhook::unauthorized(res, "Google Chat thread outside verified space");
-            return;
+    #[cfg(test)]
+    let url = url.replacen(CHAT_API_BASE, &state.app.lookup_base, 1);
+    let identity = json!(["message", channel, message_id, user]);
+    webhook::verified_delivery(&state.ctx, &state.replay, identity, res, async move |res| {
+        // The webhook is only a lookup hint. Never publish unverified content.
+        let lookup: Result<Value> = async {
+            let token = state.app.bearer_token(&state.ctx).await?;
+            send_json_expect_status(
+                state.ctx.http.get(url)?.bearer_auth(token),
+                "Google Chat message lookup",
+            )
+            .await
         }
-        match state.ctx.has_portal(name).await {
-            Ok(true) => name.to_owned(),
-            Ok(false) if message["threadReply"] == true => {
-                webhook::ok_json(res, json!({"ok":true}));
-                return;
-            }
-            Ok(false) => channel,
-            Err(_) => {
+        .await;
+        let message = match lookup {
+            Ok(value) => value,
+            Err(error) if error.is_retriable() => {
                 webhook::submission_retry(res);
                 return;
             }
-        }
-    } else if message["threadReply"] == true {
-        webhook::bad_request(res, "Google Chat reply lacks thread identity");
-        return;
-    } else {
-        channel
-    };
-    let message = &message;
-    let Some(text) = webhook::str_at(message, "/text") else {
-        if message["attachment"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
+            Err(_) => {
+                webhook::unauthorized(res, "Google Chat message unavailable");
+                return;
+            }
+        };
+        if message["name"] != message_id
+            || message["space"]["name"] != channel
+            || message["sender"]["name"] != user
+            || message["sender"]["type"] != "HUMAN"
+            || !message["deleteTime"].is_null()
+            || message["text"] != body["message"]["text"]
+            || body
+                .pointer("/message/sender/name")
+                .is_some_and(|v| v != &message["sender"]["name"])
+            || body
+                .pointer("/message/space/name")
+                .is_some_and(|v| v != &message["space"]["name"])
         {
-            if webhook::unsupported_media_deduped(
-                &state.ctx,
-                &state.replay,
-                "googlechat",
-                channel,
-                user,
-                message_id,
-                "attachment",
-            )
-            .await
-                == webhook::SubmitResponseBody::Retry
+            webhook::unauthorized(res, "Google Chat message mismatch");
+            return;
+        }
+        // Use the server-read thread resource. A thread is not a Message ID.
+        let channel = if let Some(name) = webhook::str_at(&message, "/thread/name") {
+            if !thread_in_space(&channel, name) {
+                webhook::unauthorized(res, "Google Chat thread outside verified space");
+                return;
+            }
+            match state.ctx.has_portal(name).await {
+                Ok(true) => name.to_owned(),
+                Ok(false) if message["threadReply"] == true => {
+                    webhook::ok_json(res, json!({"ok":true}));
+                    return;
+                }
+                Ok(false) => channel,
+                Err(_) => {
+                    webhook::submission_retry(res);
+                    return;
+                }
+            }
+        } else if message["threadReply"] == true {
+            webhook::bad_request(res, "Google Chat reply lacks thread identity");
+            return;
+        } else {
+            channel
+        };
+        let message = &message;
+        let Some(text) = webhook::str_at(message, "/text") else {
+            if message["attachment"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+                && webhook::unsupported_media_deduped(
+                    &state.ctx,
+                    &state.replay,
+                    "googlechat",
+                    channel,
+                    user,
+                    message_id,
+                    "attachment",
+                )
+                .await
+                    == webhook::SubmitResponseBody::Retry
             {
                 webhook::submission_retry(res);
                 return;
             }
-        }
-        webhook::ok_json(res, json!({ "ok": true }));
-        return;
-    };
-    // Replay/dedupe on the stable message resource name (contract G-4): the
-    // JWT does not bind the body, so a captured request replays verbatim
-    // inside the token lifetime without this guard.
-    let outcome = webhook::submit_deduped(
-        state.ctx.clone(),
-        "googlechat",
-        &state.replay,
-        InboundAppMessage {
-            mentioned_users: message["annotations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|a| {
-                    a["type"] == "USER_MENTION"
-                        && a["userMention"]["type"] == "MENTION"
-                        && a["userMention"]["user"]["type"] == "HUMAN"
-                })
-                .filter_map(|a| a["userMention"]["user"]["name"].as_str())
-                .filter(|id| google_user(id))
-                .map(str::to_owned)
-                .collect(),
-            reply_to_id: None,
-            app_channel: channel,
-            app_user: user,
-            app_message_id: message_id,
-            body: text.to_owned(),
-        },
-    )
+            webhook::ok_json(res, json!({ "ok": true }));
+            return;
+        };
+        // Replay/dedupe on the stable message resource name (contract G-4): the
+        // JWT does not bind the body, so a captured request replays verbatim
+        // inside the token lifetime without this guard.
+        let outcome = webhook::submit_deduped(
+            state.ctx.clone(),
+            "googlechat",
+            &state.replay,
+            InboundAppMessage {
+                mentioned_users: message["annotations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| {
+                        a["type"] == "USER_MENTION"
+                            && a["userMention"]["type"] == "MENTION"
+                            && a["userMention"]["user"]["type"] == "HUMAN"
+                    })
+                    .filter_map(|a| a["userMention"]["user"]["name"].as_str())
+                    .filter(|id| google_user(id))
+                    .map(str::to_owned)
+                    .collect(),
+                reply_to_id: None,
+                app_channel: channel,
+                app_user: user,
+                app_message_id: message_id,
+                body: text.to_owned(),
+            },
+        )
+        .await;
+        webhook::respond_submit(res, outcome);
+    })
     .await;
-    webhook::respond_submit(res, outcome);
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[tokio::test]
+async fn google_callback_checks_binding_and_only_caches_verified_success() {
+    use std::sync::atomic::Ordering;
+
+    use arkret_bridge_messaging::runtime::VendorHttp;
+    use arkret_bridge_messaging::test_support::{config, context, serve_evidence, signed_callback};
+    use salvo::test::TestClient;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let issuer = "chat@system.gserviceaccount.com";
+    let now = arkret_canonical::Timestamp::now().as_second();
+    let (token, keys) = signed_callback(json!({"iss":issuer,"aud":"123","exp":now+300}));
+    let (expired, _) = signed_callback(json!({"iss":issuer,"aud":"123","exp":now-3600}));
+    let (calls, mock) = serve_evidence(listener, move |path| match path {
+        "/keys" => keys.clone(),
+        "/spaces/team/messages/m" => {
+            json!({"name":"spaces/team/messages/m","space":{"name":"spaces/team"},"sender":{"name":"users/1","type":"HUMAN"}})
+        }
+        _ => panic!("unexpected lookup {path}"),
+    });
+    let mut cfg = config();
+    cfg.bridge.bridge_id = "googlechat".into();
+    cfg.extensions.insert("mappings".into(),json!([{"app_channel":"spaces/team","realm_id":"ak:realm:AfF-hFqRoMbajXkPapH-xaq0xwK-UKt2ph2zTs9JZRAO"}]));
+    let mut ctx = context::<GoogleChatApp>(cfg).await;
+    Arc::get_mut(&mut ctx).unwrap().http = VendorHttp::loopback(&base).unwrap();
+    let jwt = webhook::JwtVerifier::local_fixture(webhook::JwtAuthConfig {
+        issuer: issuer.into(),
+        audience: "123".into(),
+        jwks_url: format!("{base}/keys"),
+    })
+    .await
+    .unwrap();
+    let cache = ctx.token_cache("google");
+    cache
+        .get_or_try_refresh(|| async { Ok(("test".into(), Duration::from_secs(3600))) })
+        .await
+        .unwrap();
+    let mut app = GoogleChatApp::new(
+        Box::new(ServiceAccountKey {
+            client_email: issuer.into(),
+            private_key: String::new(),
+            token_uri: default_token_uri(),
+        }),
+        Arc::new(jwt),
+        cache,
+    );
+    app.lookup_base = base;
+    let service = salvo::Service::new(Arc::new(app).webhook_router(ctx).unwrap().unwrap());
+    for (jwt, space, text, status, count) in [
+        (&expired, "team", None, StatusCode::UNAUTHORIZED, 1),
+        (&token, "unknown", None, StatusCode::OK, 1),
+        (
+            &token,
+            "team",
+            Some("tampered"),
+            StatusCode::UNAUTHORIZED,
+            2,
+        ),
+        (&token, "team", None, StatusCode::OK, 3),
+        (&token, "team", None, StatusCode::OK, 3),
+    ] {
+        let body = json!({"type":"MESSAGE","user":{"name":"users/1"},"space":{"name":format!("spaces/{space}")},"message":{"name":format!("spaces/{space}/messages/m"),"text":text}});
+        let response = TestClient::post("http://bridge.example/webhooks/googlechat")
+            .add_header("authorization", format!("Bearer {jwt}"), true)
+            .json(&body)
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(status));
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+    }
+    mock.abort();
 }

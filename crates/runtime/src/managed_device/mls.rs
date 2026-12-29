@@ -257,7 +257,7 @@ impl ManagedDeviceRuntime {
         if record.plan.actor_id != device.actor_id
             || record.plan.operation_id != device.operation_id
             || payload(&record)?.device_id != device.device_id
-            || &record.creation.event_id != &device.authorization_event_id
+            || record.creation.event_id != device.authorization_event_id
             || !record.plan.scopes.contains_scope(&device.effective_scope)
             || record.creation_commit != device.authorization_commit
         {
@@ -300,14 +300,13 @@ impl ManagedDeviceRuntime {
             let scope = &device.effective_scope;
             let group = scope.canonical_mls_group_id()?.to_string();
             let current = inventory(&record, scope)?;
-            if let Some(state) = record.mls.scopes.get(&group) {
-                if let Some(pending) = state
+            if let Some(state) = record.mls.scopes.get(&group)
+                && let Some(pending) = state
                     .publications
                     .iter()
                     .find(|batch| batch.outcome.is_none())
-                {
-                    return Ok(Some(pending.request.clone()));
-                }
+            {
+                return Ok(Some(pending.request.clone()));
             }
             let deficit = current
                 .maintenance_deficit(now, low_water)

@@ -19,7 +19,11 @@ mod models;
 mod render;
 mod schema;
 mod store;
+#[cfg(all(feature = "test-support", feature = "sqlite"))]
+pub mod test_support;
 mod token;
+#[cfg(any(feature = "vendor-ws", feature = "bot-http"))]
+pub mod transport;
 mod types;
 pub mod webhook;
 

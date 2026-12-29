@@ -352,12 +352,12 @@ impl MessageContext {
         change: InboundAppChange,
         delivery_id: &str,
     ) -> Result<AppChangeOutcome> {
-        if let AppMessageChange::Redact(reason) = &change.change {
-            if reason.redaction_reason().is_none() {
-                return Ok(AppChangeOutcome::Ignored {
-                    reason_code: reason.ignored_reason_code(),
-                });
-            }
+        if let AppMessageChange::Redact(reason) = &change.change
+            && reason.redaction_reason().is_none()
+        {
+            return Ok(AppChangeOutcome::Ignored {
+                reason_code: reason.ignored_reason_code(),
+            });
         }
         if delivery_id.is_empty()
             || change

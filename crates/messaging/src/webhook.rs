@@ -524,6 +524,21 @@ impl JwtVerifier {
         if !self.config.jwks_url.starts_with("https://") {
             return Err("JWKS requires HTTPS".into());
         }
+        self.load_jwks().await
+    }
+
+    /// Prime a test verifier through a loopback-only HTTP client. Normal
+    /// verification and all subsequent refreshes keep the production policy.
+    #[cfg(all(feature = "test-support", feature = "sqlite"))]
+    pub async fn local_fixture(config: JwtAuthConfig) -> std::result::Result<Self, String> {
+        let http =
+            VendorHttp::loopback(&config.jwks_url).map_err(|_| "expected loopback JWKS fixture")?;
+        let verifier = Self::new(config, http);
+        verifier.load_jwks().await?;
+        Ok(verifier)
+    }
+
+    async fn load_jwks(&self) -> std::result::Result<Arc<JwkSet>, String> {
         let mut response = self
             .http
             .get(&self.config.jwks_url)
@@ -687,6 +702,49 @@ async fn classify_change(
         }
     }
     SubmitResponseBody::Accepted
+}
+
+/// Serialize equivalent callbacks locally before expensive evidence lookups.
+/// Never claim a key on an unauthenticated or retriable result.
+pub async fn verified_delivery(
+    ctx: &MessageContext,
+    replay: &ReplayWindow,
+    identity: Value,
+    res: &mut Response,
+    process: impl AsyncFnOnce(&mut Response),
+) {
+    let cfg = &ctx.core().config;
+    let scope = serde_json::to_vec(&(
+        crate::ghost::bridge_protocol(cfg),
+        crate::ghost::bridge_tenant(cfg),
+        &cfg.arkret.applet_id,
+        identity,
+    ))
+    .expect("JSON identity");
+    let key = format!(
+        "completed/webhook/{}",
+        arkret_canonical::canonical::sha256_digest(scope)
+    );
+    ctx.core()
+        .queue
+        .run(&key, || async {
+            match replay.contains(&key).await {
+                Ok(true) => return ok_json(res, json!({"ok":true})),
+                Err(_) => return submission_retry(res),
+                Ok(false) => {}
+            }
+            let mut response = Response::new();
+            process(&mut response).await;
+            if response.status_code.unwrap_or(StatusCode::OK).is_success()
+                && replay.check_and_record(key.clone()).await.is_err()
+            {
+                return submission_retry(res);
+            }
+            res.status_code(response.status_code.unwrap_or(StatusCode::OK));
+            res.headers_mut().extend(response.headers().clone());
+            let _ = res.replace_body(response.take_body());
+        })
+        .await;
 }
 
 fn create_key(ctx: &MessageContext, channel: &str, user: &str, id: &str, kind: &str) -> String {
@@ -853,5 +911,7 @@ pub fn body_text_from_json_string(raw: &str, key: &str) -> String {
         .unwrap_or_else(|| raw.to_owned())
 }
 
+#[cfg(any(test, all(feature = "test-support", feature = "sqlite")))]
+pub(crate) mod jwt_fixture;
 #[cfg(test)]
 mod tests;

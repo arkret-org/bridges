@@ -51,10 +51,14 @@ pub struct WechatApp {
     token_cache: TokenCache,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(WechatApp, cred_secret, webhook_token);
+
 /// 32-byte AES key decoded from a 43-char EncodingAESKey. WeChat safe mode uses
 /// AES-256-CBC with the IV taken as the first 16 bytes of this key.
 #[derive(Clone)]
 struct WechatAesKey([u8; 32]);
+
+arkret_bridge_messaging::runtime::zeroize_on_drop!(WechatAesKey, 0);
 
 impl WechatAesKey {
     /// Decode `EncodingAESKey` (43-char standard base64 without padding) into the
@@ -268,6 +272,8 @@ struct WechatWebhookState {
     replay_window: Arc<webhook::ReplayWindow>,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(WechatWebhookState, webhook_token);
+
 /// Verify the WeChat server-verification `signature` query parameter, which is
 /// `sha1(sort(token, timestamp, nonce))`, in constant time. Plaintext mode
 /// cannot authenticate the body, so delivery handlers also bind each accepted
@@ -413,7 +419,23 @@ async fn wechat_verify(req: &mut Request, depot: &mut Depot, res: &mut Response)
         webhook::unauthorized(res, "WeChat signature mismatch");
         return;
     }
-    webhook::ok_text(res, echostr);
+    if echostr.len() > 256
+        || !echostr
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        webhook::bad_request(res, "invalid challenge");
+        return;
+    }
+    let key = format!(
+        "wechat/handshake/{}/{}",
+        state.cred_id, signature_input.signature
+    );
+    match state.replay_window.check_and_record(key).await {
+        Ok(webhook::ReplayGuardVerdict::Fresh) => webhook::ok_text(res, echostr),
+        Ok(webhook::ReplayGuardVerdict::Replay) => webhook::unauthorized(res, "replayed challenge"),
+        Err(_) => webhook::submission_retry(res),
+    }
 }
 
 #[handler]
@@ -458,11 +480,21 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
     };
 
     let fields = parse_wechat_xml(&inner_xml);
-    let user = fields.from_user.unwrap_or_default();
-    let channel = user.clone();
+    let Some(user) = fields.from_user.filter(|user| !user.trim().is_empty()) else {
+        webhook::bad_request(res, "WeChat sender missing");
+        return;
+    };
+    let channel = match fields.chat_id {
+        Some(chat) if state.work_account && !chat.trim().is_empty() => chat,
+        Some(_) => {
+            webhook::bad_request(res, "Invalid WeChat chat identity");
+            return;
+        }
+        None => user.clone(),
+    };
     if fields.msg_type.as_deref() != Some("text") {
-        if let Some(message_id) = fields.msg_id.filter(|id| !id.is_empty()) {
-            if webhook::unsupported_media_deduped(
+        if let Some(message_id) = fields.msg_id.filter(|id| !id.is_empty())
+            && webhook::unsupported_media_deduped(
                 &state.ctx,
                 &state.replay_window,
                 "wechat",
@@ -473,10 +505,9 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
             )
             .await
                 == webhook::SubmitResponseBody::Retry
-            {
-                webhook::submission_retry(res);
-                return;
-            }
+        {
+            webhook::submission_retry(res);
+            return;
         }
         webhook::ok_text(res, "success");
         return;
@@ -520,6 +551,8 @@ async fn wechat_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respons
 struct WechatXmlFields {
     #[serde(rename = "FromUserName")]
     from_user: Option<String>,
+    #[serde(rename = "ChatId", alias = "ChatID")]
+    chat_id: Option<String>,
     #[serde(rename = "MsgType")]
     msg_type: Option<String>,
     #[serde(rename = "Content")]
@@ -540,6 +573,53 @@ fn parse_wechat_xml(xml: &str) -> WechatXmlFields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn encrypted_delivery_checks_freshness_and_signature_before_decrypting() {
+        use arkret_bridge_messaging::test_support::{config, context};
+        use salvo::http::StatusCode;
+        use salvo::test::TestClient;
+
+        let mut cfg = config();
+        cfg.bridge.bridge_id = "wechat".into();
+        let ctx = context::<WechatApp>(cfg).await;
+        let app = WechatApp::new(
+            "app",
+            "secret",
+            None,
+            "token",
+            "A".repeat(43),
+            ctx.token_cache("wechat"),
+        )
+        .unwrap();
+        let encrypted = encrypt_safe_mode(
+            &app.aes_key,
+            "app",
+            "<xml><FromUserName>sender</FromUserName><MsgType>event</MsgType></xml>",
+        );
+        let service = salvo::Service::new(Arc::new(app).webhook_router(ctx).unwrap().unwrap());
+        let now = current_unix_timestamp();
+        for (time, tamper, expected) in [
+            ("1", false, StatusCode::UNAUTHORIZED),
+            (&now, true, StatusCode::UNAUTHORIZED),
+            (&now, false, StatusCode::OK),
+        ] {
+            let sig = webhook::sha1_hex_sorted(&["token", time, "nonce", &encrypted]);
+            let mut payload = encrypted.clone();
+            if tamper {
+                payload.push('A');
+            }
+            let response=TestClient::post(format!("http://bridge.example/webhooks/wechat?timestamp={time}&nonce=nonce&msg_signature={sig}"))
+                .body(format!("<xml><Encrypt>{payload}</Encrypt></xml>")).send(&service).await;
+            assert_eq!(response.status_code, Some(expected));
+        }
+        let sig = webhook::sha1_hex_sorted(&["token", &now, "nonce"]);
+        for expected in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
+            let response=TestClient::get(format!("http://bridge.example/webhooks/wechat?timestamp={now}&nonce=nonce&signature={sig}&echostr=abc")).send(&service).await;
+            assert_eq!(response.status_code, Some(expected));
+        }
+    }
 
     fn current_unix_timestamp() -> String {
         std::time::SystemTime::now()

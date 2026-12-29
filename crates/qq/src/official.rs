@@ -19,6 +19,8 @@ pub struct Official {
     signing: Arc<SigningKey>,
     tokens: TokenCache,
 }
+
+arkret_bridge_messaging::runtime::zeroize_on_drop!(Official, app_secret);
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 240
@@ -44,7 +46,11 @@ impl Official {
             return Err(BridgeError::Config("QQ Bot credentials required".into()));
         }
         // Tencent botgo's seed is the first 32 bytes of the repeated secret.
-        let seed = std::array::from_fn(|i| app_secret.as_bytes()[i % app_secret.len()]);
+        let raw = zeroize::Zeroizing::new(app_secret);
+        let app_secret = raw.trim().to_owned();
+        let seed = zeroize::Zeroizing::new(std::array::from_fn(|i| {
+            app_secret.as_bytes()[i % app_secret.len()]
+        }));
         let signing = Arc::new(SigningKey::from_bytes(&seed));
         Ok(Self {
             tokens: ctx.token_cache(&format!("qq-official:{app_id}")),
@@ -247,4 +253,47 @@ async fn delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         res,
         json!({"op":12,"d":u8::from(result==webhook::SubmitResponseBody::Retry)}),
     );
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[tokio::test]
+async fn challenge_verifies_signed_bytes_and_freshness() {
+    use arkret_bridge_messaging::test_support::{config, context};
+    use salvo::test::{ResponseExt, TestClient};
+    let ctx = context::<crate::qq::QqApp>(config()).await;
+    let official = Official::new(&ctx, "123".into(), "  abc  ".into()).unwrap();
+    let key = &Official::new(&ctx, "123".into(), "abc".into())
+        .unwrap()
+        .signing;
+    assert_eq!(official.app_secret, "abc");
+    let service = salvo::Service::new(official.router(ctx));
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let body = json!({"op":13,"d":{"plain_token":"challenge","event_ts":ts}}).to_string();
+    for (time, tamper) in [("1", false), (ts.as_str(), true), (ts.as_str(), false)] {
+        let sig = key.sign(format!("{time}{body}").as_bytes());
+        let mut response = TestClient::post("http://bridge.example/webhooks/qq")
+            .add_header("x-signature-timestamp", time, true)
+            .add_header("x-signature-ed25519", hex::encode(sig.to_bytes()), true)
+            .body(if tamper {
+                format!("{body} ")
+            } else {
+                body.clone()
+            })
+            .send(&service)
+            .await;
+        if tamper || time == "1" {
+            assert_eq!(response.status_code, Some(StatusCode::UNAUTHORIZED));
+        } else {
+            let reply: Value = response.take_json().await.unwrap();
+            assert_eq!(reply["plain_token"], "challenge");
+            assert_eq!(
+                reply["signature"],
+                hex::encode(key.sign(format!("{ts}challenge").as_bytes()).to_bytes())
+            );
+        }
+    }
 }

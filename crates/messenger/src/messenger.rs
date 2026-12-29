@@ -36,6 +36,13 @@ pub struct MessengerApp {
     graph_api_version: String,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(
+    MessengerApp,
+    page_access_token,
+    verify_token,
+    app_secret
+);
+
 impl MessengerApp {
     pub fn new(
         page_access_token: impl Into<String>,

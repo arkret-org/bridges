@@ -28,6 +28,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+arkret-bridge-messaging = { workspace = true, features = ["test-support"] }
 aes = { workspace = true }
 base64 = { workspace = true }
 cbc = { workspace = true }

@@ -1,5 +1,7 @@
 # arkret-bridge-telegram
 
+以 `bridge.tenant_id` 标识机器人实例，填写 `app.bot_token`。使用 `getUpdates` 长轮询，无需 HTTP 消息回调。
+
 开启 `bridge.forward_ghost_mentions` 并具备查询权限后，可转换同实例、同 Realm 的有效 Ghost 提及。接收文本、文件说明和文本编辑中的 `text_mention` 用户实体。仅凭用户名无法定位 Ghost。出站使用受控的用户链接。出站提醒须有网关与上级授权覆盖原频道和 Strand。编辑不重新提醒。
 
 同一聊天内的文本和文件回复通过 `reply_to_message` 与 `reply_parameters` 关联原始父消息。跨聊天引用不推测外部目标。

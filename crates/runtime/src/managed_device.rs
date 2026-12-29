@@ -228,16 +228,7 @@ impl ManagedDeviceRuntime {
         let Some(config) = self.edge.device_config() else {
             return Ok(Vec::new());
         };
-        config.validate()?;
-        let seconds: i64 = config.lifetime_seconds.try_into().map_err(|_| {
-            BridgeError::Config("managed Device lifetime exceeds the clock range".into())
-        })?;
-        let lifetime = Some(jiff::SignedDuration::from_secs(seconds)).ok_or_else(|| {
-            BridgeError::Config("managed Device lifetime exceeds the clock range".into())
-        })?;
-        let mut actions = config.actions.clone();
-        actions.sort_by(|left, right| left.as_str().as_bytes().cmp(right.as_str().as_bytes()));
-        actions.dedup();
+        let (actions, lifetime) = config.normalized()?;
         let actors = self.authoring.managed_actor_ids().await?;
         use futures::StreamExt as _;
         let mut devices = futures::stream::iter(actors)

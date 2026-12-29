@@ -32,7 +32,10 @@ pub struct TeamsApp {
     token_cache: TokenCache,
     pub(crate) graph: crate::evidence::GraphConfig,
     pub(crate) graph_cache: TokenCache,
+    pub(crate) graph_base: String,
 }
+
+arkret_bridge_messaging::runtime::zeroize_on_drop!(TeamsApp, app_password);
 
 impl TeamsApp {
     pub fn new(
@@ -52,6 +55,7 @@ impl TeamsApp {
             token_cache,
             graph,
             graph_cache,
+            graph_base: "https://graph.microsoft.com/v1.0".into(),
         }
     }
 
@@ -317,75 +321,93 @@ async fn teams_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response
         webhook::ok_json(res, json!({"ok":true}));
         return;
     }
-    let body = match state.app.verified_activity(&state.ctx, body).await {
-        Ok(body) => body,
-        Err(error) if error.is_retriable() => {
-            webhook::submission_retry(res);
-            return;
-        }
-        Err(_) => {
-            webhook::unauthorized(res, "Teams activity could not be corroborated");
-            return;
-        }
+    let Some(channel) = webhook::non_empty_string_at(&body, "/conversation/id") else {
+        return webhook::bad_request(res, "Teams conversation missing");
     };
-    match teams_inbound_changes(&body) {
-        Err(message) => {
-            webhook::bad_request(res, message);
-            return;
-        }
-        Ok(Some(changes)) => {
-            for (delivery, change) in changes {
-                let result = webhook::submit_change_deduped(
-                    &state.ctx,
-                    "teams",
-                    &state.replay,
-                    &delivery,
-                    change,
-                )
-                .await;
-                if result == webhook::SubmitResponseBody::Retry {
-                    webhook::submission_retry(res);
-                    return;
-                }
-            }
-            webhook::ok_json(res, json!({"ok":true}));
-            return;
-        }
-        Ok(None) => {}
+    match state.ctx.has_portal(&channel).await {
+        Ok(true) => {}
+        Ok(false) => return webhook::ok_json(res, json!({"ok":true})),
+        Err(_) => return webhook::submission_retry(res),
     }
-    let inbound = match teams_inbound_activity(&body) {
-        Ok(Some(inbound)) => inbound,
-        Ok(None) => {
-            if let Some((channel, user, message_id, media_kind)) = teams_unsupported_media(&body) {
-                if webhook::unsupported_media_deduped(
-                    &state.ctx,
-                    &state.replay,
-                    "teams",
-                    channel,
-                    user,
-                    message_id,
-                    media_kind,
-                )
-                .await
-                    == webhook::SubmitResponseBody::Retry
+    // Only a creation has a stable id before Graph supplies the mutation version.
+    let identity = if body["type"] == "message" {
+        json!(["message", channel, body["id"], body["from"]["id"]])
+    } else {
+        json!(["change", body])
+    };
+    webhook::verified_delivery(&state.ctx, &state.replay, identity, res, async move |res| {
+        let body = match state.app.verified_activity(&state.ctx, body).await {
+            Ok(body) => body,
+            Err(error) if error.is_retriable() => {
+                webhook::submission_retry(res);
+                return;
+            }
+            Err(_) => {
+                webhook::unauthorized(res, "Teams activity could not be corroborated");
+                return;
+            }
+        };
+        match teams_inbound_changes(&body) {
+            Err(message) => {
+                webhook::bad_request(res, message);
+                return;
+            }
+            Ok(Some(changes)) => {
+                for (delivery, change) in changes {
+                    let result = webhook::submit_change_deduped(
+                        &state.ctx,
+                        "teams",
+                        &state.replay,
+                        &delivery,
+                        change,
+                    )
+                    .await;
+                    if result == webhook::SubmitResponseBody::Retry {
+                        webhook::submission_retry(res);
+                        return;
+                    }
+                }
+                webhook::ok_json(res, json!({"ok":true}));
+                return;
+            }
+            Ok(None) => {}
+        }
+        let inbound = match teams_inbound_activity(&body) {
+            Ok(Some(inbound)) => inbound,
+            Ok(None) => {
+                if let Some((channel, user, message_id, media_kind)) =
+                    teams_unsupported_media(&body)
+                    && webhook::unsupported_media_deduped(
+                        &state.ctx,
+                        &state.replay,
+                        "teams",
+                        channel,
+                        user,
+                        message_id,
+                        media_kind,
+                    )
+                    .await
+                        == webhook::SubmitResponseBody::Retry
                 {
                     webhook::submission_retry(res);
                     return;
                 }
+                webhook::ok_json(res, json!({ "ok": true }));
+                return;
             }
-            webhook::ok_json(res, json!({ "ok": true }));
-            return;
-        }
-        Err(message) => {
-            webhook::bad_request(res, message);
-            return;
-        }
-    };
-    // Replay/dedupe on the stable activity id (contract G-4): the JWT does not
-    // bind the body, so a captured request replays verbatim inside the token
-    // lifetime without this guard.
-    let outcome = webhook::submit_deduped(state.ctx.clone(), "teams", &state.replay, inbound).await;
-    webhook::respond_submit(res, outcome);
+            Err(message) => {
+                webhook::bad_request(res, message);
+                return;
+            }
+        };
+        // Replay/dedupe on the stable activity id (contract G-4): the JWT does not
+        // bind the body, so a captured request replays verbatim inside the token
+        // lifetime without this guard.
+        let outcome =
+            webhook::submit_deduped(state.ctx.clone(), "teams", &state.replay, inbound).await;
+        webhook::respond_submit(res, outcome);
+    })
+    .await;
 }
 
 fn teams_activity_url(

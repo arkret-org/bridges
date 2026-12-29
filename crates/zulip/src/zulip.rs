@@ -47,6 +47,8 @@ pub struct ZulipApp {
     api_key: String,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(ZulipApp, api_key);
+
 impl ZulipApp {
     pub fn new(
         site: impl Into<String>,
@@ -58,6 +60,20 @@ impl ZulipApp {
             bot_email: bot_email.into(),
             api_key: api_key.into(),
         }
+    }
+
+    fn poll(
+        &self,
+        http: &arkret_bridge_messaging::runtime::VendorHttp,
+        url: &str,
+        queue: &str,
+        last: i64,
+    ) -> Result<reqwest::RequestBuilder> {
+        Ok(http
+            .get(url)?
+            .timeout(std::time::Duration::from_secs(120))
+            .basic_auth(&self.bot_email, Some(&self.api_key))
+            .query(&[("queue_id", queue), ("last_event_id", &last.to_string())]))
     }
 
     fn message_url(&self, id: &str) -> Result<String> {
@@ -186,14 +202,8 @@ impl MessageBridge for ZulipApp {
             loop {
                 // Long-polling: dont_block=false -> the server blocks until a new event arrives or
                 // it times out.
-                let resp = ctx
-                    .http
-                    .get(&events_url)?
-                    .basic_auth(&self.bot_email, Some(&self.api_key))
-                    .query(&[
-                        ("queue_id", queue_id.as_str()),
-                        ("last_event_id", &last_event_id.to_string()),
-                    ])
+                let resp = self
+                    .poll(&ctx.http, &events_url, &queue_id, last_event_id)?
                     .send()
                     .await;
 
@@ -662,4 +672,47 @@ mod tests {
             ["brief.pdf", "diagram.png"]
         );
     }
+}
+
+#[tokio::test]
+async fn delayed_heartbeat_keeps_queue_and_cursor() {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    arkret_bridge_messaging::runtime::install_default_crypto_provider();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let http = arkret_bridge_messaging::runtime::VendorHttp::loopback(&base).unwrap();
+    let app = ZulipApp::new(&base, "bot", "key");
+    let task = tokio::spawn(async move {
+        for cursor in [5, 6] {
+            let (mut io, _) = server.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(io.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8(request).unwrap().starts_with(&format!(
+                "GET /api/v1/events?queue_id=same&last_event_id={cursor} "
+            )));
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let body = serde_json::json!({"events":[{"id":cursor+1,"type":"heartbeat"}]});
+            io.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let mut cursor = 5;
+    for _ in 0..2 {
+        let request = app
+            .poll(&http, &format!("{base}/api/v1/events"), "same", cursor)
+            .unwrap();
+        assert_eq!(
+            request.try_clone().unwrap().build().unwrap().timeout(),
+            Some(&Duration::from_secs(120))
+        );
+        let reply: Value = request.send().await.unwrap().json().await.unwrap();
+        cursor = reply["events"][0]["id"].as_i64().unwrap();
+    }
+    task.await.unwrap();
+    assert_eq!(cursor, 7);
 }

@@ -19,5 +19,6 @@ struct AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> LINE bridge",
+    "webhooks/line",
     |app: AppConfig, _ctx| { Ok(LineApp::new(app.channel_access_token, app.channel_secret)) }
 );

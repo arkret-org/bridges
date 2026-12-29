@@ -243,6 +243,30 @@ mod tests {
         );
 
         let live = sample_message_event(&realm, &human, &content, 13);
+        #[cfg(feature = "sqlite")]
+        {
+            use crate::db::{DatabaseManager, MIGRATIONS};
+            use crate::{DatabaseConfig, DbReplayGuardStore};
+            let db = std::sync::Arc::new(
+                DatabaseManager::connect(&DatabaseConfig {
+                    url: "sqlite://:memory:".into(),
+                    pool_size: 1,
+                })
+                .unwrap(),
+            );
+            db.run_migrations(MIGRATIONS).unwrap();
+            for fresh in [true, false] {
+                let store = DbReplayGuardStore::new(db.clone());
+                let mut restarted = BotCommandConsumer::new(bot.clone(), 10, vec!["ping".into()]);
+                assert_eq!(
+                    restarted
+                        .try_accept_durable(&store, "instance", 600, &live, &content, 11)
+                        .unwrap()
+                        .is_some(),
+                    fresh
+                );
+            }
+        }
         let first = consumer
             .try_accept_in_memory(&live, &content, 11)
             .expect("first delivery above floor should match");

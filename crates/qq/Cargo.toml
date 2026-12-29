@@ -17,6 +17,7 @@ sqlite = ["arkret-bridge-messaging/sqlite"]
 postgres = ["arkret-bridge-messaging/postgres"]
 
 [dependencies]
+zeroize = "1.9"
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 anyhow = { workspace = true }
@@ -29,3 +30,6 @@ tokio = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+arkret-bridge-messaging = { workspace = true, features = ["test-support"] }

@@ -37,6 +37,11 @@
 //! - `full` (= `db` + `web` + `runtime`) and `default` (= `full` + `sqlite`) keep the complete
 //!   bridge process.
 
+#[cfg(all(feature = "sqlite", feature = "postgres"))]
+compile_error!(
+    "select one database backend; for PostgreSQL use --no-default-features --features full,postgres"
+);
+
 pub mod app;
 #[cfg(feature = "managed-authoring")]
 pub mod applet_configuration;
@@ -45,6 +50,7 @@ mod arkret_edge;
 mod authoring;
 pub use arkret_bridge_scheduling::{backoff, queue};
 pub mod blocking;
+#[cfg(feature = "bot-commands")]
 pub mod bot_commands;
 pub mod cache;
 mod completion_delivery;
@@ -56,6 +62,21 @@ mod file_authoring_store;
 #[cfg(feature = "managed-authoring")]
 mod installation_grant;
 pub mod logging;
+
+#[doc(hidden)]
+pub use zeroize::Zeroize;
+
+/// Clear the adapter-owned credential fields when the last owner drops.
+#[macro_export]
+macro_rules! zeroize_on_drop {
+    ($owner:ty, $($field:tt),+ $(,)?) => {
+        impl Drop for $owner {
+            fn drop(&mut self) {
+                $($crate::Zeroize::zeroize(&mut self.$field);)+
+            }
+        }
+    };
+}
 #[cfg(feature = "managed-authoring")]
 pub mod managed_actor_authoring;
 #[cfg(feature = "managed-authoring")]
@@ -135,7 +156,10 @@ where
     let extra = app.clone().webhook_router(ctx.clone())?;
     let internal = app.clone().internal_router(ctx.clone());
 
-    let publication_replayer = {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    {
+        let stop = stop.clone();
         let edge = edge.clone();
         #[cfg(feature = "managed-authoring")]
         let mut device_workers = if edge
@@ -156,66 +180,146 @@ where
         } else {
             None
         };
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-            loop {
-                interval.tick().await;
-                if let Err(error) = edge.retry_pending_publications().await {
-                    tracing::warn!(%error, "publication recovery failed");
+            let recover = async {
+                loop {
+                    interval.tick().await;
+                    if let Err(error) = Box::pin(edge.retry_pending_publications()).await {
+                        tracing::warn!(%error, "publication recovery failed");
+                    }
+                    #[cfg(feature = "managed-authoring")]
+                    if let Some(workers) = device_workers.as_mut()
+                        && let Err(error) = Box::pin(workers.tick()).await
+                    {
+                        tracing::warn!(%error, "native managed Device recovery failed");
+                    }
                 }
-                #[cfg(feature = "managed-authoring")]
-                if let Some(workers) = device_workers.as_mut()
-                    && let Err(error) = workers.tick().await
-                {
-                    tracing::warn!(%error, "native managed Device recovery failed");
-                }
+            };
+            tokio::select! {
+                _ = stop.cancelled() => {},
+                _ = Box::pin(recover) => {},
             }
-        })
-    };
+            #[cfg(feature = "managed-authoring")]
+            if let Some(workers) = device_workers {
+                workers.shutdown().await;
+            }
+            Ok(())
+        });
+    }
 
-    let runtime_row_cleanup = {
+    {
         let db = ctx.db.clone();
-        tokio::spawn(async move {
+        let stop = stop.clone();
+        tasks.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
             loop {
-                interval.tick().await;
-                let db = db.clone();
-                match tokio::task::spawn_blocking(move || db.cleanup_expired_runtime_rows()).await {
-                    Ok(Ok(deleted)) if deleted > 0 => {
-                        tracing::debug!(deleted, "expired runtime rows cleaned");
-                    }
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "expired runtime row cleanup failed");
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "expired runtime row cleanup task failed");
-                    }
+                tokio::select! {
+                    _ = stop.cancelled() => return Ok(()),
+                    _ = interval.tick() => {}
+                }
+                if let Err(error) = db.cleanup_expired_runtime_rows().await {
+                    tracing::warn!(%error, "expired runtime row cleanup failed");
                 }
             }
-        })
-    };
-
-    // 2) web: health/metrics + applet routes + app webhook routes
-    let web = {
-        let ctx = ctx.clone();
-        tokio::spawn(async move { web::serve(ctx, extra, internal).await })
-    };
-
-    // 3) The adapter's own receive loop (gateway/websocket/webhook/poll)
-    let runner = {
-        let ctx = ctx.clone();
-        let app = app.clone();
-        tokio::spawn(async move { app.run(ctx).await })
-    };
-
+        });
+    }
+    tasks.spawn(Box::pin(web::serve(
+        ctx.clone(),
+        extra,
+        internal,
+        stop.clone(),
+    )));
+    {
+        let stop = stop.clone();
+        tasks.spawn(async move {
+            tokio::select! {
+                _ = stop.cancelled() => Ok(()),
+                result = app.run(ctx) => result,
+            }
+        });
+    }
     tracing::info!(bridge = %config.bridge.bridge_id, "arkret bridge started");
+    supervise(tasks, stop, shutdown_signal()).await
+}
 
-    tokio::select! {
-        r = publication_replayer => r.map_err(|e| BridgeError::Runtime(e.to_string()))?,
-        r = runtime_row_cleanup => r.map_err(|e| BridgeError::Runtime(e.to_string()))?,
-        r = web => r.map_err(|e| BridgeError::Runtime(e.to_string()))?,
-        r = runner => r.map_err(|e| BridgeError::Runtime(e.to_string()))?,
+#[cfg(feature = "runtime")]
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term =
+            signal(SignalKind::terminate()).map_err(|e| BridgeError::Runtime(e.to_string()))?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.map_err(|e| BridgeError::Runtime(e.to_string())),
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|e| BridgeError::Runtime(e.to_string()))
+}
+
+#[cfg(feature = "runtime")]
+async fn supervise(
+    mut tasks: tokio::task::JoinSet<Result<()>>,
+    stop: tokio_util::sync::CancellationToken,
+    signal: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let first = tokio::select! {
+        result = signal => result,
+        task = tasks.join_next() => match task {
+            Some(Ok(result)) => result,
+            Some(Err(error)) => Err(BridgeError::Runtime(error.to_string())),
+            None => Ok(()),
+        }
+    };
+    stop.cancel();
+    let drain = async {
+        while let Some(result) = tasks.join_next().await {
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::warn!(?result, "bridge task failed during shutdown");
+            }
+        }
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(15), drain)
+        .await
+        .is_err()
+    {
+        tracing::warn!("forcing remaining bridge tasks to stop");
+        tasks.shutdown().await;
+    }
+    first
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[tokio::test]
+async fn supervisor_releases_listener_and_preserves_first_result() {
+    let mut address = "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap();
+    for iteration in 0..20 {
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        address = listener.local_addr().unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let cancelled = stop.clone();
+        let (done, joined) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            cancelled.cancelled().await;
+            drop(listener);
+            done.send(()).unwrap();
+            Ok(())
+        });
+        tasks.spawn(async move {
+            if iteration % 2 == 0 {
+                Ok(())
+            } else {
+                Err(BridgeError::App("first".into()))
+            }
+        });
+        let result = supervise(tasks, stop, std::future::pending()).await;
+        assert_eq!(result.is_ok(), iteration % 2 == 0);
+        joined.await.unwrap();
     }
 }
 

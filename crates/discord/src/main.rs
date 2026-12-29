@@ -16,5 +16,5 @@ struct AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> Discord bridge",
-    |app: AppConfig, _ctx| { Ok(DiscordApp::new(app.bot_token)) }
+    |app: AppConfig, _ctx| { DiscordApp::new(app.bot_token) }
 );

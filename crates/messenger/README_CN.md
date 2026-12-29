@@ -1,5 +1,7 @@
 # arkret-bridge-messenger
 
+平台回调路径为 `/webhooks/messenger`。
+
 `bridge.tenant_id` 必须是主页 ID。验签后按主页与接收方核对来源，原消息号下保留正文、父消息引用和多个可下载附件。
 
 Rust 实现的 **arkret ⇄ Messenger** 桥接(通用 / Facebook Messenger)。基于共享核心
@@ -38,9 +40,5 @@ cargo run -p arkret-bridge-messenger -- --config config.yaml
 - `app.verify_token`:webhook 验证令牌(GET 握手比对)。
 - `app.app_secret`:Meta App Secret,必填;POST 投递用 `X-Hub-Signature-256` 校验。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。
-
-## 待办
-
-- Messenger webhook(验证握手 + `messages` 事件解析)已接入(`webhook_router`)。
 
 契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

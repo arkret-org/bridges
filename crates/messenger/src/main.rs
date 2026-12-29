@@ -27,6 +27,7 @@ struct AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> Messenger bridge",
+    "webhooks/messenger",
     |app: AppConfig, _ctx| {
         Ok(MessengerApp::new(
             app.page_access_token,

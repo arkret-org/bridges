@@ -26,11 +26,21 @@ pub struct DiscordApp {
     http: Arc<Http>,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(DiscordApp, token);
+
 impl DiscordApp {
-    pub fn new(token: impl Into<String>) -> Self {
+    pub fn new(token: impl Into<String>) -> Result<Self> {
         let token = token.into();
-        let http = Arc::new(Http::new(&token));
-        Self { token, http }
+        let http = Arc::new(Self::client(&token)?);
+        Ok(Self { token, http })
+    }
+
+    fn client(token: &str) -> Result<Http> {
+        let client =
+            arkret_bridge_messaging::transport::bot_client(std::time::Duration::from_secs(30))?;
+        Ok(serenity::http::HttpBuilder::new(token)
+            .client(client)
+            .build())
     }
 }
 
@@ -60,10 +70,11 @@ impl MessageBridge for DiscordApp {
             | GatewayIntents::DIRECT_MESSAGES
             | GatewayIntents::MESSAGE_CONTENT;
 
-        let mut client = serenity::Client::builder(&self.token, intents)
-            .event_handler(Handler { ctx })
-            .await
-            .map_err(|e| discord_error("Serenity client setup", e))?;
+        let mut client =
+            serenity::client::ClientBuilder::new_with_http(Self::client(&self.token)?, intents)
+                .event_handler(Handler { ctx })
+                .await
+                .map_err(|e| discord_error("Serenity client setup", e))?;
 
         client
             .start()

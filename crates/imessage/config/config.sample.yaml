@@ -2,8 +2,8 @@
 bridge:
   bridge_id: "imessage"
   tenant_id: "CHANGE_ME_EXTERNAL_INSTANCE_ID"
-  port: 9112
-  webhook_bind: "0.0.0.0"
+  port: 9212
+  webhook_bind: "127.0.0.1"
   admin_bind: "127.0.0.1"
   admin_port: 10112
   disable_deletion_forwarding: false
@@ -65,5 +65,4 @@ logging:
 app:
   gateway_url: "http://127.0.0.1:1234"
   password: "CHANGE_ME_GATEWAY_PASSWORD"
-  callback_port: 9212
   callback_key: "CHANGE_ME_RANDOM_CALLBACK_KEY_32_OR_MORE"

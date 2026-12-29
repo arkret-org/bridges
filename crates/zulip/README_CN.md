@@ -1,5 +1,7 @@
 # arkret-bridge-zulip
 
+以 `bridge.tenant_id` 标识站点，使用 `app.site`、`app.bot_email` 和 `app.api_key` 主动轮询。事件请求超时为 120 秒，其余 API 为 30 秒，无需 HTTP 消息回调。
+
 订阅原始 Markdown，按出现顺序将同源 `user_uploads` 的链接与图片合到原消息。公开频道映射使用 `<stream_id>/<完整话题>`，私聊使用 `pm/<user_id>`。群组私聊没有独立门户时不投递，避免误投到个人频道。
 
 Rust 实现的 **arkret ⇄ Zulip** 桥接。基于共享核心 [`arkret-bridge-runtime`](../runtime) + [`arkret-bridge-messaging`](../messaging),
@@ -32,11 +34,5 @@ cargo run -p arkret-bridge-zulip -- --config config.yaml
 - `app.site`:Zulip 站点基址,如 `https://your-org.zulipchat.com`(无尾斜杠)。
 - `app.bot_email` / `app.api_key`:Zulip bot 凭据(用于 register/events/messages 的 basic auth)。
 - `database.url`:`sqlite://...` / `postgres://...`(对应 feature)。
-
-## 待完善(TODO)
-
-- event queue 失效(`BAD_EVENT_QUEUE_ID`)时会跳出当前轮询并重新 register。
-- `app_channel` 的频道键格式(stream_id vs `pm/<id>`)需与 messaging 的频道↔realm 映射约定对齐。
-- stream 出站消息的 `topic` 当前用占位值 `arkret`。
 
 契约与共享层约束见 [bridge-contract.md](../../docs/bridge-contract.md)。

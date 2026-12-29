@@ -15,14 +15,27 @@ impl ManagedDeviceRuntime {
             .await?
             .is_some())
     }
-    pub(super) async fn endpoint_active(&self, device: &ManagedDevice) -> Result<bool> {
+    pub(super) async fn endpoint_active(
+        &self,
+        device: &ManagedDevice,
+    ) -> std::result::Result<bool, &'static str> {
         use arkret_models_applet::RealmActorStatusSetPayloadState::Active;
-        let state = self.control_state(&device.actor_id).await?;
-        let (_, _, record) = self.accepted_device_record(device).await?;
+        let state = self
+            .control_state(&device.actor_id)
+            .await
+            .map_err(|_| "control_query")?;
+        let (_, _, record) = self
+            .accepted_device_record(device)
+            .await
+            .map_err(|_| "device_material")?;
         Ok(state.governance_status == Active
             && state.owner_status == Active
-            && state.active_endpoint_keys.contains(&payload(&record)?)
+            && state
+                .active_endpoint_keys
+                .contains(&payload(&record).map_err(|_| "device_material")?)
             && state.registration_ref
-                == crate::managed_authoring::creation_payload(&record.creation)?.registration_ref)
+                == crate::managed_authoring::creation_payload(&record.creation)
+                    .map_err(|_| "device_material")?
+                    .registration_ref)
     }
 }

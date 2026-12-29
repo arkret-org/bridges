@@ -16,5 +16,5 @@ struct AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> Telegram bridge",
-    |app: AppConfig, _ctx| { Ok(TelegramApp::new(app.bot_token)) }
+    |app: AppConfig, _ctx| { TelegramApp::new(app.bot_token) }
 );

@@ -12,19 +12,12 @@ use crate::imessage::IMessageApp;
 struct AppConfig {
     gateway_url: String,
     password: String,
-    callback_port: u16,
     callback_key: String,
 }
 
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> iMessage bridge",
-    |app: AppConfig, _ctx| {
-        IMessageApp::new(
-            app.gateway_url,
-            app.password,
-            app.callback_port,
-            app.callback_key,
-        )
-    }
+    "webhooks/imessage",
+    |app: AppConfig, _ctx| { IMessageApp::new(app.gateway_url, app.password, app.callback_key,) }
 );

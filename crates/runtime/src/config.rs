@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{BridgeError, Result};
 
 /// Top-level configuration.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Config {
     pub bridge: BridgeConfig,
     pub arkret: ArkretConfig,
@@ -51,18 +51,17 @@ pub struct BridgeConfig {
     /// expected to face the platform callbacks (behind a reverse proxy).
     #[serde(default = "default_webhook_bind")]
     pub webhook_bind: String,
-    /// Internal admin/edge listen port. The trusted applet protocol plane
-    /// (`/_arkret/edge/applets/*`) and the ops plane (`/health` + `/metrics`)
-    /// bind here, separated from the public webhook plane so that "no reverse
-    /// proxy configured" still yields plane isolation by default. When omitted,
-    /// it falls back to `port + 1000`.
+    /// Station-facing Applet protocol listener. Defaults to port + 1000.
     #[serde(default)]
     pub admin_port: Option<u16>,
-    /// Internal bind address for the applet protocol plane and the ops plane.
+    /// Internal bind address for the applet protocol plane.
     /// Defaults to `127.0.0.1` (loopback) so these planes are not reachable from
     /// the public network unless an operator explicitly opens them.
     #[serde(default = "default_admin_bind")]
     pub admin_bind: String,
+    /// Health, metrics and operator commands are always loopback-only.
+    #[serde(default)]
+    pub ops_port: Option<u16>,
     /// Per-source-IP rate limiting on the public webhook plane. Enabled by
     /// default with a deliberately generous quota; disable or widen it when a
     /// fronting reverse proxy already rate-limits, or when a platform's
@@ -90,6 +89,9 @@ pub struct WebhookRateLimitConfig {
     /// Window length in seconds.
     #[serde(default = "default_rate_limit_window_secs")]
     pub window_secs: u16,
+    #[cfg(feature = "runtime")]
+    #[serde(default)]
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 impl Default for WebhookRateLimitConfig {
@@ -98,6 +100,8 @@ impl Default for WebhookRateLimitConfig {
             enabled: default_rate_limit_enabled(),
             max_request_count: default_rate_limit_requests(),
             window_secs: default_rate_limit_window_secs(),
+            #[cfg(feature = "runtime")]
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -120,7 +124,7 @@ impl BridgeConfig {
 
     /// The effective internal admin/edge port. When `admin_port` is unset it
     /// falls back to `port + 1000` (saturating), keeping the applet protocol
-    /// plane and the ops plane on a distinct, predictable internal port so the
+    /// plane on a distinct, predictable internal port so the
     /// default loopback bind does not collide with the public webhook plane.
     pub fn effective_admin_port(&self) -> u16 {
         self.admin_port
@@ -218,6 +222,20 @@ pub struct ManagedDeviceBootstrapConfig {
 }
 
 impl ManagedDeviceBootstrapConfig {
+    #[cfg(feature = "managed-authoring")]
+    pub(crate) fn normalized(
+        &self,
+    ) -> Result<(Vec<arkret_wire::CapabilityActionId>, jiff::SignedDuration)> {
+        self.validate()?;
+        let seconds = i64::try_from(self.lifetime_seconds).map_err(|_| {
+            BridgeError::Config("managed Device lifetime exceeds the clock range".into())
+        })?;
+        let mut actions = self.actions.clone();
+        actions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        actions.dedup();
+        Ok((actions, jiff::SignedDuration::from_secs(seconds)))
+    }
+
     /// Validate shared local host settings before any Device operation starts.
     pub fn validate(&self) -> Result<()> {
         if self.actions.is_empty() || self.lifetime_seconds == 0 {
@@ -253,6 +271,17 @@ impl ManagedActorAuthoringConfig {
         })
     }
 }
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("bridge_id", &self.bridge.bridge_id)
+            .finish_non_exhaustive()
+    }
+}
+
+crate::zeroize_on_drop!(ManagedActorAuthoringConfig, key_encryption_key_hex);
+crate::zeroize_on_drop!(ArkretConfig, signing_key_seed_hex);
 
 impl fmt::Debug for ManagedActorAuthoringConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -359,13 +388,21 @@ impl fmt::Debug for ArkretConfig {
 
 /// Database configuration. `url` looks like `sqlite://bridge.db` /
 /// `postgres://...`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
     #[serde(default = "default_db_url")]
     pub url: String,
     #[serde(default = "default_pool_size")]
     pub pool_size: u32,
+}
+
+impl fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("pool_size", &self.pool_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for DatabaseConfig {
@@ -609,6 +646,18 @@ arkret:
 {extra}
 "##
         )
+    }
+
+    #[test]
+    fn debug_does_not_disclose_app_database_or_signing_credentials() {
+        let yaml = minimal_config(
+            "app:\n  secret: sensitive\ndatabase:\n  url: postgres://user:sensitive@localhost/db",
+        );
+        let cfg = Config::from_yaml_with_base_dir(&yaml, None).unwrap();
+        let printed = format!("{cfg:?} {:?} {:?}", cfg.database, cfg.arkret);
+        for forbidden in ["sensitive", &"11".repeat(32), &"22".repeat(32)] {
+            assert!(!printed.contains(forbidden));
+        }
     }
 
     #[test]

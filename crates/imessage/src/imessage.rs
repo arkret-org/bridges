@@ -20,31 +20,27 @@ pub struct IMessageApp {
     gateway_url: String,
     http: arkret_bridge_messaging::runtime::VendorHttp,
     password: String,
-    callback_port: u16,
     callback_key: String,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(IMessageApp, password, callback_key);
+
 impl IMessageApp {
-    pub fn new(
-        gateway_url: String,
-        password: String,
-        callback_port: u16,
-        callback_key: String,
-    ) -> Result<Self> {
+    pub fn new(gateway_url: String, password: String, callback_key: String) -> Result<Self> {
         if password.trim().is_empty()
-            || callback_port == 0
             || callback_key.len() < 32
             || !callback_key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         {
-            return Err(BridgeError::Config("BlueBubbles requires a password, callback port and a URL-safe random key (32+ characters)".into()));
+            return Err(BridgeError::Config(
+                "BlueBubbles requires a password and a URL-safe random key (32+ characters)".into(),
+            ));
         }
         Ok(Self {
             http: arkret_bridge_messaging::runtime::VendorHttp::loopback(&gateway_url)?,
             gateway_url,
             password,
-            callback_port,
             callback_key,
         })
     }
@@ -150,13 +146,18 @@ impl MessageBridge for IMessageApp {
         Ok(())
     }
 
-    async fn run(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<()> {
-        // Never attach this callback to the shared public listener.
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.callback_port));
-        let listener = TcpListener::new(addr)
-            .try_bind()
-            .await
-            .map_err(|e| BridgeError::Config(format!("BlueBubbles callback bind failed: {e}")))?;
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<Router>> {
+        let bridge = &ctx.core().config.bridge;
+        if !bridge
+            .webhook_bind
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+            || bridge.port == 0
+        {
+            return Err(BridgeError::Config(
+                "BlueBubbles callback requires a loopback address and port".into(),
+            ));
+        }
         let router = Router::with_path("webhooks/imessage")
             .hoop(affix_state::inject(IMessageWebhookState {
                 replay: ctx.replay_window(Duration::from_secs(86400)),
@@ -164,10 +165,7 @@ impl MessageBridge for IMessageApp {
                 app: self,
             }))
             .post(imessage_delivery);
-        Server::new(listener)
-            .try_serve(router)
-            .await
-            .map_err(|e| BridgeError::Runtime(format!("BlueBubbles listener: {e}")))
+        Ok(Some(router))
     }
 }
 
@@ -183,7 +181,12 @@ async fn imessage_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let Some(state) = webhook::require_state::<IMessageWebhookState>(depot, res) else {
         return;
     };
-    let supplied = req.query::<String>("secret").unwrap_or_default();
+    let supplied = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
     if !webhook::constant_time_eq(supplied.as_bytes(), state.app.callback_key.as_bytes()) {
         webhook::unauthorized(res, "Invalid BlueBubbles callback key");
         return;
@@ -203,6 +206,27 @@ async fn imessage_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
         webhook::bad_request(res, "Invalid message GUID");
         return;
     };
+    if event_kind == BlueBubblesWebhookKind::NewMessage {
+        webhook::verified_delivery(
+            &state.ctx,
+            &state.replay,
+            json!(["new-message", guid]),
+            res,
+            async move |res| Box::pin(corroborate(state, guid, event_kind, res)).await,
+        )
+        .await;
+    } else {
+        // The version of an edit or retraction is only known after readback.
+        Box::pin(corroborate(state, guid, event_kind, res)).await;
+    }
+}
+
+async fn corroborate(
+    state: &IMessageWebhookState,
+    guid: &str,
+    event_kind: BlueBubblesWebhookKind,
+    res: &mut Response,
+) {
     let base = state.app.gateway_url.trim_end_matches('/');
     let lookup: Result<Value> = async {
         let request = state
@@ -386,4 +410,85 @@ fn imessage_change(
             change,
         },
     ))
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[tokio::test]
+async fn refuses_public_bind_query_credentials_and_failed_readback() {
+    use arkret_bridge_messaging::test_support::{config, context};
+    use salvo::test::TestClient;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut cfg = config();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let key = "a".repeat(32);
+    let app = Arc::new(IMessageApp::new(base, "password".into(), key.clone()).unwrap());
+    assert!(
+        app.clone()
+            .webhook_router(context::<IMessageApp>(cfg.clone()).await)
+            .is_err()
+    );
+    cfg.bridge.webhook_bind = "127.0.0.1".into();
+    let service = salvo::Service::new(
+        app.webhook_router(context::<IMessageApp>(cfg).await)
+            .unwrap()
+            .unwrap(),
+    );
+    let url = "http://bridge.example/webhooks/imessage";
+    let rejected = TestClient::post(format!("{url}?secret={key}"))
+        .body("{}")
+        .send(&service)
+        .await;
+    assert_eq!(rejected.status_code, Some(StatusCode::UNAUTHORIZED));
+    let task = tokio::spawn(async move {
+        let (mut io, _) = server.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(io.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(b"GET /api/v1/message/abc?"));
+        io.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let response = TestClient::post(url)
+        .add_header("authorization", format!("Bearer {key}"), true)
+        .json(&json!({"type":"new-message","data":{"guid":"abc"}}))
+        .send(&service)
+        .await;
+    assert_eq!(response.status_code, Some(StatusCode::BAD_REQUEST));
+    task.await.unwrap();
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[tokio::test]
+async fn repeated_creation_uses_one_gateway_read() {
+    use arkret_bridge_messaging::test_support::{config, context, serve_evidence};
+    use salvo::test::TestClient;
+    let mut cfg = config();
+    cfg.bridge.bridge_id = "imessage".into();
+    cfg.bridge.webhook_bind = "127.0.0.1".into();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let (calls, mock) = serve_evidence(server, |path| {
+        assert!(path.starts_with("/api/v1/message/abc?"));
+        json!({"data":{"guid":"abc","isFromMe":true}})
+    });
+    let key = "a".repeat(32);
+    let app = Arc::new(IMessageApp::new(base, "password".into(), key.clone()).unwrap());
+    let service = salvo::Service::new(
+        app.webhook_router(context::<IMessageApp>(cfg).await)
+            .unwrap()
+            .unwrap(),
+    );
+    for _ in 0..2 {
+        let response = TestClient::post("http://bridge.example/webhooks/imessage")
+            .add_header("authorization", format!("Bearer {key}"), true)
+            .json(&json!({"type":"new-message","data":{"guid":"abc"}}))
+            .send(&service)
+            .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+    mock.abort();
 }

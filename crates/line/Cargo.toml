@@ -30,4 +30,5 @@ tracing = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+arkret-bridge-messaging = { workspace = true, features = ["test-support"] }
 salvo = { workspace = true, features = ["test"] }

@@ -417,12 +417,21 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "explicit growth benchmark: 1k/10k/100k immediate durable commits"]
     fn indexed_journal_growth_1000_10000_100000() {
+        check_journal_growth(100_000);
+    }
+
+    #[test]
+    fn journal_growth_smoke() {
+        check_journal_growth(1_000);
+    }
+
+    fn check_journal_growth(count: u64) {
         let path = path();
         let store = FileAuthoringStore::new(path.clone()).unwrap();
         let started = std::time::Instant::now();
         let payload = "x".repeat(1024);
         let mut previous = None;
-        for n in 1..=100_000_u64 {
+        for n in 1..=count {
             let next = n.to_string();
             let operation = format!("operation/{n:08}");
             assert!(

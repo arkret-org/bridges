@@ -25,6 +25,8 @@ pub struct LineApp {
     channel_secret: String,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(LineApp, channel_access_token, channel_secret);
+
 impl LineApp {
     pub fn new(channel_access_token: impl Into<String>, channel_secret: impl Into<String>) -> Self {
         Self {
@@ -254,11 +256,7 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
         if matches!(msg_type, "image" | "video" | "audio" | "file") {
             // The content id is the message id; the binary is fetched from the
             // LINE content endpoint.
-            let Some(content_id) = webhook::non_empty_string_at(event, "/message/id") else {
-                tracing::warn!("LINE media event missing content message id; skipping");
-                continue;
-            };
-            if !content_id
+            if !message_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             {
@@ -273,7 +271,7 @@ async fn line_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response)
                 &channel,
                 &user,
                 &message_id,
-                forward_line_media(state, &channel, &user, &message_id, &content_id, filename),
+                forward_line_media(state, &channel, &user, &message_id, filename),
             )
             .await
                 == webhook::SubmitResponseBody::Retry;
@@ -320,10 +318,9 @@ async fn forward_line_media(
     channel: &str,
     user: &str,
     message_id: &str,
-    content_id: &str,
     filename: Option<String>,
 ) -> Result<String> {
-    let url = format!("https://api-data.line.me/v2/bot/message/{content_id}/content");
+    let url = format!("https://api-data.line.me/v2/bot/message/{message_id}/content");
     let inbound = InboundAppMessage {
         mentioned_users: Vec::new(),
         reply_to_id: None,

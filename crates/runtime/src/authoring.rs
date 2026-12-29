@@ -21,6 +21,18 @@ use crate::{BridgeError, Result};
 /// File deployments have one process owner; SQL deployments support concurrent processes.
 pub trait AuthoringStore: Send + Sync + 'static {
     fn load(&self, key: &str) -> Result<Option<String>>;
+
+    /// Return existing rows for a bounded set of keys. Embedded hosts can
+    /// keep their point-read implementation, SQL hosts can fetch one snapshot.
+    fn load_many(&self, keys: &[String]) -> Result<BTreeMap<String, String>> {
+        let mut rows = BTreeMap::new();
+        for key in keys {
+            if let Some(raw) = self.load(key)? {
+                rows.insert(key.clone(), raw);
+            }
+        }
+        Ok(rows)
+    }
     fn compare_exchange_batch(
         &self,
         expected: &[(String, Option<String>)],
@@ -376,19 +388,36 @@ impl AuthoringJournal {
         let store = self.store.clone();
         crate::run_blocking(move || {
             let mut result = Vec::new();
-            for (key, operation) in store.entries_with_prefix("pending/")? {
-                let raw = key
-                    .strip_prefix("pending/")
-                    .ok_or_else(|| BridgeError::Database("invalid pending index".into()))?;
-                let (scope, indexed): (String, String) = serde_json::from_str(raw)?;
-                if indexed != operation {
-                    return Err(BridgeError::Database("pending index mismatch".into()));
+            let pending = store.entries_with_prefix("pending/")?;
+            // Keep even SQLite builds with a 999-variable limit below budget.
+            for batch in pending.chunks(256) {
+                let mut keys = Vec::with_capacity(batch.len() * 3);
+                let mut scopes = Vec::with_capacity(batch.len());
+                for (key, operation) in batch {
+                    let raw = key
+                        .strip_prefix("pending/")
+                        .ok_or_else(|| BridgeError::Database("invalid pending index".into()))?;
+                    let (scope, indexed): (String, String) = serde_json::from_str(raw)?;
+                    if &indexed != operation {
+                        return Err(BridgeError::Database("pending index mismatch".into()));
+                    }
+                    keys.push(key.clone());
+                    keys.push(operation_key(&scope, operation)?);
+                    keys.push(result_key(&scope, operation)?);
+                    scopes.push(scope);
                 }
-                // A concurrent completion can remove the pending index after this scan.
-                if let Some(record) = load_operation(store.as_ref(), &scope, &operation)?
-                    && record.committed.is_none()
-                {
-                    result.push(record.authored);
+                let mut rows = store.load_many(&keys)?;
+                for (scope, triple) in scopes.into_iter().zip(keys.as_chunks::<3>().0) {
+                    // A concurrent settlement may have removed the index after the scan.
+                    if !rows.contains_key(&triple[0]) {
+                        continue;
+                    }
+                    if let Some(raw) = rows.remove(&triple[1]) {
+                        let record = decode_operation(&scope, &raw, rows.remove(&triple[2]))?;
+                        if record.committed.is_none() {
+                            result.push(record.authored);
+                        }
+                    }
                 }
             }
             Ok(result)
@@ -405,8 +434,12 @@ fn load_operation(
     let Some(raw) = store.load(&operation_key(scope, operation)?)? else {
         return Ok(None);
     };
-    let mut record: PublicationRecord = serde_json::from_str(&raw)?;
-    record.result_raw = store.load(&result_key(scope, operation)?)?;
+    decode_operation(scope, &raw, store.load(&result_key(scope, operation)?)?).map(Some)
+}
+
+fn decode_operation(scope: &str, raw: &str, result: Option<String>) -> Result<PublicationRecord> {
+    let mut record: PublicationRecord = serde_json::from_str(raw)?;
+    record.result_raw = result;
     let raw = record
         .result_raw
         .as_ref()
@@ -416,7 +449,7 @@ fn load_operation(
     record.committed = result.committed;
     record.observation_count = result.observation_count;
     record.validate(scope)?;
-    Ok(Some(record))
+    Ok(record)
 }
 
 impl PublicationRecord {
@@ -582,6 +615,20 @@ impl DbAuthoringStore {
 }
 #[cfg(feature = "db")]
 impl AuthoringStore for DbAuthoringStore {
+    fn load_many(&self, keys: &[String]) -> Result<BTreeMap<String, String>> {
+        self.db.block_on(async {
+            use diesel::prelude::*;
+            use horme::RunQueryDsl;
+            use schema::authoring_journal::dsl;
+            let mut conn = self.db.queries();
+            let rows: Vec<(String, String)> = dsl::authoring_journal
+                .filter(dsl::entry_key.eq_any(keys))
+                .select((dsl::entry_key, dsl::entry_value))
+                .load(&mut conn)
+                .await?;
+            Ok(rows.into_iter().collect())
+        })
+    }
     fn load(&self, key: &str) -> Result<Option<String>> {
         self.db.block_on(async {
             use diesel::prelude::*;
@@ -742,5 +789,11 @@ mod database_tests {
         );
         assert_eq!(store.load("guard-only").unwrap(), None);
         assert_eq!(store.entries_with_prefix("operation/").unwrap().len(), 1);
+        let mut keys: Vec<String> = (0..766).map(|i| format!("absent/{i}")).collect();
+        keys.extend(["operation/a".into(), "head/a".into()]);
+        let rows = store.load_many(&keys).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows["operation/a"], "exact signed bytes");
+        assert_eq!(rows["head/a"], "pending");
     }
 }

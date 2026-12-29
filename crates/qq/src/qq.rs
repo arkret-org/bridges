@@ -30,6 +30,8 @@ pub struct OneBot {
     signing_secret: String,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(OneBot, access_token, signing_secret);
+
 impl OneBot {
     pub fn new(
         onebot_url: impl Into<String>,
@@ -178,6 +180,8 @@ struct QqWebhookState {
     /// validly signed event is accepted at most once inside the window.
     replay: Arc<webhook::ReplayWindow>,
 }
+
+arkret_bridge_messaging::runtime::zeroize_on_drop!(QqWebhookState, signing_secret);
 
 #[handler]
 async fn qq_delivery(req: &mut Request, depot: &mut Depot, res: &mut Response) {
@@ -384,6 +388,46 @@ fn qq_text(body: &Value) -> std::result::Result<(String, Vec<String>), String> {
     ))
 }
 
+pub enum QqApp {
+    OneBot(OneBot),
+    Official(crate::official::Official),
+}
+
+#[async_trait]
+impl MessageBridge for QqApp {
+    fn supports_ghost_mentions(&self) -> bool {
+        matches!(self, Self::OneBot(_))
+    }
+    fn name(&self) -> &str {
+        match self {
+            Self::OneBot(_) => "qq",
+            Self::Official(_) => "qq-official",
+        }
+    }
+    async fn send_to_app(
+        &self,
+        ctx: Arc<MessageContext>,
+        msg: OutboundAppMessage,
+    ) -> Result<AppMessageRef> {
+        match self {
+            Self::OneBot(app) => app.send_to_app(ctx, msg).await,
+            Self::Official(app) => app.send(&ctx, msg).await,
+        }
+    }
+    async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
+        match self {
+            Self::OneBot(app) => app.redact_in_app(ctx, channel, id).await,
+            Self::Official(app) => app.redact(&ctx, channel, id).await,
+        }
+    }
+    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
+        match self.as_ref() {
+            Self::OneBot(app) => app.router(ctx),
+            Self::Official(app) => Ok(Some(app.router(ctx))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,45 +495,5 @@ mod tests {
         assert!(qq_send_ok(&json!({"status": "ok", "retcode": 0})));
         assert!(!qq_send_ok(&json!({"status": "failed", "retcode": 100})));
         assert!(!qq_send_ok(&json!({"status": "ok"})));
-    }
-}
-
-pub enum QqApp {
-    OneBot(OneBot),
-    Official(crate::official::Official),
-}
-
-#[async_trait]
-impl MessageBridge for QqApp {
-    fn supports_ghost_mentions(&self) -> bool {
-        matches!(self, Self::OneBot(_))
-    }
-    fn name(&self) -> &str {
-        match self {
-            Self::OneBot(_) => "qq",
-            Self::Official(_) => "qq-official",
-        }
-    }
-    async fn send_to_app(
-        &self,
-        ctx: Arc<MessageContext>,
-        msg: OutboundAppMessage,
-    ) -> Result<AppMessageRef> {
-        match self {
-            Self::OneBot(app) => app.send_to_app(ctx, msg).await,
-            Self::Official(app) => app.send(&ctx, msg).await,
-        }
-    }
-    async fn redact_in_app(&self, ctx: Arc<MessageContext>, channel: &str, id: &str) -> Result<()> {
-        match self {
-            Self::OneBot(app) => app.redact_in_app(ctx, channel, id).await,
-            Self::Official(app) => app.redact(&ctx, channel, id).await,
-        }
-    }
-    fn webhook_router(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<Option<salvo::Router>> {
-        match self.as_ref() {
-            Self::OneBot(app) => app.router(ctx),
-            Self::Official(app) => Ok(Some(app.router(ctx))),
-        }
     }
 }

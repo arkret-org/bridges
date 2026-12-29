@@ -59,6 +59,13 @@ pub struct WhatsAppApp {
     graph_api_version: String,
 }
 
+arkret_bridge_messaging::runtime::zeroize_on_drop!(
+    WhatsAppApp,
+    access_token,
+    verify_token,
+    app_secret
+);
+
 impl WhatsAppApp {
     pub fn new(
         phone_number_id: impl Into<String>,
@@ -291,8 +298,7 @@ async fn whatsapp_delivery(req: &mut Request, depot: &mut Depot, res: &mut Respo
                     )
                     .await;
                     if outcome == webhook::SubmitResponseBody::Retry {
-                        webhook::submission_retry(res);
-                        return;
+                        retry = true;
                     }
                     continue;
                 }

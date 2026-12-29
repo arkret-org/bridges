@@ -18,7 +18,7 @@ postgres = ["arkret-bridge-messaging/postgres"]
 
 [dependencies]
 anyhow = { workspace = true }
-arkret-bridge-messaging = { workspace = true, default-features = false }
+arkret-bridge-messaging = { workspace = true, features = ["vendor-ws"], default-features = false }
 async-trait = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }

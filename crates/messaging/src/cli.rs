@@ -6,49 +6,72 @@ where
     F: FnOnce(Arc<MessageContext>) -> Result<M>,
 {
     let instance = bridge_tenant(&config);
+    if instance.trim().is_empty() || instance.trim() != instance {
+        return Err(BridgeError::Config(
+            "bridge.tenant_id must be present without surrounding whitespace".into(),
+        ));
+    }
     arkret_wire::validate_bounded_non_typed_identifier(&instance, 256).map_err(|_| {
         BridgeError::Config("bridge.tenant_id must identify the external instance".into())
     })?;
-    runtime::run_bridge(config, move |core_ctx: Arc<BridgeContext>| {
-        let store = Arc::new(MessageStore::new(
-            core_ctx.db.clone(),
-            bridge_protocol(&core_ctx.config),
-            bridge_tenant(&core_ctx.config),
-        )?);
-        let messaging_config = messaging_config(&core_ctx.config)?;
-        // Apply any static channel↔realm mappings from configuration so a bridge
-        // is operable out of the box without hand-written SQL.
-        for mapping in &messaging_config.mappings {
-            store.upsert_channel_realm(
-                &mapping.app_channel,
-                &mapping.realm_id,
-                mapping.alias.as_deref(),
-            )?;
-        }
-        let ctx = Arc::new(MessageContext::new(core_ctx, store, M::INBOUND_MARKDOWN)?);
-        let user = Arc::new(factory(ctx.clone())?);
-        ctx.core().set_resolver(Arc::new(MessageResolver::new(
-            ctx.store.clone(),
-            &ctx.core().config,
-            user.capabilities().max_native_attachments > 0,
-        )));
-        Ok(MessageAdapter { user, ctx })
-    })
+    Box::pin(runtime::run_bridge(
+        config,
+        move |core_ctx: Arc<BridgeContext>| {
+            let store = Arc::new(MessageStore::new(
+                core_ctx.db.clone(),
+                bridge_protocol(&core_ctx.config),
+                bridge_tenant(&core_ctx.config),
+            )?);
+            let messaging_config = messaging_config(&core_ctx.config)?;
+            // Apply any static channel↔realm mappings from configuration so a bridge
+            // is operable out of the box without hand-written SQL.
+            for mapping in &messaging_config.mappings {
+                store.upsert_channel_realm(
+                    &mapping.app_channel,
+                    &mapping.realm_id,
+                    mapping.alias.as_deref(),
+                )?;
+            }
+            let ctx = Arc::new(MessageContext::new(core_ctx, store, M::INBOUND_MARKDOWN)?);
+            let user = Arc::new(factory(ctx.clone())?);
+            ctx.core().set_resolver(Arc::new(MessageResolver::new(
+                ctx.store.clone(),
+                &ctx.core().config,
+                user.capabilities().max_native_attachments > 0,
+            )));
+            Ok(MessageAdapter { user, ctx })
+        },
+    ))
     .await
 }
 
-fn provider_config<C: serde::de::DeserializeOwned>(config: &runtime::Config) -> anyhow::Result<C> {
-    let app = match &config.app {
+pub(crate) fn provider_config<C: serde::de::DeserializeOwned>(
+    config: &mut runtime::Config,
+) -> anyhow::Result<C> {
+    let app = match config.app.take() {
         Value::Null => json!({}),
-        value => value.clone(),
+        value => value,
     };
+    fn validate_fields(value: &Value) -> anyhow::Result<()> {
+        if let Some(fields) = value.as_object() {
+            for (key, field) in fields {
+                anyhow::ensure!(
+                    !field.as_str().is_some_and(|s| s.trim().is_empty()),
+                    "config.app field {key} cannot be blank"
+                );
+                validate_fields(field)?;
+            }
+        }
+        Ok(())
+    }
+    validate_fields(&app)?;
     serde_json::from_value(app).map_err(|e| anyhow::anyhow!("config.app is invalid: {e}"))
 }
 
 /// Parse the same product and adapter fields used by the CLI, without opening
 /// a database or treating sample credentials as deployment authority.
 pub fn check_sample<C: serde::de::DeserializeOwned>(path: &str) -> anyhow::Result<()> {
-    let config = runtime::Config::load(path)?;
+    let mut config = runtime::Config::load(path)?;
     messaging_config(&config)?;
     messaging_bridge_config(&config)?;
     AppletId::new(config.arkret.applet_id.clone())?;
@@ -59,17 +82,30 @@ pub fn check_sample<C: serde::de::DeserializeOwned>(path: &str) -> anyhow::Resul
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("missing sample Device actions"))?
         .validate()?;
-    provider_config::<C>(&config)?;
+    provider_config::<C>(&mut config)?;
     Ok(())
 }
 
 /// Generate the shared CLI entry point and a typed check for the shipped sample.
 #[macro_export]
 macro_rules! declare_bridge {
+    ($config:ty, $about:literal, $route:literal, $factory:expr $(,)?) => {
+        $crate::declare_bridge!($config, $about, $factory);
+        #[cfg(all(test, feature = "sqlite"))]
+        #[tokio::test]
+        async fn rejects_missing_and_forged_callback_credentials() {
+            $crate::test_support::rejects_invalid_callbacks::<$config, _, _>(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/config/config.sample.yaml"),
+                $route,
+                $factory,
+            )
+            .await;
+        }
+    };
     ($config:ty, $about:literal, $factory:expr $(,)?) => {
         #[tokio::main]
         async fn main() -> anyhow::Result<()> {
-            $crate::bridge_main::<$config, _, _>($about, $factory).await
+            Box::pin($crate::bridge_main::<$config, _, _>($about, $factory)).await
         }
         #[test]
         fn sample_configuration() -> anyhow::Result<()> {
@@ -146,7 +182,7 @@ where
         .get_one::<String>("config")
         .expect("config has a default value");
 
-    let config = runtime::Config::load(config_path)?;
+    let mut config = runtime::Config::load(config_path)?;
     runtime::logging::init(&config.logging);
     if let Some(args) = matches.subcommand_matches("reconcile") {
         let channel =
@@ -191,7 +227,7 @@ where
         return Ok(());
     }
 
-    let app_config = provider_config::<C>(&config)?;
+    let app_config = provider_config::<C>(&mut config)?;
     run_message_bridge(config, move |ctx| factory(app_config, ctx)).await?;
     Ok(())
 }

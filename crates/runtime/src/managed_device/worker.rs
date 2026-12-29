@@ -98,16 +98,25 @@ impl ManagedDeviceWorkers {
                 Box::pin(configurations.recover_accepted_configurations()).await
             }));
         }
-        for worker in self.workers.values_mut() {
-            if !matches!(
-                Box::pin(self.runtime.endpoint_active(&worker.device)).await,
-                Ok(true)
-            ) {
+        use futures::StreamExt as _;
+        let runtime = &self.runtime;
+        futures::stream::iter(self.workers.values_mut().filter(|worker| !worker.retired))
+            .for_each_concurrent(8, |worker| async move {
+                let reason = match Box::pin(runtime.endpoint_active(&worker.device)).await {
+                    Ok(true) => return,
+                    Ok(false) => "inactive",
+                    Err(reason) => reason,
+                };
                 worker.retired = true;
                 worker.reader.retire();
                 worker.task.abort();
-            }
-        }
+                crate::increment_counter(
+                    "arkret_bridge_reader_retirements_total",
+                    [("reason", reason.into())],
+                );
+                tracing::warn!(reason, "managed Device reader stopped after endpoint check");
+            })
+            .await;
         let devices = Box::pin(self.runtime.bootstrap_configured_devices()).await?;
         if !self
             .runtime

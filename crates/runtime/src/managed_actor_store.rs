@@ -75,6 +75,7 @@ impl ManagedActorStore {
             .transpose()
     }
 
+    #[cfg(test)]
     fn completed_managed_actor_authoring(
         &self,
         subject_key: &str,

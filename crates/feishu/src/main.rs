@@ -24,6 +24,7 @@ struct AppConfig {
 arkret_bridge_messaging::declare_bridge!(
     AppConfig,
     "arkret <-> Feishu bridge",
+    "webhooks/feishu",
     |app: AppConfig, ctx| {
         let cache = ctx.token_cache(&format!("feishu:{}", app.app_id));
         Ok(FeishuApp::new(
