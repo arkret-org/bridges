@@ -552,6 +552,17 @@ impl<M: MessageBridge> BridgeApp for MessageAdapter<M> {
         self.user.name()
     }
 
+    async fn run_until_shutdown(
+        self: Arc<Self>,
+        _ctx: Arc<BridgeContext>,
+        stop: runtime::CancellationToken,
+    ) -> Result<()> {
+        self.user
+            .clone()
+            .run_until_shutdown(self.ctx.clone(), stop)
+            .await
+    }
+
     async fn run(self: Arc<Self>, _ctx: Arc<BridgeContext>) -> Result<()> {
         self.user.clone().run(self.ctx.clone()).await
     }

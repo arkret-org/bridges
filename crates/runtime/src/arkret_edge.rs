@@ -82,6 +82,7 @@ pub struct ArkretEdge {
     pub(crate) journal: AuthoringJournal,
     /// Identity of the governance Station this edge submits to. Recorded with
     /// every observed answer so a Station replacement is visible in the journal.
+    #[cfg(any(test, feature = "managed-authoring", feature = "web"))]
     station_id: DidCoreId,
 }
 
@@ -195,6 +196,7 @@ impl ArkretEdge {
             service_actor_id,
             applet_id,
             journal,
+            #[cfg(any(test, feature = "managed-authoring", feature = "web"))]
             station_id,
         })
     }
@@ -333,6 +335,7 @@ impl ArkretEdge {
         self.journal.validate_prepared_creation(command)
     }
 
+    #[cfg(feature = "managed-authoring")]
     pub(crate) fn prepared_managed_actor(
         &self,
         body: &AppletAuthoringTransactionRequestBody,
@@ -342,6 +345,7 @@ impl ArkretEdge {
 
     /// Reverify immutable accepted creation with the roots frozen by this
     /// host. These historical roots grant no current business authority.
+    #[cfg(any(feature = "managed-authoring", feature = "web"))]
     pub(crate) fn retained_managed_actor(
         &self,
         actor: &ActorId,
@@ -355,12 +359,14 @@ impl ArkretEdge {
         )
     }
 
+    #[cfg(feature = "managed-authoring")]
     pub(crate) fn managed_actor_ids(&self) -> Result<Vec<ActorId>> {
         self.journal.managed_actor_ids()
     }
 
     /// Historical creation is shared by local authoring and accepted custody.
     /// It describes the original creator, never the current manager's identity.
+    #[cfg(any(feature = "managed-authoring", feature = "web"))]
     pub(crate) fn retained_actor_creation(
         &self,
         actor: &ActorId,
@@ -617,12 +623,19 @@ impl ArkretEdge {
 
     /// Resume immutable pending Events after a restart. No re-authoring occurs.
     pub async fn retry_pending_publications(&self) -> Result<()> {
-        for event in self.journal.pending_events().await? {
-            if let Err(error) = self.submit_to_station(&event, false).await {
-                tracing::warn!(event_id = %event.event_id(), %error, "publication remains pending");
+        let mut cursor = None;
+        loop {
+            let (events, next) = self.journal.pending_page(cursor).await?;
+            for event in events {
+                if let Err(error) = self.submit_to_station(&event, false).await {
+                    tracing::warn!(event_id = %event.event_id(), %error, "publication remains pending");
+                }
             }
+            if next.is_none() {
+                return Ok(());
+            }
+            cursor = next;
         }
-        Ok(())
     }
 
     /// The selector goes to the current governing Station, authenticated
@@ -849,6 +862,7 @@ impl VerifiedManagedCompletion {
     }
 }
 
+#[cfg(any(feature = "managed-authoring", feature = "web"))]
 fn retained_managed_actor(
     journal: &AuthoringJournal,
     actor: &ActorId,

@@ -73,10 +73,7 @@ pub async fn serve(
     }
 
     let bridge = &ctx.config.bridge;
-    let ops_port = bridge
-        .ops_port
-        .or_else(|| bridge.port.checked_add(2000))
-        .ok_or_else(|| BridgeError::Config("configure bridge.ops_port explicitly".into()))?;
+    let (_, ops_port) = bridge.listener_ports(extra.is_some())?;
     let mut planes = vec![
         (bridge.admin_addr(), admin_router),
         (format!("127.0.0.1:{ops_port}"), ops),

@@ -189,14 +189,28 @@ impl AuthoringStore for FileAuthoringStore {
         })
     }
     fn entries_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.entries_page(prefix, None, usize::MAX)
+    }
+    fn entries_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
         self.with_database(|database| {
             let read = database.begin_read().map_err(storage_error)?;
             let table = read.open_table(ENTRIES).map_err(storage_error)?;
             let upper = format!("{prefix}\u{10ffff}");
             let mut entries = Vec::new();
-            for row in table.range(prefix..upper.as_str()).map_err(storage_error)? {
+            let lower = after.unwrap_or(prefix).max(prefix);
+            for row in table.range(lower..upper.as_str()).map_err(storage_error)? {
+                if entries.len() == limit {
+                    break;
+                }
                 let (key, value) = row.map_err(storage_error)?;
-                entries.push((key.value().to_owned(), value.value().to_owned()));
+                if Some(key.value()) != after {
+                    entries.push((key.value().to_owned(), value.value().to_owned()));
+                }
             }
             Ok(entries)
         })
@@ -418,6 +432,15 @@ pub(crate) mod tests {
     #[ignore = "explicit growth benchmark: 1k/10k/100k immediate durable commits"]
     fn indexed_journal_growth_1000_10000_100000() {
         check_journal_growth(100_000);
+    }
+
+    #[test]
+    fn indexed_pages_exclude_the_last_seen_key() {
+        let path = path();
+        let store = FileAuthoringStore::new(path.clone()).unwrap();
+        crate::authoring::check_pages(&store);
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

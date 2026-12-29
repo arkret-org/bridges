@@ -6,7 +6,7 @@ where
     F: FnOnce(Arc<MessageContext>) -> Result<M>,
 {
     let instance = bridge_tenant(&config);
-    if instance.trim().is_empty() || instance.trim() != instance {
+    if instance.trim().is_empty() || instance.trim() != instance || instance.contains("CHANGE_ME") {
         return Err(BridgeError::Config(
             "bridge.tenant_id must be present without surrounding whitespace".into(),
         ));
@@ -53,19 +53,33 @@ pub(crate) fn provider_config<C: serde::de::DeserializeOwned>(
         value => value,
     };
     fn validate_fields(value: &Value) -> anyhow::Result<()> {
-        if let Some(fields) = value.as_object() {
-            for (key, field) in fields {
-                anyhow::ensure!(
-                    !field.as_str().is_some_and(|s| s.trim().is_empty()),
-                    "config.app field {key} cannot be blank"
-                );
-                validate_fields(field)?;
+        match value {
+            Value::Object(fields) => {
+                for field in fields.values() {
+                    validate_fields(field)?;
+                }
             }
+            Value::Array(items) => {
+                for item in items {
+                    validate_fields(item)?;
+                }
+            }
+            Value::String(s) => {
+                anyhow::ensure!(!s.trim().is_empty(), "config.app contains a blank field")
+            }
+            _ => {}
         }
         Ok(())
     }
     validate_fields(&app)?;
-    serde_json::from_value(app).map_err(|e| anyhow::anyhow!("config.app is invalid: {e}"))
+    serde_json::from_value(app).map_err(|e| {
+        let message = e.to_string();
+        if message.starts_with("missing field ") {
+            anyhow::anyhow!("config.app {message}")
+        } else {
+            anyhow::anyhow!("config.app contains an invalid field or value")
+        }
+    })
 }
 
 /// Parse the same product and adapter fields used by the CLI, without opening
@@ -227,7 +241,51 @@ where
         return Ok(());
     }
 
+    reject_sample_values(&config.app)?;
     let app_config = provider_config::<C>(&mut config)?;
     run_message_bridge(config, move |ctx| factory(app_config, ctx)).await?;
     Ok(())
+}
+
+// Example files remain parseable for schema checks. Never deploy their credentials.
+fn reject_sample_values(value: &Value) -> anyhow::Result<()> {
+    match value {
+        Value::Object(fields) => {
+            for (k, v) in fields {
+                anyhow::ensure!(
+                    !k.contains("CHANGE_ME"),
+                    "replace the config.app sample identifiers"
+                );
+                reject_sample_values(v)?;
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                reject_sample_values(v)?;
+            }
+        }
+        Value::String(s) => anyhow::ensure!(
+            !s.contains("CHANGE_ME")
+                && !matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "changeme" | "replace_me" | "your_token_here"
+                ),
+            "replace the config.app sample credentials"
+        ),
+        _ => {}
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_nested_sample_credentials_without_disclosing_values() {
+    for value in [
+        json!({"entries":[{"key":"cli_CHANGE_ME_secret"}]}),
+        json!({"CHANGE_ME_chat":"id"}),
+        json!("-----BEGIN PRIVATE KEY-----\nCHANGE_ME\n"),
+    ] {
+        let error = reject_sample_values(&value).unwrap_err();
+        assert!(!error.to_string().contains("CHANGE_ME"));
+    }
+    reject_sample_values(&json!({"key":"configured"})).unwrap();
 }

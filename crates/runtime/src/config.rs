@@ -116,10 +116,51 @@ fn default_rate_limit_window_secs() -> u16 {
     60
 }
 
+fn listener_addr(bind: &str, port: u16) -> String {
+    if let Ok(ip) = bind.parse::<std::net::IpAddr>() {
+        std::net::SocketAddr::new(ip, port).to_string()
+    } else {
+        format!("{bind}:{port}")
+    }
+}
+
 impl BridgeConfig {
+    #[cfg(feature = "runtime")]
+    pub(crate) fn listener_ports(&self, webhook: bool) -> Result<(u16, u16)> {
+        let admin = self
+            .admin_port
+            .or_else(|| self.port.checked_add(1000))
+            .ok_or_else(|| BridgeError::Config("configure bridge.admin_port explicitly".into()))?;
+        let ops = self
+            .ops_port
+            .or_else(|| self.port.checked_add(2000))
+            .ok_or_else(|| BridgeError::Config("configure bridge.ops_port explicitly".into()))?;
+        if self.admin_bind.trim().is_empty()
+            || admin == 0
+            || ops == 0
+            || admin == ops
+            || (webhook
+                && (self.webhook_bind.trim().is_empty()
+                    || self.port == 0
+                    || self.port == admin
+                    || self.port == ops))
+        {
+            return Err(BridgeError::Config(
+                "active listeners require a bind address and distinct nonzero ports".into(),
+            ));
+        }
+        let quota = &self.webhook_rate_limit;
+        if webhook && quota.enabled && (quota.max_request_count == 0 || quota.window_secs == 0) {
+            return Err(BridgeError::Config(
+                "enabled webhook limits require positive quota and window".into(),
+            ));
+        }
+        Ok((admin, ops))
+    }
+
     /// The public webhook plane listen address (`webhook_bind:port`).
     pub fn webhook_addr(&self) -> String {
-        format!("{}:{}", self.webhook_bind, self.port)
+        listener_addr(&self.webhook_bind, self.port)
     }
 
     /// The effective internal admin/edge port. When `admin_port` is unset it
@@ -133,7 +174,7 @@ impl BridgeConfig {
 
     /// The internal admin/edge plane listen address (`admin_bind:admin_port`).
     pub fn admin_addr(&self) -> String {
-        format!("{}:{}", self.admin_bind, self.effective_admin_port())
+        listener_addr(&self.admin_bind, self.effective_admin_port())
     }
 }
 
@@ -258,10 +299,10 @@ fn default_key_package_inventory_target() -> usize {
 
 impl ManagedActorAuthoringConfig {
     pub fn key_encryption_key(&self) -> Result<[u8; 32]> {
-        let bytes = hex::decode(&self.key_encryption_key_hex).map_err(|error| {
-            BridgeError::Config(format!(
-                "managed_actor_authoring.key_encryption_key_hex must be hexadecimal: {error}"
-            ))
+        let bytes = hex::decode(&self.key_encryption_key_hex).map_err(|_| {
+            BridgeError::Config(
+                "managed_actor_authoring.key_encryption_key_hex must be hexadecimal".into(),
+            )
         })?;
         bytes.try_into().map_err(|_| {
             BridgeError::Config(
@@ -467,10 +508,39 @@ impl Config {
     }
 
     fn from_yaml_with_base_dir(text: &str, base_dir: Option<&Path>) -> Result<Self> {
-        let mut value: serde_json::Value =
-            serde_saphyr::from_str(text).map_err(|e| BridgeError::Config(e.to_string()))?;
+        let mut value: serde_json::Value = serde_saphyr::from_str(text)
+            .map_err(|_| BridgeError::Config("invalid configuration YAML".into()))?;
         resolve_config_references(&mut value, base_dir)?;
-        serde_json::from_value(value).map_err(|e| BridgeError::Config(e.to_string()))
+        serde_json::from_value(value).map_err(|e| {
+            // Only missing-field diagnostics contain exclusively static schema names.
+            let reason = e.to_string();
+            BridgeError::Config(if reason.starts_with("missing field ") {
+                reason
+            } else {
+                "invalid configuration field or type".into()
+            })
+        })
+    }
+
+    #[cfg(feature = "runtime")]
+    pub fn validate_runtime(&self) -> Result<()> {
+        let id = &self.bridge.bridge_id;
+        if id.trim().is_empty() || id.trim() != id || id.contains("CHANGE_ME") {
+            return Err(BridgeError::Config("invalid bridge.bridge_id".into()));
+        }
+        if self.database.url.trim().is_empty() || self.database.pool_size == 0 {
+            return Err(BridgeError::Config(
+                "database.url and a positive database.pool_size are required".into(),
+            ));
+        }
+        self.bridge.listener_ports(false)?;
+        self.signing_seed()?;
+        if self.arkret.managed_actor_authoring.key_encryption_key()? == [0; 32] {
+            return Err(BridgeError::Config(
+                "managed actor encryption key must not be all-zero".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Decode the signing seed into 32 bytes.
@@ -532,7 +602,7 @@ fn resolve_config_string(value: &str, base_dir: Option<&Path>) -> Result<String>
         }
         let path = resolve_config_file_path(path, base_dir);
         let text = std::fs::read_to_string(&path)
-            .map_err(|err| BridgeError::Config(format!("reading {}: {err}", path.display())))?;
+            .map_err(|_| BridgeError::Config("cannot read referenced configuration file".into()))?;
         return Ok(text.trim_end_matches(['\r', '\n']).to_owned());
     }
     Ok(value)
@@ -719,6 +789,37 @@ arkret:
         .expect_err("a misspelled rate-limit key must not silently use the default");
 
         assert!(error.to_string().contains("unknown field `max_request`"));
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn listener_validation_catches_collisions_overflow_and_disabled_planes() {
+        let mut b = Config::from_yaml_with_base_dir(&minimal_config(""), None)
+            .unwrap()
+            .bridge;
+        b.webhook_bind = "::1".into();
+        assert!(b.webhook_addr().starts_with("[::1]:"));
+        b.ops_port = Some(b.port);
+        assert!(b.listener_ports(true).is_err());
+        assert!(b.listener_ports(false).is_ok());
+        b.ops_port = Some(b.effective_admin_port());
+        assert!(b.listener_ports(false).is_err());
+        b.ops_port = None;
+        b.webhook_rate_limit.window_secs = 0;
+        assert!(b.listener_ports(true).is_err());
+        b.port = u16::MAX;
+        assert!(b.listener_ports(false).is_err());
+    }
+
+    #[test]
+    fn configuration_errors_do_not_echo_yaml_or_typed_values() {
+        for raw in [
+            "token: [private-token",
+            "bridge:\n  bridge_id: test\n  port: private-token",
+        ] {
+            let err = Config::from_yaml_with_base_dir(raw, None).unwrap_err();
+            assert!(!err.to_string().contains("private-token"));
+        }
     }
 
     #[test]

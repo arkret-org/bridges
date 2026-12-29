@@ -108,6 +108,7 @@ impl ManagedDeviceRuntime {
         bytes: &[u8],
         mime: &str,
     ) -> Result<EncryptedAttachment> {
+        let _budget = super::media::MediaBudget::reserve(bytes.len()).await?;
         device_step(|| {
             self.upload_from_reader(
                 actor,
@@ -423,6 +424,7 @@ impl ManagedDeviceRuntime {
         descriptor: &EncryptedAttachment,
         accepted: &arkret::CommittedEventFullView,
         current_group: &ArkretMlsGroup,
+        budget: super::media::MediaBudget,
     ) -> Result<VerifiedMedia> {
         if descriptor.size_bytes() > MAX_ATTACHMENT_BYTES as u64 {
             return Err(invalid("attachment exceeds local plaintext budget"));
@@ -509,7 +511,7 @@ impl ManagedDeviceRuntime {
         {
             return Err(invalid("unexpected encrypted Blob response size or status"));
         }
-        let mut plaintext = AttachmentWriter::new().await?;
+        let mut plaintext = AttachmentWriter::with_budget(budget, size).await?;
         if matches!(descriptor, EncryptedAttachment::WholeFile(_)) {
             let mut bytes = Vec::with_capacity(total);
             while let Some(chunk) = response.chunk().await.map_err(invalid)? {

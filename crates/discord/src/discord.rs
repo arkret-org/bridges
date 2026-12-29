@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use arkret_bridge_messaging::runtime::{BridgeError, Result};
+use arkret_bridge_messaging::runtime::{BridgeError, CancellationToken, Result};
 use arkret_bridge_messaging::{
     AppMessageChange, AppMessageRef, ExternalMediaRequest, InboundAppChange, InboundAppMessage,
     MessageBridge, MessageBridgeCapabilities, MessageContext, OutboundAppMessage, ReactionChange,
@@ -44,6 +44,56 @@ impl DiscordApp {
     }
 }
 
+// Serenity spawns gateway, queue and event tasks without returning their
+// JoinHandles. A private executor also fences late startup and reconnects
+// when the shard manager has no registered runner to stop yet.
+async fn gateway_runtime<F>(stop: CancellationToken, run: F) -> Result<()>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    let _cancel_on_drop = stop.drop_guard();
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| BridgeError::Runtime("Discord executor unavailable".into()))?;
+        let outcome = runtime.block_on(run);
+        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+        outcome
+    })
+    .await
+    .map_err(|_| BridgeError::Runtime("Discord executor stopped unexpectedly".into()))?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn gateway_shutdown_drops_detached_tasks_before_returning() {
+    for fail in [false, true] {
+        let stop = CancellationToken::new();
+        let signal = stop.clone();
+        let (done, mut wait) = tokio::sync::oneshot::channel::<()>();
+        let result = gateway_runtime(stop, async move {
+            tokio::spawn(async move {
+                let _held = done;
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+            if fail {
+                return Err(BridgeError::App("start failure".into()));
+            }
+            signal.cancel();
+            signal.cancelled().await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result.is_err(), fail);
+        assert!(matches!(
+            wait.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+    }
+}
+
 #[async_trait]
 impl MessageBridge for DiscordApp {
     const QUOTA: arkret_bridge_messaging::VendorQuota =
@@ -66,20 +116,42 @@ impl MessageBridge for DiscordApp {
     }
 
     async fn run(self: Arc<Self>, ctx: Arc<MessageContext>) -> Result<()> {
-        let intents = GatewayIntents::GUILD_MESSAGES
-            | GatewayIntents::DIRECT_MESSAGES
-            | GatewayIntents::MESSAGE_CONTENT;
+        self.run_until_shutdown(ctx, CancellationToken::new()).await
+    }
 
-        let mut client =
-            serenity::client::ClientBuilder::new_with_http(Self::client(&self.token)?, intents)
-                .event_handler(Handler { ctx })
+    async fn run_until_shutdown(
+        self: Arc<Self>,
+        ctx: Arc<MessageContext>,
+        stop: CancellationToken,
+    ) -> Result<()> {
+        let stop = stop.child_token();
+        gateway_runtime(stop.clone(), async move {
+            let intents = GatewayIntents::GUILD_MESSAGES
+                | GatewayIntents::DIRECT_MESSAGES
+                | GatewayIntents::MESSAGE_CONTENT;
+            let build =
+                serenity::client::ClientBuilder::new_with_http(Self::client(&self.token)?, intents)
+                    .event_handler(Handler { ctx });
+            let mut client = tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
+                result = async { build.await } => {
+                    result.map_err(|e| discord_error("Serenity client setup", e))?
+                }
+            };
+            let manager = client.shard_manager.clone();
+            let result = tokio::select! {
+                _ = stop.cancelled() => Ok(()),
+                result = client.start() => result.map_err(|e| discord_error("serenity client", e)),
+            };
+            if tokio::time::timeout(std::time::Duration::from_secs(8), manager.shutdown_all())
                 .await
-                .map_err(|e| discord_error("Serenity client setup", e))?;
-
-        client
-            .start()
-            .await
-            .map_err(|e| discord_error("serenity client", e))
+                .is_err()
+            {
+                tracing::warn!("Discord shard shutdown timed out");
+            }
+            result
+        })
+        .await
     }
 
     async fn send_to_app(
@@ -127,13 +199,18 @@ impl MessageBridge for DiscordApp {
                 })?;
             }
         }
-        for att in msg.attachments {
-            let bytes = att.plaintext.ok_or_else(|| {
+        // Retain the staged files and their shared permit through the HTTP response.
+        for att in &msg.attachments {
+            let bytes = att.plaintext.as_ref().ok_or_else(|| {
                 BridgeError::App("native attachment plaintext is unavailable".into())
             })?;
             let filename = att.filename.clone().unwrap_or_else(|| "file".to_owned());
             let file = CreateAttachment::bytes(
-                bytes.into_bytes().await.map_err(BridgeError::before_send)?,
+                bytes
+                    .clone()
+                    .into_bytes()
+                    .await
+                    .map_err(BridgeError::before_send)?,
                 filename,
             );
             message = message.add_file(file);

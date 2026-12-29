@@ -149,6 +149,18 @@ pub trait BridgeApp: Send + Sync + 'static {
     /// error occurs.
     async fn run(self: Arc<Self>, ctx: Arc<BridgeContext>) -> Result<()>;
 
+    /// Adapters with child tasks may override this to stop and join them.
+    async fn run_until_shutdown(
+        self: Arc<Self>,
+        ctx: Arc<BridgeContext>,
+        stop: crate::CancellationToken,
+    ) -> Result<()> {
+        tokio::select! {
+            _ = stop.cancelled() => Ok(()),
+            result = self.run(ctx) => result,
+        }
+    }
+
     /// Device-authenticated native content, with the immutable signed original
     /// and its decrypted local view kept distinct.
     #[cfg(feature = "managed-authoring")]

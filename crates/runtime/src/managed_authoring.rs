@@ -84,6 +84,7 @@ fn preparation_key(event: &arkret::EventId) -> String {
 fn encoded<T: Serialize>(value: &T) -> Result<String> {
     String::from_utf8(canonical_json_bytes(value)?).map_err(invalid)
 }
+#[cfg(feature = "managed-authoring")]
 pub(crate) fn authoring_scope(request: &AppletManagedActorAuthoringRequest) -> &ScopeRef {
     match &request.basis {
         arkret::AppletManagedActorAuthoringBasis::ProvisionBot(b) => &b.effective_scope,
@@ -262,6 +263,7 @@ impl AuthoringJournal {
         }
         Ok(prepared)
     }
+    #[cfg(feature = "managed-authoring")]
     pub(crate) fn prepared_command(
         &self,
         body: &AppletAuthoringTransactionRequestBody,
@@ -320,6 +322,7 @@ impl AuthoringJournal {
         self.verify_prepared_managed_signer(&body)?;
         Ok((body, roots))
     }
+    #[cfg(feature = "managed-authoring")]
     pub(crate) fn managed_actor_ids(&self) -> Result<Vec<ActorId>> {
         self.store
             .entries_with_prefix("managed-authoring/original/")?

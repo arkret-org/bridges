@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(feature = "sqlite")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc as StdArc, RwLock as StdRwLock};
 
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -420,25 +422,21 @@ async fn redelivery_resumes_until_completion_is_recorded() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-struct FailingReplayGuardStore;
-
-impl ReplayGuardStore for FailingReplayGuardStore {
-    fn contains(&self, _key: &str) -> BridgeResult<bool> {
-        Err(arkret_bridge_runtime::BridgeError::Database(
-            "replay store unavailable".to_owned(),
-        ))
-    }
-
-    fn check_and_record(&self, _key: &str, _ttl_secs: i64) -> BridgeResult<ReplayGuardVerdict> {
-        Err(arkret_bridge_runtime::BridgeError::Database(
-            "replay store unavailable".to_owned(),
-        ))
-    }
-}
-
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn replay_store_failure_returns_503_without_submitting() {
-    let window = ReplayWindow::new(Arc::new(FailingReplayGuardStore), Duration::from_secs(60));
+    // A fresh database without migrations must never admit a delivery.
+    let db = arkret_bridge_runtime::db::DatabaseManager::connect(
+        &arkret_bridge_runtime::DatabaseConfig {
+            url: ":memory:".into(),
+            pool_size: 1,
+        },
+    )
+    .unwrap();
+    let window = ReplayWindow::new(
+        Arc::new(DbReplayGuardStore::new(Arc::new(db))),
+        Duration::from_secs(60),
+    );
     let submitted = Arc::new(AtomicBool::new(false));
     let submitted_in_call = submitted.clone();
 
@@ -555,4 +553,72 @@ fn bearer_token_requires_bearer_scheme() {
     assert!(bearer_token(None).is_err());
     assert!(bearer_token(Some("Basic abc")).is_err());
     assert!(bearer_token(Some("Bearer")).is_err());
+}
+
+#[tokio::test]
+async fn concurrent_jwks_misses_share_one_fetch_per_generation() {
+    let fixture = JwksFixture::start(jwks("key-1", KEY_1_N)).await;
+    let verifier = Arc::new(verifier(fixture.url.clone(), default_test_policy()));
+    let now = now_unix();
+    for (round, kid, pem) in [
+        (1, "key-1", KEY_1_PEM),
+        (2, "key-1", KEY_1_PEM),
+        (3, "key-2", KEY_2_PEM),
+    ] {
+        if round == 2 {
+            verifier.jwks.write().await.as_mut().unwrap().expires_at = Instant::now();
+        }
+        if round == 3 {
+            fixture.replace(jwks(kid, KEY_2_N));
+        }
+        let token = signed_token(kid, pem, TEST_ISSUER, TEST_AUDIENCE, now - 1, now + 60);
+        let mut group = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let auth = format!("Bearer {token}");
+            let verifier = verifier.clone();
+            group.spawn(async move {
+                verifier.verify_authorization(Some(&auth)).await.unwrap();
+            });
+        }
+        while let Some(r) = group.join_next().await {
+            r.unwrap();
+        }
+        assert_eq!(fixture.request_count(), round);
+    }
+}
+
+#[tokio::test]
+async fn jwks_failure_is_shared_by_waiters() {
+    let fixture = JwksFixture::start(serde_json::json!({"keys":false})).await;
+    let verifier = verifier(fixture.url.clone(), default_test_policy());
+    let results = tokio::join!(verifier.cached_jwks(), verifier.cached_jwks());
+    assert!(results.0.is_err() && results.1.is_err());
+    assert_eq!(fixture.request_count(), 1);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn busy_delivery_requests_retry_without_running_the_handler() {
+    let window = memory_replay_window(Duration::from_secs(60));
+    let entered = tokio::sync::Notify::new();
+    let release = tokio::sync::Notify::new();
+    let first = submit_deduped_with("test", &window, "busy", || async {
+        entered.notify_one();
+        release.notified().await;
+        SubmitResponseBody::Accepted
+    });
+    let duplicate = async {
+        entered.notified().await;
+        let result = submit_deduped_with("test", &window, "busy", || async {
+            panic!("competing delivery ran the handler")
+        })
+        .await;
+        release.notify_one();
+        result
+    };
+    assert_eq!(
+        tokio::join!(first, duplicate),
+        (SubmitResponseBody::Accepted, SubmitResponseBody::Retry)
+    );
+    assert!(window.contains("busy").await.unwrap());
 }

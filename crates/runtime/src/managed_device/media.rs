@@ -23,7 +23,39 @@ fn nonce(index: usize) -> XNonce {
     XNonce::from(value)
 }
 
+// Reserve logical payload bytes for the entire operation, including staging,
+// crypto and vendor sends. One reservation covers all files in a message.
+const PROCESS_BUDGET: usize = 4 * MAX_ATTACHMENT_BYTES;
+
+#[derive(Clone)]
+pub(super) struct MediaBudget {
+    _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl MediaBudget {
+    pub(super) async fn reserve(bytes: usize) -> Result<Self> {
+        static POOL: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+        let pool = POOL.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PROCESS_BUDGET)));
+        Self::acquire(pool.clone(), bytes).await
+    }
+
+    async fn acquire(pool: Arc<tokio::sync::Semaphore>, bytes: usize) -> Result<Self> {
+        if bytes > MAX_ATTACHMENT_BYTES {
+            return Err(invalid("message media budget exceeded"));
+        }
+        let permit = pool
+            .acquire_many_owned(bytes.max(1) as u32)
+            .await
+            .map_err(invalid)?;
+        Ok(Self {
+            _permit: Arc::new(permit),
+        })
+    }
+}
+
 pub struct AttachmentWriter {
+    budget: MediaBudget,
+    limit: usize,
     file: File,
     cipher: XChaCha20Poly1305,
     digest: Sha256,
@@ -34,6 +66,12 @@ pub struct AttachmentWriter {
 
 impl AttachmentWriter {
     pub async fn new() -> Result<Self> {
+        Self::with_limit(MAX_ATTACHMENT_BYTES).await
+    }
+    pub async fn with_limit(limit: usize) -> Result<Self> {
+        Self::with_budget(MediaBudget::reserve(limit).await?, limit).await
+    }
+    pub(super) async fn with_budget(budget: MediaBudget, limit: usize) -> Result<Self> {
         let file = tokio::task::spawn_blocking(tempfile::tempfile)
             .await
             .map_err(invalid)?
@@ -43,6 +81,8 @@ impl AttachmentWriter {
         let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(invalid)?;
         key.fill(0);
         Ok(Self {
+            budget,
+            limit,
             file: File::from_std(file),
             cipher,
             digest: Sha256::new(),
@@ -58,7 +98,7 @@ impl AttachmentWriter {
         self.len == 0
     }
     pub async fn push(&mut self, mut bytes: &[u8]) -> Result<()> {
-        if bytes.len() > MAX_ATTACHMENT_BYTES - self.len {
+        if bytes.len() > self.limit - self.len {
             return Err(invalid("attachment budget exceeded"));
         }
         self.digest.update(bytes);
@@ -90,6 +130,7 @@ impl AttachmentWriter {
         }
         self.file.flush().await.map_err(invalid)?;
         Ok(VerifiedMedia(Arc::new(MediaFile {
+            _budget: self.budget,
             file: Mutex::new(self.file),
             cipher: self.cipher,
             len: self.len,
@@ -99,6 +140,7 @@ impl AttachmentWriter {
 }
 
 struct MediaFile {
+    _budget: MediaBudget,
     file: Mutex<File>,
     cipher: XChaCha20Poly1305,
     len: usize,
@@ -163,4 +205,29 @@ impl VerifiedMedia {
         self.reader().read_to_end(&mut out).await.map_err(invalid)?;
         Ok(out)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn batch_reservation_survives_staging_and_cloned_readers() {
+    let pool = Arc::new(tokio::sync::Semaphore::new(8));
+    let budget = MediaBudget::acquire(pool.clone(), 8).await.unwrap();
+    let mut writer = AttachmentWriter::with_budget(budget.clone(), 4)
+        .await
+        .unwrap();
+    assert!(writer.push(&[1; 5]).await.is_err());
+    writer.push(&[1; 4]).await.unwrap();
+    let first = writer.finish().await.unwrap();
+    let second = AttachmentWriter::with_budget(budget, 4)
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    let reader = first.reader();
+    assert_eq!(first.into_bytes().await.unwrap(), vec![1; 4]);
+    drop(second);
+    assert_eq!(pool.available_permits(), 0);
+    drop(reader);
+    assert_eq!(pool.available_permits(), 8);
 }

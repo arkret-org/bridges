@@ -39,6 +39,20 @@ pub trait AuthoringStore: Send + Sync + 'static {
         writes: &[(String, Option<String>)],
     ) -> Result<bool>;
     fn entries_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>>;
+    /// Exclusive keyset cursor. SQL and file stores override this to avoid
+    /// materializing the index. Existing embedded hosts retain a fallback.
+    fn entries_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let mut rows = self.entries_with_prefix(prefix)?;
+        rows.retain(|(key, _)| after.is_none_or(|last| key.as_str() > last));
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        rows.truncate(limit);
+        Ok(rows)
+    }
 }
 
 #[derive(Clone)]
@@ -385,15 +399,36 @@ impl AuthoringJournal {
 
     /// Exact signed Events still awaiting a settled Station answer.
     pub async fn pending_events(&self) -> Result<Vec<AuthoredEvent>> {
+        let mut all = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (events, next) = self.pending_page(cursor).await?;
+            all.extend(events);
+            if next.is_none() {
+                return Ok(all);
+            }
+            cursor = next;
+        }
+    }
+
+    pub(crate) async fn pending_page(
+        &self,
+        cursor: Option<String>,
+    ) -> Result<(Vec<AuthoredEvent>, Option<String>)> {
+        const PAGE: usize = 128;
         let store = self.store.clone();
         crate::run_blocking(move || {
             let mut result = Vec::new();
-            let pending = store.entries_with_prefix("pending/")?;
-            // Keep even SQLite builds with a 999-variable limit below budget.
-            for batch in pending.chunks(256) {
+            let batch = store.entries_page("pending/", cursor.as_deref(), PAGE)?;
+            let next = if batch.len() == PAGE {
+                batch.last().map(|(key, _)| key.clone())
+            } else {
+                None
+            };
+            if !batch.is_empty() {
                 let mut keys = Vec::with_capacity(batch.len() * 3);
                 let mut scopes = Vec::with_capacity(batch.len());
-                for (key, operation) in batch {
+                for (key, operation) in &batch {
                     let raw = key
                         .strip_prefix("pending/")
                         .ok_or_else(|| BridgeError::Database("invalid pending index".into()))?;
@@ -420,7 +455,7 @@ impl AuthoringJournal {
                     }
                 }
             }
-            Ok(result)
+            Ok((result, next))
         })
         .await
     }
@@ -724,19 +759,31 @@ impl AuthoringStore for DbAuthoringStore {
         })
     }
     fn entries_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.entries_page(prefix, None, usize::MAX)
+    }
+    fn entries_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
         self.db.block_on(async {
             use diesel::prelude::*;
             use horme::RunQueryDsl;
             use schema::authoring_journal::dsl;
             let mut conn = self.db.queries();
             // Prefixes are private fixed ASCII namespaces, never caller SQL patterns.
-            Ok(dsl::authoring_journal
+            let mut query = dsl::authoring_journal
                 .filter(dsl::entry_key.ge(prefix))
                 .filter(dsl::entry_key.lt(format!("{prefix}\u{10ffff}")))
                 .select((dsl::entry_key, dsl::entry_value))
                 .order(dsl::entry_key.asc())
-                .load(&mut conn)
-                .await?)
+                .limit(i64::try_from(limit).unwrap_or(i64::MAX))
+                .into_boxed();
+            if let Some(cursor) = after {
+                query = query.filter(dsl::entry_key.gt(cursor));
+            }
+            Ok(query.load(&mut conn).await?)
         })
     }
 }
@@ -795,5 +842,25 @@ mod database_tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows["operation/a"], "exact signed bytes");
         assert_eq!(rows["head/a"], "pending");
+        check_pages(&store);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn check_pages(store: &dyn AuthoringStore) {
+    let writes: Vec<_> = (0..259)
+        .map(|i| (format!("page/{i:03}"), Some(i.to_string())))
+        .collect();
+    for chunk in writes.chunks(50) {
+        let expected: Vec<_> = chunk.iter().map(|(k, _)| (k.clone(), None)).collect();
+        assert!(store.compare_exchange_batch(&expected, chunk).unwrap());
+    }
+    let mut rows = Vec::new();
+    for n in [128, 128, 3, 0] {
+        let cursor = rows.last().map(String::as_str);
+        let batch = store.entries_page("page/", cursor, 128).unwrap();
+        assert_eq!(batch.len(), n);
+        rows.extend(batch.into_iter().map(|(k, _)| k));
+    }
+    assert!(rows.iter().eq(writes.iter().map(|(k, _)| k)));
 }

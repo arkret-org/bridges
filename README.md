@@ -29,7 +29,11 @@ Chat bridges do not execute Bot commands by default. Hosts that manage a command
 
 See [platform configuration](README.zh.md#结构), [container images](docs/container-images.md) and [release instructions](RELEASING.md). Before upgrading, drain pending deliveries and frozen uploads. Provision the current schema and preserve verified tenant and message mappings. Editing the bootstrap SQL does not migrate an existing database.
 
+Replicas must share the replay database. The current `webhook_replay_guard` table requires a nullable `lease_owner TEXT` column. Startup checks access to this column. Verified deliveries acquire a 90-second lease and renew it every 30 seconds. A busy replica requests redelivery with HTTP 503. After a crash, retries can take over an expired lease. External side effects still require idempotent identifiers or receipt reconciliation.
+
 ## Listener configuration
+
+Use distinct, nonzero ports for all enabled listeners. Set explicit ports when the defaults would exceed 65535.
 
 Station and discovery routes use `bridge.admin_bind` and `bridge.admin_port`. Move health and metrics probes to loopback on `bridge.ops_port` (default `bridge.port + 2000`). Only a configured `BRIDGES_ADMIN_TOKEN` enables DID invalidation. Supply at least 32 random printable non-space ASCII characters and send the token as an Authorization Bearer credential. Keep this listener private.
 

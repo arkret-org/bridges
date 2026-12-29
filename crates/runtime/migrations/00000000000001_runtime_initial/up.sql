@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS authoring_journal (
 
 CREATE TABLE IF NOT EXISTS webhook_replay_guard (
     replay_key VARCHAR(191) PRIMARY KEY,
+    lease_owner TEXT,
     expires_at BIGINT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS token_cache (

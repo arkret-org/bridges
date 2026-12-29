@@ -141,11 +141,13 @@ where
     F: FnOnce(Arc<BridgeContext>) -> Result<A>,
 {
     install_default_crypto_provider();
+    config.validate_runtime()?;
     let config = Arc::new(config);
 
     let db = Arc::new(db::DatabaseManager::connect(&config.database)?);
     // The durable publication journal, injected into the edge.
     let store: Arc<dyn AuthoringStore> = Arc::new(DbAuthoringStore::new(db.clone())?);
+    db.validate_delivery_schema().await?;
 
     let edge = Arc::new(ArkretEdge::new(config.clone(), store)?);
 
@@ -154,56 +156,51 @@ where
     let app = Arc::new(app_factory(ctx.clone())?);
     // Resolve callback configuration before starting any background work.
     let extra = app.clone().webhook_router(ctx.clone())?;
+    config.bridge.listener_ports(extra.is_some())?;
     let internal = app.clone().internal_router(ctx.clone());
 
     let stop = tokio_util::sync::CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
+    #[cfg(feature = "managed-authoring")]
+    if edge
+        .config()
+        .arkret
+        .managed_actor_authoring
+        .device
+        .is_some()
+    {
+        let mut workers = managed_device::ManagedDeviceWorkers::new(edge.clone())?
+            .with_content_sink(Arc::new(app::AppContentSink {
+                ctx: ctx.clone(),
+                app: app.clone(),
+            }));
+        let stop = stop.clone();
+        tasks.spawn(async move {
+            let mut schedule = recovery_schedule();
+            while run_cycle(
+                &stop,
+                &mut schedule,
+                "device checks",
+                Box::pin(workers.tick()),
+            )
+            .await
+            {}
+            workers.shutdown().await;
+            Ok(())
+        });
+    }
     {
         let stop = stop.clone();
-        let edge = edge.clone();
-        #[cfg(feature = "managed-authoring")]
-        let mut device_workers = if edge
-            .config()
-            .arkret
-            .managed_actor_authoring
-            .device
-            .is_some()
-        {
-            Some(
-                managed_device::ManagedDeviceWorkers::new(edge.clone())?.with_content_sink(
-                    Arc::new(app::AppContentSink {
-                        ctx: ctx.clone(),
-                        app: app.clone(),
-                    }),
-                ),
-            )
-        } else {
-            None
-        };
         tasks.spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-            let recover = async {
-                loop {
-                    interval.tick().await;
-                    if let Err(error) = Box::pin(edge.retry_pending_publications()).await {
-                        tracing::warn!(%error, "publication recovery failed");
-                    }
-                    #[cfg(feature = "managed-authoring")]
-                    if let Some(workers) = device_workers.as_mut()
-                        && let Err(error) = Box::pin(workers.tick()).await
-                    {
-                        tracing::warn!(%error, "native managed Device recovery failed");
-                    }
-                }
-            };
-            tokio::select! {
-                _ = stop.cancelled() => {},
-                _ = Box::pin(recover) => {},
-            }
-            #[cfg(feature = "managed-authoring")]
-            if let Some(workers) = device_workers {
-                workers.shutdown().await;
-            }
+            let mut schedule = recovery_schedule();
+            while run_cycle(
+                &stop,
+                &mut schedule,
+                "publication recovery",
+                Box::pin(edge.retry_pending_publications()),
+            )
+            .await
+            {}
             Ok(())
         });
     }
@@ -230,17 +227,62 @@ where
         internal,
         stop.clone(),
     )));
-    {
-        let stop = stop.clone();
-        tasks.spawn(async move {
-            tokio::select! {
-                _ = stop.cancelled() => Ok(()),
-                result = app.run(ctx) => result,
-            }
-        });
-    }
+    tasks.spawn(app.run_until_shutdown(ctx, stop.clone()));
     tracing::info!(bridge = %config.bridge.bridge_id, "arkret bridge started");
     supervise(tasks, stop, shutdown_signal()).await
+}
+
+#[cfg(feature = "runtime")]
+fn recovery_schedule() -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
+}
+
+#[cfg(feature = "runtime")]
+async fn run_cycle(
+    stop: &CancellationToken,
+    schedule: &mut tokio::time::Interval,
+    operation: &'static str,
+    work: impl Future<Output = Result<()>>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => false,
+        result = async {
+            schedule.tick().await;
+            work.await
+        } => {
+            if let Err(error) = result {
+                tracing::warn!(operation, %error, "periodic bridge work failed");
+            }
+            true
+        },
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[tokio::test]
+async fn stalled_recovery_does_not_block_device_checks_or_shutdown() {
+    let stop = CancellationToken::new();
+    let started = tokio::sync::Notify::new();
+    let mut first = recovery_schedule();
+    let mut second = recovery_schedule();
+    let publication = run_cycle(&stop, &mut first, "recovery", async {
+        started.notify_one();
+        std::future::pending().await
+    });
+    let checks = run_cycle(&stop, &mut second, "checks", async {
+        started.notified().await;
+        stop.cancel();
+        Ok(())
+    });
+    let results = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(publication, checks)
+    })
+    .await
+    .unwrap();
+    assert_eq!(results, (false, true));
 }
 
 #[cfg(feature = "runtime")]
@@ -323,6 +365,8 @@ async fn supervisor_releases_listener_and_preserves_first_result() {
     }
 }
 
+#[cfg(feature = "runtime")]
+pub use tokio_util::sync::CancellationToken;
 #[cfg(feature = "runtime")]
 mod vendor_http;
 #[cfg(feature = "runtime")]

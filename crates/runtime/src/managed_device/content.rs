@@ -175,9 +175,13 @@ impl NativeContent {
                 return Err(invalid("message attachments exceed local delivery budget"));
             }
         }
+        if descriptors.is_empty() {
+            return Ok(());
+        }
+        let budget = super::media::MediaBudget::reserve(total as usize).await?;
         for descriptor in descriptors {
             let plaintext = runtime
-                .decrypt_attachment(device, reader, &descriptor, accepted, group)
+                .decrypt_attachment(device, reader, &descriptor, accepted, group, budget.clone())
                 .await?;
             self.attachments
                 .insert(descriptor.blob_ref().to_string(), plaintext);

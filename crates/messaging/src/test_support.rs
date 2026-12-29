@@ -53,6 +53,7 @@ where
     let sample = runtime::Config::load(path).unwrap();
     let mut cfg = config();
     cfg.bridge = sample.bridge;
+    cfg.bridge.tenant_id = Some("fixture-tenant".into());
     cfg.app = sample.app;
     match route {
         "webhooks/wechat" => cfg.app["encoding_aes_key"] = "A".repeat(43).into(),

@@ -186,10 +186,11 @@ impl DatabaseManager {
         let mut db = self.queries();
         let now = now_ts();
         db.transaction(async |conn| {
-            let mut deleted = diesel::delete(
-                schema::webhook_replay_guard::table
-                    .filter(schema::webhook_replay_guard::expires_at.le(now)),
-            )
+            let mut deleted = diesel::delete(schema::webhook_replay_guard::table.filter(
+                schema::webhook_replay_guard::expires_at.le(diesel::dsl::sql::<
+                    diesel::sql_types::BigInt,
+                >(delivery::CLOCK)),
+            ))
             .execute(conn)
             .await?;
             deleted += diesel::delete(
@@ -289,6 +290,7 @@ mod schema {
         /// accepted replay key, TTL-cleaned via `expires_at`.
         webhook_replay_guard (replay_key) {
             replay_key -> Text,
+            lease_owner -> Nullable<Text>,
             expires_at -> BigInt,
         }
     }
@@ -335,6 +337,9 @@ impl DbReplayGuardStore {
     }
 }
 
+mod delivery;
+pub use delivery::{DeliveryClaim, DeliveryLease};
+
 impl ReplayGuardStore for DbReplayGuardStore {
     fn contains(&self, key: &str) -> Result<bool> {
         self.db.block_on(async {
@@ -343,7 +348,12 @@ impl ReplayGuardStore for DbReplayGuardStore {
             let mut conn = self.db.queries();
             let seen = dsl::webhook_replay_guard
                 .filter(dsl::replay_key.eq(key))
-                .filter(dsl::expires_at.gt(now_ts()))
+                .filter(dsl::lease_owner.is_null())
+                .filter(
+                    dsl::expires_at.gt(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                        delivery::CLOCK,
+                    )),
+                )
                 .select(dsl::replay_key)
                 .first::<String>(&mut conn)
                 .await
@@ -357,15 +367,18 @@ impl ReplayGuardStore for DbReplayGuardStore {
             use schema::webhook_replay_guard::dsl;
 
             let mut conn = self.db.queries();
-            let now = now_ts();
-            let expires_at = now.saturating_add(ttl_secs);
+            let now = || diesel::dsl::sql::<diesel::sql_types::BigInt>(delivery::CLOCK);
+            let expires_at = || now() + ttl_secs;
             let claim = diesel::insert_into(dsl::webhook_replay_guard)
-                .values((dsl::replay_key.eq(key), dsl::expires_at.eq(expires_at)))
+                .values((dsl::replay_key.eq(key), dsl::expires_at.eq(expires_at())))
                 .on_conflict(dsl::replay_key)
                 .do_update()
-                .set(dsl::expires_at.eq(expires_at));
+                .set((
+                    dsl::expires_at.eq(expires_at()),
+                    dsl::lease_owner.eq(None::<String>),
+                ));
             let changed =
-                diesel::query_dsl::methods::FilterDsl::filter(claim, dsl::expires_at.le(now))
+                diesel::query_dsl::methods::FilterDsl::filter(claim, dsl::expires_at.le(now()))
                     .execute(&mut conn)
                     .await?;
             Ok(if changed == 1 {

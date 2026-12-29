@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::{Aes128, Aes256};
 pub use arkret_bridge_runtime::ReplayGuardVerdict;
+use arkret_bridge_runtime::db::{DbReplayGuardStore, DeliveryClaim, DeliveryLease};
 use arkret_bridge_runtime::{ReplayGuardStore, Result as BridgeResult, VendorHttp, run_blocking};
 use base64::Engine as _;
 use cbc::Decryptor;
@@ -82,16 +83,46 @@ pub fn signed_event_is_fresh(at: Duration) -> bool {
 /// source verification, bounding table growth to legitimate traffic. Build via
 /// [`MessageContext::replay_window`](crate::MessageContext::replay_window).
 pub struct ReplayWindow {
-    store: Arc<dyn ReplayGuardStore>,
+    store: Arc<DbReplayGuardStore>,
     ttl_secs: i64,
 }
 
 impl ReplayWindow {
-    pub fn new(store: Arc<dyn ReplayGuardStore>, ttl: Duration) -> Self {
+    pub fn new(store: Arc<DbReplayGuardStore>, ttl: Duration) -> Self {
         Self {
             store,
             ttl_secs: ttl.as_secs().clamp(1, i64::MAX as u64) as i64,
         }
+    }
+
+    /// None means a completed delivery. A live competitor or lost lease
+    /// always requests redelivery. Cancellation leaves a bounded lease.
+    async fn deliver<T>(
+        &self,
+        key: &str,
+        mut work: std::pin::Pin<Box<impl Future<Output = (T, bool)>>>,
+    ) -> BridgeResult<Option<T>> {
+        let retry =
+            || arkret_bridge_runtime::BridgeError::Runtime("delivery lease unavailable".into());
+        let lease = match Box::pin(self.store.claim_delivery(key)).await? {
+            DeliveryClaim::Completed => return Ok(None),
+            DeliveryClaim::Busy => return Err(retry()),
+            DeliveryClaim::Acquired(lease) => lease,
+        };
+        let (value, completed) = loop {
+            tokio::select! {
+                value = &mut work => break value,
+                _ = tokio::time::sleep(DeliveryLease::RENEW_AFTER) => {
+                    if !Box::pin(lease.renew()).await? {
+                        return Err(retry());
+                    }
+                }
+            }
+        };
+        if !Box::pin(lease.settle(completed.then_some(self.ttl_secs))).await? {
+            return Err(retry());
+        }
+        Ok(Some(value))
     }
 
     /// Returns whether the key is already present in the unexpired replay
@@ -410,9 +441,8 @@ pub struct JwtVerifier {
     http: VendorHttp,
     policy: JwtVerificationPolicy,
     jwks: RwLock<Option<CachedJwks>>,
-    /// Last time a MissingKey-triggered refresh was actually performed; used to
-    /// throttle refreshes for unknown kids.
-    last_missing_key_refresh: RwLock<Option<Instant>>,
+    /// Only one request fetches a new set. Readers keep using unexpired keys.
+    refresh: tokio::sync::Mutex<RefreshState>,
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +460,12 @@ impl Default for JwtVerificationPolicy {
             clock_skew: JWT_CLOCK_SKEW,
         }
     }
+}
+
+#[derive(Default)]
+struct RefreshState {
+    missing: Option<Instant>,
+    failed: Option<Instant>,
 }
 
 enum JwtDecodeFailure {
@@ -457,7 +493,7 @@ impl JwtVerifier {
             http,
             policy,
             jwks: RwLock::new(None),
-            last_missing_key_refresh: RwLock::new(None),
+            refresh: Default::default(),
         }
     }
 
@@ -488,20 +524,7 @@ impl JwtVerifier {
         match self.decode_with_jwks(token, kid, &jwks, channel) {
             Ok(claims) => Ok(claims),
             Err(JwtDecodeFailure::MissingKey) => {
-                // Throttle refreshes for unknown kids so a flood of random-kid
-                // JWTs cannot amplify into an equal flood of JWKS fetches (and the
-                // resulting upstream rate-limiting). Within the cool-down window
-                // we reject without re-fetching.
-                {
-                    let last = *self.last_missing_key_refresh.read().await;
-                    if let Some(last) = last
-                        && last.elapsed() < self.policy.missing_key_refresh_min_interval
-                    {
-                        return Err("JWT kid is not present in JWKS".to_owned());
-                    }
-                }
-                *self.last_missing_key_refresh.write().await = Some(Instant::now());
-                let refreshed = self.refresh_jwks().await?;
+                let refreshed = self.refresh_jwks(Some(&jwks)).await?;
                 self.decode_with_jwks(token, kid, &refreshed, channel)
                     .map_err(jwt_decode_failure_message)
             }
@@ -516,15 +539,43 @@ impl JwtVerifier {
         {
             return Ok(cached.set.clone());
         }
-        self.refresh_jwks().await
+        self.refresh_jwks(None).await
     }
 
-    async fn refresh_jwks(&self) -> std::result::Result<Arc<JwkSet>, String> {
+    async fn refresh_jwks(
+        &self,
+        outdated: Option<&Arc<JwkSet>>,
+    ) -> std::result::Result<Arc<JwkSet>, String> {
         #[cfg(not(test))]
         if !self.config.jwks_url.starts_with("https://") {
             return Err("JWKS requires HTTPS".into());
         }
-        self.load_jwks().await
+        let mut refresh = self.refresh.lock().await;
+        // Another caller may have replaced exactly the set we tried.
+        if let Some(cached) = self.jwks.read().await.as_ref()
+            && cached.expires_at > Instant::now()
+            && outdated.is_none_or(|old| !Arc::ptr_eq(old, &cached.set))
+        {
+            return Ok(cached.set.clone());
+        }
+        if refresh
+            .failed
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return Err("JWKS refresh unavailable".into());
+        }
+        if outdated.is_some() {
+            if refresh
+                .missing
+                .is_some_and(|at| at.elapsed() < self.policy.missing_key_refresh_min_interval)
+            {
+                return Err("JWT kid is not present in JWKS".into());
+            }
+            refresh.missing = Some(Instant::now());
+        }
+        let result = self.load_jwks().await;
+        refresh.failed = result.is_err().then(Instant::now);
+        result
     }
 
     /// Prime a test verifier through a loopback-only HTTP client. Normal
@@ -728,18 +779,22 @@ pub async fn verified_delivery(
     ctx.core()
         .queue
         .run(&key, || async {
-            match replay.contains(&key).await {
-                Ok(true) => return ok_json(res, json!({"ok":true})),
+            let result = replay
+                .deliver(
+                    &key,
+                    Box::pin(async {
+                        let mut response = Response::new();
+                        process(&mut response).await;
+                        let success = response.status_code.unwrap_or(StatusCode::OK).is_success();
+                        (response, success)
+                    }),
+                )
+                .await;
+            let mut response = match result {
+                Ok(Some(response)) => response,
+                Ok(None) => return ok_json(res, json!({"ok":true})),
                 Err(_) => return submission_retry(res),
-                Ok(false) => {}
-            }
-            let mut response = Response::new();
-            process(&mut response).await;
-            if response.status_code.unwrap_or(StatusCode::OK).is_success()
-                && replay.check_and_record(key.clone()).await.is_err()
-            {
-                return submission_retry(res);
-            }
+            };
             res.status_code(response.status_code.unwrap_or(StatusCode::OK));
             res.headers_mut().extend(response.headers().clone());
             let _ = res.replace_body(response.take_body());
@@ -783,7 +838,7 @@ pub async fn submit_deduped(
         label,
         replay,
         key,
-        submit(ctx.clone(), label, inbound),
+        Box::pin(submit(ctx.clone(), label, inbound)),
     )
     .await
 }
@@ -798,6 +853,7 @@ pub async fn submit_media_deduped(
     forward: impl Future<Output = BridgeResult<String>>,
 ) -> SubmitResponseBody {
     let key = create_key(ctx, channel, user, id, "media");
+    let forward = Box::pin(forward);
     completed(ctx, label, replay, key, async {
         match forward.await {
             Err(e) if e.is_retriable() => SubmitResponseBody::Retry,
@@ -830,8 +886,8 @@ pub async fn unsupported_media_deduped(
     .await
 }
 
-// Serialize duplicates locally. Across replicas the durable message mapping and
-// publication identity remain authoritative. A cache miss never means success.
+// The local queue avoids competing with ourselves. The SQL lease fences
+// replicas. The durable publication identity covers crashes after a side effect.
 async fn completed(
     ctx: &MessageContext,
     label: &str,
@@ -839,6 +895,7 @@ async fn completed(
     key: String,
     work: impl Future<Output = SubmitResponseBody>,
 ) -> SubmitResponseBody {
+    let work = Box::pin(work);
     ctx.core()
         .queue
         .run(&key, || {
@@ -857,22 +914,23 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = SubmitResponseBody>,
 {
-    match replay.contains(key).await {
-        Ok(true) => return SubmitResponseBody::Accepted,
-        Ok(false) => {}
+    match replay
+        .deliver(
+            key,
+            Box::pin(async {
+                let outcome = submit_fresh().await;
+                (outcome, outcome == SubmitResponseBody::Accepted)
+            }),
+        )
+        .await
+    {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => SubmitResponseBody::Accepted,
         Err(error) => {
-            tracing::error!(bridge=label,%error,"webhook completion lookup failed");
-            return SubmitResponseBody::Retry;
+            tracing::debug!(bridge = label, %error, "delivery requires redelivery");
+            SubmitResponseBody::Retry
         }
     }
-    let outcome = submit_fresh().await;
-    if outcome == SubmitResponseBody::Accepted
-        && let Err(error) = replay.check_and_record(key).await
-    {
-        tracing::error!(bridge=label,%error,"webhook completion record failed");
-        return SubmitResponseBody::Retry;
-    }
-    outcome
 }
 
 /// Render the HTTP response for a [`SubmitResponseBody`] in the common (single

@@ -34,7 +34,7 @@ use arkret::{AppletId, ContentBlock, EventKind, MessageId, MessageRedactPayload,
 pub use arkret_bridge_runtime as runtime;
 use arkret_bridge_runtime::app::{BridgeApp, BridgeContext};
 use arkret_bridge_runtime::db::{DbReplayGuardStore, DbTokenStore};
-use arkret_bridge_runtime::{BridgeError, ReplayGuardStore, Result, TokenCache, TokenStore};
+use arkret_bridge_runtime::{BridgeError, Result, TokenCache, TokenStore};
 use arkret_event_draft::{AppletBridgeErrorBuilder, EventPayloadExt};
 use arkret_models_applet::AppletBridgeVisibilityScope;
 use async_trait::async_trait;
@@ -118,13 +118,12 @@ fn record_bridge_message(bridge: &str, direction: MessageDirection, result: &'st
 
 fn messaging_config(config: &runtime::Config) -> Result<MessagingConfig> {
     serde_json::from_value(Value::Object(config.extensions.clone()))
-        .map_err(|error| BridgeError::Config(format!("invalid messaging configuration: {error}")))
+        .map_err(|_| BridgeError::Config("invalid messaging configuration".into()))
 }
 
 fn messaging_bridge_config(config: &runtime::Config) -> Result<MessagingBridgeConfig> {
-    serde_json::from_value(Value::Object(config.bridge.extensions.clone())).map_err(|error| {
-        BridgeError::Config(format!("invalid messaging bridge configuration: {error}"))
-    })
+    serde_json::from_value(Value::Object(config.bridge.extensions.clone()))
+        .map_err(|_| BridgeError::Config("invalid messaging bridge configuration".into()))
 }
 
 pub fn json_scalar_id_string(value: &Value) -> Option<String> {
@@ -173,7 +172,7 @@ pub struct MessageContext {
     /// Shared durable store backing every [`webhook::ReplayWindow`] this bridge
     /// builds (bridge contract G-4 replay guards survive restarts and are
     /// shared across replicas).
-    replay_guard: Arc<dyn ReplayGuardStore>,
+    replay_guard: Arc<DbReplayGuardStore>,
     /// Shared durable store backing every [`TokenCache`] this bridge builds
     /// (one live vendor token across replicas).
     token_store: Arc<dyn TokenStore>,
@@ -190,7 +189,7 @@ impl MessageContext {
         inbound_markdown: bool,
     ) -> Result<Self> {
         let http = inner.http.clone();
-        let replay_guard: Arc<dyn ReplayGuardStore> =
+        let replay_guard: Arc<DbReplayGuardStore> =
             Arc::new(DbReplayGuardStore::new(inner.db.clone()));
         let token_store: Arc<dyn TokenStore> = Arc::new(DbTokenStore::new(inner.db.clone()));
         let managed_devices = Arc::new(runtime::managed_device::ManagedDeviceRuntime::new(
@@ -496,6 +495,17 @@ pub trait MessageBridge: Send + Sync + 'static {
     /// salvo `webhook_router`) can rely on the default keep-alive loop and only
     /// need to override `webhook_router`. Gateway / long-poll bridges (Discord,
     /// Telegram, Slack, Zulip) override this with their own connection loop.
+    async fn run_until_shutdown(
+        self: Arc<Self>,
+        ctx: Arc<MessageContext>,
+        stop: runtime::CancellationToken,
+    ) -> Result<()> {
+        tokio::select! {
+            _ = stop.cancelled() => Ok(()),
+            result = self.run(ctx) => result,
+        }
+    }
+
     async fn run(self: Arc<Self>, _ctx: Arc<MessageContext>) -> Result<()> {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;

@@ -47,6 +47,7 @@ impl VendorHttp {
     }
 
     fn build(guard: EgressGuard, origin: Option<url::Origin>) -> Result<Self> {
+        crate::install_default_crypto_provider();
         let client = guard
             .apply_to_client_builder(Client::builder())
             .timeout(Duration::from_secs(30))
