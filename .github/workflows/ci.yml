@@ -189,8 +189,8 @@ jobs:
           ref: 562c77e49b5e8f2c3f4d938a408ac1b64caa2d74
           token: ${{ secrets.CI_REPO_TOKEN || github.token }}
 
-      - name: Install Rust 1.99
-        uses: dtolnay/rust-toolchain@1.99
+      - name: Install Rust 1.100
+        uses: dtolnay/rust-toolchain@1.100
 
       - name: Install native dependencies
         run: |
