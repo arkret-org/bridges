@@ -119,7 +119,7 @@ impl ArkretEdge {
     /// reuse the same journal without discarding pending signed publications.
     ///
     /// Kept for the out-of-repo consumer `savfox`
-    /// (`../../../savfox-ai/savfox/crates/gateway-server/src/channels/arkret_applet.rs`);
+    /// (`crates/server/src/channel_runtime/arkret_applet.rs`);
     /// do not delete it without checking that consumer first.
     pub fn new_outbound(
         config: Arc<Config>,
