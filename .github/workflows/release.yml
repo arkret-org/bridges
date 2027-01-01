@@ -15,7 +15,11 @@ env:
 jobs:
   build:
     name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ matrix.os == 'macos-15' &&
+          github.ref == 'refs/heads/main' &&
+          github.event_name == 'workflow_dispatch' &&
+          vars.MACOS_ARM64_RUNNER || matrix.os }}
     timeout-minutes: 120
     defaults:
       run:
