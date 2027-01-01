@@ -50,7 +50,8 @@ use crate::PreparedManagedActor;
 #[cfg(feature = "web")]
 use crate::app::AppletResolver;
 use crate::authoring::{
-    AuthoringJournal, AuthoringStore, PublicationRecord, publication_outcome, scope_key,
+    AuthoringJournal, AuthoringStore, PendingPublication, PublicationRecord, publication_outcome,
+    scope_key,
 };
 use crate::config::Config;
 #[cfg(feature = "web")]
@@ -625,17 +626,77 @@ impl ArkretEdge {
     pub async fn retry_pending_publications(&self) -> Result<()> {
         let mut cursor = None;
         loop {
+            let start = std::time::Instant::now();
             let (events, next) = self.journal.pending_page(cursor).await?;
-            for event in events {
-                if let Err(error) = self.submit_to_station(&event, false).await {
-                    tracing::warn!(event_id = %event.event_id(), %error, "publication remains pending");
+            let count = events.len();
+            let mut independent = Vec::new();
+            for item in events {
+                use arkret_event_draft::EventPayloadExt as _;
+                let event = item.authored.event();
+                if event.kind == arkret::EventKind::MessageCreate
+                    && event.semantic_refs.is_empty()
+                    && event.as_message_create().is_ok_and(|message| {
+                        message.reply_to_id.is_none() && message.poll_response_heads.is_empty()
+                    })
+                {
+                    independent.push(item);
+                } else {
+                    // Keep control, dependent and non-message work as barriers.
+                    self.replay_independent(std::mem::take(&mut independent))
+                        .await?;
+                    self.replay_one(&item).await;
                 }
             }
+            self.replay_independent(independent).await?;
+            tracing::debug!(
+                count,
+                elapsed_ms = start.elapsed().as_millis(),
+                "publication page processed"
+            );
             if next.is_none() {
                 return Ok(());
             }
             cursor = next;
         }
+    }
+
+    async fn replay_one(&self, item: &PendingPublication) {
+        if let Err(error) = self.replay_pending(item).await {
+            tracing::warn!(event_id = %item.authored.event_id(), %error, "publication replay failed");
+        }
+    }
+
+    async fn replay_independent(&self, events: Vec<PendingPublication>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        // Preserve each Realm's local iteration order. The Station assigns
+        // Commit order. No detached worker can survive cancellation of this pass.
+        let mut realms = std::collections::BTreeMap::<RealmId, Vec<_>>::new();
+        for item in events {
+            realms
+                .entry(item.authored.require_realm_id()?)
+                .or_default()
+                .push(item);
+        }
+        let groups = parking_lot::Mutex::new(realms.into_values());
+        let capacity = self.config.database.pool_size.clamp(1, 4);
+        let groups = &groups;
+        let worker = |slot: u32| async move {
+            if slot >= capacity {
+                return;
+            }
+            loop {
+                let Some(batch) = groups.lock().next() else {
+                    break;
+                };
+                for item in batch {
+                    self.replay_one(&item).await;
+                }
+            }
+        };
+        tokio::join!(worker(0), worker(1), worker(2), worker(3));
+        Ok(())
     }
 
     /// The selector goes to the current governing Station, authenticated

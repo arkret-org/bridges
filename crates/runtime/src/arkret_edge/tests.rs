@@ -395,6 +395,131 @@ async fn authoring_freezes_exact_bytes_and_a_restart_replays_them() {
 }
 
 #[tokio::test]
+async fn replay_rechecks_indices_and_observes_settlement_after_page_read() {
+    let store = Arc::new(MemoryAuthoringStore::default());
+    let edge = test_edge(store.clone());
+    let realm = RealmId::new("ak:realm:ATv-vc4S1M4y2UKNOZKUnGUsh_44w_q2QJ5JjDBYjZw5").unwrap();
+    for text in ["accepted", "rejected", "damaged"] {
+        edge.author_and_sign(&realm, text, message_intent(&edge, &realm, text))
+            .await
+            .unwrap();
+    }
+    let (page, _) = edge.journal.pending_page(None).await.unwrap();
+    assert_eq!(page.len(), 3);
+    for item in &page {
+        let event = &item.authored;
+        let frozen = edge.journal.recheck_pending(item).await.unwrap().unwrap();
+        assert_eq!(frozen.authored.event(), event.event());
+        if item.operation == "damaged" {
+            let key = format!("event/{}", event.event_id());
+            store
+                .0
+                .lock()
+                .unwrap()
+                .insert(key, serde_json::to_string(&(&item.scope, "other")).unwrap());
+            assert!(edge.journal.recheck_pending(item).await.is_err());
+            continue;
+        }
+        let result = if item.operation == "accepted" {
+            accepted(event, 0)
+        } else {
+            rejected("actor_signature_revoked")
+        };
+        let reference = publication_outcome(event, &result).unwrap();
+        assert!(
+            edge.journal
+                .record_outcome(
+                    &item.scope,
+                    &item.operation,
+                    &edge.station_id,
+                    &result,
+                    reference.as_ref()
+                )
+                .await
+                .unwrap()
+        );
+        assert!(edge.journal.recheck_pending(item).await.unwrap().is_none());
+        edge.replay_pending(item).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn recovery_limits_are_per_station_and_release_on_cancellation() {
+    let edge = test_edge(Arc::new(MemoryAuthoringStore::default()));
+    let journal = edge.journal.clone();
+    let id = arkret::EventId::from_digest(DigestSuite::Sha256, [19; 32]);
+    let owner = edge.journal.event_lock(&id).lock_owned().await;
+    assert!(journal.event_lock(&id).try_lock_owned().is_err());
+    drop(owner);
+    assert!(journal.event_lock(&id).try_lock_owned().is_ok());
+    let a = &edge.station_id;
+    let b = DidCoreId::new("ak:did_core:web:other.example").unwrap();
+    let first = journal.station_permit(a).await.unwrap();
+    let _second = journal.station_permit(a).await.unwrap();
+    let mut delayed = std::pin::pin!(journal.station_permit(a));
+    tokio::select! {
+        biased;
+        _ = &mut delayed => panic!("a third permit escaped the station limit"),
+        permit = journal.station_permit(&b) => drop(permit.unwrap()),
+    }
+    drop(first);
+    assert!(delayed.await.is_ok());
+}
+
+#[cfg(feature = "db")]
+#[tokio::test]
+#[cfg_attr(
+    feature = "postgres",
+    ignore = "requires a disposable, empty PostgreSQL database"
+)]
+async fn database_replay_pages_use_one_read_per_candidate_and_two_per_nonempty_page() {
+    use std::sync::atomic::Ordering;
+    #[cfg(feature = "sqlite")]
+    let url = ":memory:".to_owned();
+    #[cfg(feature = "postgres")]
+    let url =
+        std::env::var("BRIDGE_REPLAY_TEST_DATABASE_URL").expect("provide an isolated database");
+    let db = Arc::new(
+        crate::db::DatabaseManager::connect(&crate::config::DatabaseConfig { url, pool_size: 1 })
+            .unwrap(),
+    );
+    let store = Arc::new(crate::authoring::DbAuthoringStore::new(db).unwrap());
+    let edge = test_edge(store.clone());
+    let realm = RealmId::new("ak:realm:ATv-vc4S1M4y2UKNOZKUnGUsh_44w_q2QJ5JjDBYjZw5").unwrap();
+    let mut inserted = 0;
+    for (count, expected) in [(0, 1), (1, 3), (127, 129), (128, 131), (129, 133)] {
+        while inserted < count {
+            let text = format!("delivery-{inserted:03}");
+            edge.author_and_sign(&realm, &text, message_intent(&edge, &realm, &text))
+                .await
+                .unwrap();
+            inserted += 1;
+        }
+        store.reads.store(0, Ordering::Relaxed);
+        let mut cursor = None;
+        let mut seen = 0;
+        loop {
+            let (page, next) = edge.journal.pending_page(cursor).await.unwrap();
+            for item in page {
+                assert!(edge.journal.recheck_pending(&item).await.unwrap().is_some());
+                seen += 1;
+            }
+            if seen == 128 && next.is_some() {
+                assert_eq!(store.reads.load(Ordering::Relaxed), 130);
+            }
+            if next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
+        assert_eq!(seen, count);
+        let reads = store.reads.load(Ordering::Relaxed);
+        eprintln!("pending publications={count} journal reads={reads}");
+        assert_eq!(reads, expected);
+    }
+}
+
+#[tokio::test]
 async fn journal_scope_keeps_both_account_station_and_realm() {
     let store = Arc::new(MemoryAuthoringStore::default());
     let edge = test_edge(store);

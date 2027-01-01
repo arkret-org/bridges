@@ -129,7 +129,7 @@ impl ArkretEdge {
     /// arbitrary signed Event cannot bypass the authoring boundary.
     pub async fn submit_event(&self, event: &AuthoredEvent) -> Result<String> {
         Ok(self
-            .submit_to_station_committed(event, true)
+            .submit_event_committed(event)
             .await?
             .event_id
             .to_string())
@@ -139,26 +139,7 @@ impl ArkretEdge {
         &self,
         event: &AuthoredEvent,
     ) -> Result<arkret::CommittedEventRef> {
-        self.submit_to_station_committed(event, true).await
-    }
-
-    pub(super) async fn submit_to_station(
-        &self,
-        event: &AuthoredEvent,
-        retry_rejected: bool,
-    ) -> Result<String> {
-        Ok(self
-            .submit_to_station_committed(event, retry_rejected)
-            .await?
-            .event_id
-            .to_string())
-    }
-
-    pub(super) async fn submit_to_station_committed(
-        &self,
-        event: &AuthoredEvent,
-        retry_rejected: bool,
-    ) -> Result<arkret::CommittedEventRef> {
+        let _attempt = self.journal.event_lock(event.event_id()).lock_owned().await;
         if !matches!(event.actor_id, ActorId::Service { .. })
             && matches!(
                 event.event().actual_signer(),
@@ -194,19 +175,56 @@ impl ArkretEdge {
         }
         // An explicit retry of a Station-rejected delivery becomes replayable
         // again before transport. Its original bytes stay immutable.
-        if original.outcome.is_some() {
-            if !retry_rejected {
-                return Err(BridgeError::App(
-                    "automatic replay stopped after a terminal Station rejection".into(),
-                ));
-            }
-            if !self.journal.reopen(&key, &operation).await? {
-                return Err(BridgeError::Runtime("publication retry contention".into()));
-            }
+        if original.outcome.is_some() && !self.journal.reopen(&key, &operation).await? {
+            return Err(BridgeError::Runtime("publication retry contention".into()));
         }
+        self.send_frozen(&key, &operation, &original.authored, false)
+            .await
+    }
+
+    pub(super) async fn replay_pending(
+        &self,
+        item: &crate::authoring::PendingPublication,
+    ) -> Result<()> {
+        let event = &item.authored;
+        let Ok(_attempt) = self.journal.event_lock(event.event_id()).try_lock_owned() else {
+            return Ok(());
+        };
+        if !matches!(event.actor_id, ActorId::Service { .. })
+            && matches!(
+                event.event().actual_signer(),
+                arkret::ActorId::Service { .. }
+            )
+        {
+            return Err(service_actor_required());
+        }
+        let Some(original) = self.journal.recheck_pending(item).await? else {
+            return Ok(());
+        };
+        self.send_frozen(&item.scope, &item.operation, &original.authored, true)
+            .await?;
+        Ok(())
+    }
+
+    async fn send_frozen(
+        &self,
+        key: &str,
+        operation: &str,
+        event: &AuthoredEvent,
+        recovering: bool,
+    ) -> Result<arkret::CommittedEventRef> {
         if let Some(transaction) = self.service_transaction(event)? {
             let route = self.realm_route(&event.require_realm_id()?).await?;
-            let producer = self.publication_producer_context(&original.authored)?;
+            let _permit = if recovering {
+                Some(
+                    self.journal
+                        .station_permit(route.authority.current_service_id())
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let producer = self.publication_producer_context(event)?;
             let transaction =
                 arkret::VerifiedSubmission::verify(transaction, |_| Ok(producer.clone()))
                     .map_err(|e| BridgeError::Arkret(e.to_string()))?;
@@ -236,15 +254,15 @@ impl ArkretEdge {
             let recorded = self
                 .journal
                 .record_applet_outcome(
-                    &key,
-                    &operation,
+                    key,
+                    operation,
                     route.authority.current_service_id(),
                     &outcome,
                     committed.as_ref(),
                 )
                 .await?;
             if let Some(accepted) = self
-                .accepted_publication_result(&key, &operation, committed.as_ref())
+                .accepted_publication_result(key, operation, committed.as_ref())
                 .await?
             {
                 return Ok(accepted);
@@ -265,11 +283,20 @@ impl ArkretEdge {
         let request = SelfAuthoritySubmitRequestBody::Event(EventAdmissionSubmission::new(
             event.event().clone(),
         ));
-        let producer = self.publication_producer_context(&original.authored)?;
+        let producer = self.publication_producer_context(event)?;
         let request = arkret::VerifiedSubmission::verify(request, |_| Ok(producer.clone()))
             .map_err(|error| BridgeError::Arkret(error.to_string()))?;
         let options = ClientRequestOptions::new();
         let route = self.realm_route(&event.require_realm_id()?).await?;
+        let _permit = if recovering {
+            Some(
+                self.journal
+                    .station_permit(route.authority.current_service_id())
+                    .await?,
+            )
+        } else {
+            None
+        };
         let outcome = route
             .client
             .submit_to_realm_authority(&request, &options)
@@ -298,15 +325,15 @@ impl ArkretEdge {
         let recorded = self
             .journal
             .record_outcome(
-                &key,
-                &operation,
+                key,
+                operation,
                 route.authority.current_service_id(),
                 &outcome,
                 committed.as_ref(),
             )
             .await?;
         if let Some(accepted) = self
-            .accepted_publication_result(&key, &operation, committed.as_ref())
+            .accepted_publication_result(key, operation, committed.as_ref())
             .await?
         {
             return Ok(accepted);

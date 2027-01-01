@@ -58,6 +58,20 @@ pub trait AuthoringStore: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct AuthoringJournal {
     pub(crate) store: Arc<dyn AuthoringStore>,
+    attempts: Arc<PublicationLimits>,
+}
+
+#[derive(Default)]
+struct PublicationLimits {
+    events: parking_lot::Mutex<BTreeMap<arkret::EventId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    stations: parking_lot::Mutex<BTreeMap<DidCoreId, std::sync::Weak<tokio::sync::Semaphore>>>,
+}
+
+/// Hints only. Automatic replay must reload all indexes and the result.
+pub(crate) struct PendingPublication {
+    pub scope: String,
+    pub operation: String,
+    pub authored: AuthoredEvent,
 }
 
 /// One frozen publication. `intent` retains the producer-selected content so a
@@ -143,7 +157,46 @@ fn event_key(event: &arkret::EventId) -> String {
 
 impl AuthoringJournal {
     pub fn new(store: Arc<dyn AuthoringStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            attempts: Arc::default(),
+        }
+    }
+
+    /// Concurrent explicit calls re-read the durable result after the owner
+    /// completes. Automatic recovery skips an already active Event.
+    pub(crate) fn event_lock(&self, id: &arkret::EventId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut events = self.attempts.events.lock();
+        events.retain(|_, entry| entry.strong_count() > 0);
+        let entry = events.entry(id.clone()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    }
+
+    pub(crate) async fn station_permit(
+        &self,
+        id: &DidCoreId,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let permits = {
+            let mut stations = self.attempts.stations.lock();
+            stations.retain(|_, entry| entry.strong_count() > 0);
+            let entry = stations.entry(id.clone()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let permits = Arc::new(tokio::sync::Semaphore::new(2));
+                *entry = Arc::downgrade(&permits);
+                permits
+            })
+        };
+        let start = std::time::Instant::now();
+        let permit = permits
+            .acquire_owned()
+            .await
+            .map_err(|error| BridgeError::Runtime(error.to_string()))?;
+        tracing::debug!(station = %id, wait_ms = start.elapsed().as_millis(), "publication station slot acquired");
+        Ok(permit)
     }
 
     pub(crate) async fn load_operation(
@@ -403,7 +456,7 @@ impl AuthoringJournal {
         let mut cursor = None;
         loop {
             let (events, next) = self.pending_page(cursor).await?;
-            all.extend(events);
+            all.extend(events.into_iter().map(|item| item.authored));
             if next.is_none() {
                 return Ok(all);
             }
@@ -414,7 +467,7 @@ impl AuthoringJournal {
     pub(crate) async fn pending_page(
         &self,
         cursor: Option<String>,
-    ) -> Result<(Vec<AuthoredEvent>, Option<String>)> {
+    ) -> Result<(Vec<PendingPublication>, Option<String>)> {
         const PAGE: usize = 128;
         let store = self.store.clone();
         crate::run_blocking(move || {
@@ -439,25 +492,82 @@ impl AuthoringJournal {
                     keys.push(key.clone());
                     keys.push(operation_key(&scope, operation)?);
                     keys.push(result_key(&scope, operation)?);
-                    scopes.push(scope);
+                    scopes.push((scope, operation.clone()));
                 }
                 let mut rows = store.load_many(&keys)?;
-                for (scope, triple) in scopes.into_iter().zip(keys.as_chunks::<3>().0) {
+                for ((scope, operation), triple) in scopes.into_iter().zip(keys.as_chunks::<3>().0)
+                {
                     // A concurrent settlement may have removed the index after the scan.
-                    if !rows.contains_key(&triple[0]) {
+                    let Some(pending) = rows.remove(&triple[0]) else {
                         continue;
+                    };
+                    if pending != operation {
+                        return Err(BridgeError::Database("pending index mismatch".into()));
                     }
-                    if let Some(raw) = rows.remove(&triple[1]) {
-                        let record = decode_operation(&scope, &raw, rows.remove(&triple[2]))?;
-                        if record.committed.is_none() {
-                            result.push(record.authored);
-                        }
+                    let raw = rows.remove(&triple[1]).ok_or_else(|| {
+                        BridgeError::Database("missing pending publication".into())
+                    })?;
+                    let record = decode_operation(&scope, &raw, rows.remove(&triple[2]))?;
+                    if record.outcome.is_none() {
+                        result.push(PendingPublication {
+                            scope,
+                            operation,
+                            authored: record.authored,
+                        });
                     }
                 }
             }
             Ok((result, next))
         })
         .await
+    }
+
+    /// Check the latest reverse index, frozen original, settlement and pending
+    /// flag together. A concurrently settled publication needs no transport.
+    pub(crate) async fn recheck_pending(
+        &self,
+        item: &PendingPublication,
+    ) -> Result<Option<PublicationRecord>> {
+        let store = self.store.clone();
+        let scope = item.scope.clone();
+        let operation = item.operation.clone();
+        let reverse = event_key(item.authored.event_id());
+        let record = crate::run_blocking(move || {
+            let keys = [
+                reverse,
+                operation_key(&scope, &operation)?,
+                result_key(&scope, &operation)?,
+                pending_key(&scope, &operation)?,
+            ];
+            let mut rows = store.load_many(&keys)?;
+            let indexed = rows
+                .remove(&keys[0])
+                .ok_or_else(|| BridgeError::Database("missing publication reverse index".into()))?;
+            let (stored_scope, stored_operation): (String, String) =
+                serde_json::from_str(&indexed)?;
+            if scope != stored_scope || operation != stored_operation {
+                return Err(BridgeError::Database(
+                    "publication reverse index mismatch".into(),
+                ));
+            }
+            let raw = rows
+                .remove(&keys[1])
+                .ok_or_else(|| BridgeError::Database("frozen publication disappeared".into()))?;
+            let record = decode_operation(&scope, &raw, rows.remove(&keys[2]))?;
+            if record.outcome.is_none() && rows.get(&keys[3]) != Some(&operation) {
+                return Err(BridgeError::Database(
+                    "pending publication index mismatch".into(),
+                ));
+            }
+            Ok(record)
+        })
+        .await?;
+        if item.authored.event() != record.authored.event() {
+            return Err(BridgeError::Database(
+                "frozen publication bytes changed".into(),
+            ));
+        }
+        Ok(record.outcome.is_none().then_some(record))
     }
 }
 
@@ -636,6 +746,8 @@ pub fn external_operation_key(
 #[cfg(feature = "db")]
 pub struct DbAuthoringStore {
     db: Arc<crate::db::DatabaseManager>,
+    #[cfg(test)]
+    pub(crate) reads: std::sync::atomic::AtomicUsize,
 }
 #[cfg(feature = "db")]
 mod schema {
@@ -645,12 +757,19 @@ mod schema {
 impl DbAuthoringStore {
     pub fn new(db: Arc<crate::db::DatabaseManager>) -> Result<Self> {
         db.run_migrations(crate::db::MIGRATIONS)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
 }
 #[cfg(feature = "db")]
 impl AuthoringStore for DbAuthoringStore {
     fn load_many(&self, keys: &[String]) -> Result<BTreeMap<String, String>> {
+        #[cfg(test)]
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.db.block_on(async {
             use diesel::prelude::*;
             use horme::RunQueryDsl;
@@ -665,6 +784,9 @@ impl AuthoringStore for DbAuthoringStore {
         })
     }
     fn load(&self, key: &str) -> Result<Option<String>> {
+        #[cfg(test)]
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.db.block_on(async {
             use diesel::prelude::*;
             use horme::{OptionalExtension, RunQueryDsl};
@@ -767,6 +889,9 @@ impl AuthoringStore for DbAuthoringStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, String)>> {
+        #[cfg(test)]
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.db.block_on(async {
             use diesel::prelude::*;
             use horme::RunQueryDsl;
