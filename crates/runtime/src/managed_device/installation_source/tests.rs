@@ -177,13 +177,15 @@ fn fixture() -> (InstallationHint, AppletAuthorityMaterialResponseBody) {
             registration_epoch: epoch,
             service_id: "ak:did_core:web:applet.example".parse().unwrap(),
         },
-        registration: arkret_models_applet::applet_installation_authority::AppletCommittedEvent {
-            event: registration,
-            commit: registration_commit,
-            producer_device_evidence: None,
+        registration: Some(
+            arkret_models_applet::applet_installation_authority::AppletCommittedEvent {
+                event: registration,
+                commit: registration_commit,
+                producer_device_evidence: None,
 
-            producer_signer_fact: None,
-        },
+                producer_signer_fact: None,
+            },
+        ),
         grant_events: vec![
             arkret_models_applet::applet_installation_authority::AppletCommittedEvent {
                 event: grant,

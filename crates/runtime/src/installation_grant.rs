@@ -60,16 +60,20 @@ pub(crate) fn source_grants(
             "exact Applet installation is inactive".into(),
         ));
     };
+    let original = material
+        .registration
+        .as_ref()
+        .ok_or_else(|| invalid("missing registration for grant material"))?;
     let payload: AppletRegistrationPayload =
-        serde_json::from_value(serde_json::to_value(&material.registration.event.payload)?)?;
+        serde_json::from_value(serde_json::to_value(&original.event.payload)?)?;
     if service_id != service
         || payload.service_id != *service
         || payload.applet_id != *applet
         || &payload.registration_epoch != registration_epoch
-        || registration_ref.event_id != material.registration.event.event_id
-        || registration_ref.commit_id != material.registration.commit.commit_id
-        || registration_ref.stream_ref != material.registration.commit.stream_ref
-        || registration_ref.stream_position != material.registration.commit.stream_position
+        || registration_ref.event_id != original.event.event_id
+        || registration_ref.commit_id != original.commit.commit_id
+        || registration_ref.stream_ref != original.commit.stream_ref
+        || registration_ref.stream_position != original.commit.stream_position
         || registration.is_some_and(|(event, epoch)| {
             event != &registration_ref.event_id || epoch != registration_epoch
         })
@@ -179,7 +183,11 @@ async fn verified_source_grants(
             } => BridgeError::App("installation not visible".into()),
             other => BridgeError::from(other),
         })?;
-    let commits: Vec<_> = std::iter::once(&material.registration.commit)
+    let original = material
+        .registration
+        .as_ref()
+        .ok_or_else(|| invalid("missing registration for grant material"))?;
+    let commits: Vec<_> = std::iter::once(&original.commit)
         .chain(material.grant_events.iter().map(|pair| &pair.commit))
         .collect();
     let keys = garth::historical_station_keys::fetch_historical_station_keys_for_commits(
@@ -189,7 +197,7 @@ async fn verified_source_grants(
     )
     .await
     .map_err(|error| invalid(error.to_string()))?;
-    for original in std::iter::once(&material.registration).chain(&material.grant_events) {
+    for original in std::iter::once(original).chain(&material.grant_events) {
         route
             .authority
             .verify_committed_item(
