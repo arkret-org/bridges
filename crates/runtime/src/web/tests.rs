@@ -547,3 +547,6 @@ async fn applet_subjects_are_selected_before_body_decode_and_service_lookup() {
         .await;
     assert_eq!(response.status_code, Some(StatusCode::UNAUTHORIZED));
 }
+
+#[cfg(feature = "managed-authoring")]
+mod applet_reads;

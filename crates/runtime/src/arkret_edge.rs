@@ -69,8 +69,26 @@ use crate::managed_authoring::{
 /// one suite instead of each caller picking its own.
 pub const PRODUCER_DIGEST_SUITE: DigestSuite = DigestSuite::Sha256;
 
+#[cfg(test)]
+pub(crate) trait TestStation: Send + Sync {
+    fn station(&self, realm: &RealmId) -> DidCoreId;
+    fn submit<'a>(
+        &'a self,
+        event: &'a AuthoredEvent,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<arkret::AppletTransactionResponseBody>>
+                + Send
+                + 'a,
+        >,
+    >;
+}
+
 /// The arkret edge client.
 pub struct ArkretEdge {
+    #[cfg(test)]
+    pub(crate) test_station: std::sync::OnceLock<Arc<dyn TestStation>>,
+    replay_slots: tokio::sync::Semaphore,
     config: Arc<Config>,
     client: Client,
     signer: Ed25519PayloadSigner,
@@ -190,6 +208,9 @@ impl ArkretEdge {
         );
 
         Ok(Self {
+            #[cfg(test)]
+            test_station: std::sync::OnceLock::new(),
+            replay_slots: tokio::sync::Semaphore::new(4),
             config,
             client,
             signer,
@@ -679,23 +700,14 @@ impl ArkretEdge {
                 .or_default()
                 .push(item);
         }
-        let groups = parking_lot::Mutex::new(realms.into_values());
-        let capacity = self.config.database.pool_size.clamp(1, 4);
-        let groups = &groups;
-        let worker = |slot: u32| async move {
-            if slot >= capacity {
-                return;
+        // At most one future per Realm in the bounded pending page. A Realm
+        // waiting for a saturated Station must not occupy a global replay slot.
+        futures::future::join_all(realms.into_values().map(|batch| async move {
+            for item in batch {
+                self.replay_one(&item).await;
             }
-            loop {
-                let Some(batch) = groups.lock().next() else {
-                    break;
-                };
-                for item in batch {
-                    self.replay_one(&item).await;
-                }
-            }
-        };
-        tokio::join!(worker(0), worker(1), worker(2), worker(3));
+        }))
+        .await;
         Ok(())
     }
 
@@ -1000,6 +1012,6 @@ fn retained_managed_actor(
 mod handler;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 mod publication;

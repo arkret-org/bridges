@@ -8,8 +8,22 @@ use arkret_wire::{
 
 use super::*;
 
-fn test_edge(store: Arc<dyn AuthoringStore>) -> ArkretEdge {
-    let config: Config = serde_json::from_value(json!({
+#[cfg(all(
+    feature = "runtime",
+    feature = "managed-authoring",
+    any(feature = "sqlite", feature = "postgres")
+))]
+pub(crate) mod lifecycle;
+#[cfg(all(
+    feature = "runtime",
+    feature = "managed-authoring",
+    any(feature = "sqlite", feature = "postgres")
+))]
+pub(crate) use lifecycle::lifecycle_config;
+mod slow_station;
+
+fn test_config() -> Config {
+    serde_json::from_value(json!({
         "bridge": {"bridge_id": "test"},
         "arkret": {
             "server_url": "https://station.example", "applet_base_url":"https://bridge.example", "service_did": "did:webvh:z6mkbridge:bridge.example",
@@ -20,8 +34,25 @@ fn test_edge(store: Arc<dyn AuthoringStore>) -> ArkretEdge {
             "applet_namespaces": {"realms":[],"handles":[]},
             "managed_actor_authoring": {"key_encryption_key_hex":"22".repeat(32)}
         }
-    })).unwrap();
-    ArkretEdge::new(Arc::new(config), store).unwrap()
+    })).unwrap()
+}
+
+fn test_edge(store: Arc<dyn AuthoringStore>) -> ArkretEdge {
+    ArkretEdge::new(Arc::new(test_config()), store).unwrap()
+}
+
+fn accepted_applet(event: &AuthoredEvent, position: u64) -> arkret::AppletTransactionResponseBody {
+    arkret::AppletTransactionResponseBody::Accepted {
+        committed_event_refs: vec![arkret::CommittedEventRef {
+            event_id: event.event_id().clone(),
+            commit_id: arkret::StreamCommitId::from_digest(arkret_canonical::sha256_bytes(
+                event.event_id().as_str().as_bytes(),
+            )),
+            stream_ref: StreamRef::from_scope(&event.scope_ref, None).unwrap(),
+            stream_position: position,
+        }],
+        retry_after_ms: None,
+    }
 }
 
 #[derive(Default)]
