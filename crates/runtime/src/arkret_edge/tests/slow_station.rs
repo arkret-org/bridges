@@ -6,6 +6,7 @@ use super::*;
 
 struct Stations {
     fast: RealmId,
+    other_slow: Vec<RealmId>,
     started: Semaphore,
     release: Semaphore,
     fast_calls: AtomicUsize,
@@ -16,6 +17,8 @@ impl TestStation for Stations {
     fn station(&self, realm: &RealmId) -> DidCoreId {
         DidCoreId::new(if realm == &self.fast {
             "ak:did_core:web:fast.example"
+        } else if self.other_slow.contains(realm) {
+            "ak:did_core:web:other-slow.example"
         } else {
             "ak:did_core:web:slow.example"
         })
@@ -36,7 +39,7 @@ impl TestStation for Stations {
             let position = if event.require_realm_id()? == self.fast {
                 match self.fast_calls.fetch_add(1, Ordering::SeqCst) {
                     0 => {
-                        self.started.acquire_many(2).await.unwrap().forget();
+                        self.started.acquire_many(4).await.unwrap().forget();
                         0
                     }
                     1 => {
@@ -56,10 +59,10 @@ impl TestStation for Stations {
 }
 
 #[tokio::test]
-async fn saturated_station_does_not_block_independent_realm_settlement() {
+async fn two_saturated_stations_do_not_block_independent_realm_settlement() {
     let store = Arc::new(MemoryAuthoringStore::default());
     let edge = test_edge(store.clone());
-    let mut realms = (1..=5)
+    let mut realms = (1..=9)
         .map(|byte| {
             RealmId::from_event_id(&arkret::EventId::from_digest(
                 DigestSuite::Sha256,
@@ -67,7 +70,7 @@ async fn saturated_station_does_not_block_independent_realm_settlement() {
             ))
         })
         .collect::<Vec<_>>();
-    // Put the fast Realm behind four slow Realms in journal traversal order.
+    // Put the fast Realm behind eight slow Realms in journal traversal order.
     realms.sort();
     let fast = realms.pop().unwrap();
     for realm in &realms {
@@ -87,6 +90,7 @@ async fn saturated_station_does_not_block_independent_realm_settlement() {
     let edge = test_edge(store);
     let stations = Arc::new(Stations {
         fast,
+        other_slow: realms[4..].to_vec(),
         started: Semaphore::new(0),
         release: Semaphore::new(0),
         fast_calls: AtomicUsize::new(0),
@@ -106,7 +110,7 @@ async fn saturated_station_does_not_block_independent_realm_settlement() {
         assert_eq!(
             stations.started.available_permits(),
             0,
-            "more than two concurrent slow requests"
+            "more than two concurrent requests per slow Station"
         );
         stations.release.add_permits(realms.len());
     };

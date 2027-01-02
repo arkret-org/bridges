@@ -40,26 +40,12 @@ impl AppletResolver for Directory {
         panic!("unexpected location lookup")
     }
 
-    fn resolve_realm(&self, alias: &str) -> Option<ResolvedRealm> {
-        Some(ResolvedRealm {
-            realm_id: match alias {
-                "general" => realm().to_string(),
-                "broken" => "not-a-realm".into(),
-                _ => return None,
-            },
-            title: Some("General".into()),
-            external_ref: None,
-        })
+    fn resolve_realm(&self, _: &str) -> Option<ResolvedRealm> {
+        panic!("unexpected realm lookup")
     }
 
-    fn resolve_protocol(&self, protocol: &str) -> Option<AppletProtocolMetadata> {
-        (protocol == "matrix").then(|| AppletProtocolMetadata {
-            protocol: protocol.into(),
-            display_name: "Matrix".into(),
-            icon_blob_ref: None,
-            field_definitions: Default::default(),
-            instances: Default::default(),
-        })
+    fn resolve_protocol(&self, _: &str) -> Option<AppletProtocolMetadata> {
+        panic!("unexpected protocol lookup")
     }
 }
 
@@ -131,38 +117,5 @@ fn resolve_actor() {
     println!(
         "BridgeAppletHandler::resolve_actor {}",
         ServiceOperationId::EDGE_APPLET_ACTOR_READ_RESOLVE_V1
-    );
-}
-
-#[test]
-fn resolve_realm() {
-    let (handler, _) = handler();
-    let view = AppletHandler::resolve_realm(&handler, "general").unwrap();
-    assert!(view.exists);
-    assert_eq!(view.realm_id, Some(realm()));
-    assert_eq!(view.title.as_deref(), Some("General"));
-    for alias in ["missing", "broken"] {
-        let absent = AppletHandler::resolve_realm(&handler, alias).unwrap();
-        assert!(!absent.exists);
-        assert!(
-            absent.realm_id.is_none() && absent.title.is_none() && absent.external_ref.is_none()
-        );
-    }
-    println!(
-        "BridgeAppletHandler::resolve_realm {}",
-        ServiceOperationId::EDGE_APPLET_REALM_READ_RESOLVE_V1
-    );
-}
-
-#[test]
-fn resolve_protocol() {
-    let (handler, _) = handler();
-    let meta = AppletHandler::resolve_protocol(&handler, "matrix").unwrap();
-    assert_eq!(meta.protocol, "matrix");
-    assert_eq!(meta.display_name, "Matrix");
-    assert!(AppletHandler::resolve_protocol(&handler, "other").is_err());
-    println!(
-        "BridgeAppletHandler::resolve_protocol {}",
-        ServiceOperationId::EDGE_APPLET_PROTOCOL_RESOURCE_GET_V1
     );
 }

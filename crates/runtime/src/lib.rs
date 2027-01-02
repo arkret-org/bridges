@@ -174,7 +174,7 @@ where
                 ctx: ctx.clone(),
                 app: app.clone(),
             }));
-        #[cfg(all(test, feature = "sqlite"))]
+        #[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
         let mut probe = lifecycle_tests::READER.try_with(Clone::clone).ok();
         let stop = stop.clone();
         tasks.spawn(async move {
@@ -187,14 +187,10 @@ where
             )
             .await
             {
-                #[cfg(all(test, feature = "sqlite"))]
+                #[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
                 if let Some(sender) = probe.take() {
                     let (started, check) = workers.install_lifecycle_reader();
                     assert!(sender.send((started, Box::new(check))).is_ok());
-                    // Keep the injected reader active until shutdown instead of
-                    // reconciling it against an empty deployment on the next tick.
-                    stop.cancelled().await;
-                    break;
                 }
             }
             workers.shutdown().await;
@@ -388,6 +384,6 @@ pub use vendor_http::VendorHttp;
     test,
     feature = "runtime",
     feature = "managed-authoring",
-    feature = "sqlite"
+    any(feature = "sqlite", feature = "postgres")
 ))]
 mod lifecycle_tests;

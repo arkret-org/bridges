@@ -108,7 +108,12 @@ async fn cycle(config: Config, pending: Arc<PendingProbe>, interrupt: bool, fail
 }
 
 #[tokio::test]
-async fn real_reader_and_pending_publication_survive_twenty_restarts() {
+#[cfg_attr(
+    feature = "postgres",
+    ignore = "requires an empty BRIDGE_LIFECYCLE_TEST_DATABASE_URL"
+)]
+async fn local_reader_shutdown_and_pending_publication_survive_twenty_restarts() {
+    #[cfg(feature = "sqlite")]
     let dir = tempfile::tempdir().unwrap();
     let mut config = lifecycle_config();
     let [admin, ops, webhook] = ports();
@@ -116,7 +121,12 @@ async fn real_reader_and_pending_publication_survive_twenty_restarts() {
     config.bridge.ops_port = Some(ops);
     config.bridge.port = webhook;
     config.bridge.webhook_bind = "127.0.0.1".into();
-    config.database.url = dir.path().join("bridge.sqlite").display().to_string();
+    #[cfg(feature = "sqlite")]
+    let url = dir.path().join("bridge.sqlite").display().to_string();
+    #[cfg(feature = "postgres")]
+    let url =
+        std::env::var("BRIDGE_LIFECYCLE_TEST_DATABASE_URL").expect("provide an isolated database");
+    config.database.url = url;
     config.arkret.managed_actor_authoring.device = Some(ManagedDeviceBootstrapConfig {
         actions: vec![arkret_wire::CapabilityActionId::EventRead],
         lifetime_seconds: 600,

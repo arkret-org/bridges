@@ -8,9 +8,17 @@ use arkret_wire::{
 
 use super::*;
 
-#[cfg(all(feature = "runtime", feature = "managed-authoring", feature = "sqlite"))]
+#[cfg(all(
+    feature = "runtime",
+    feature = "managed-authoring",
+    any(feature = "sqlite", feature = "postgres")
+))]
 pub(crate) mod lifecycle;
-#[cfg(all(feature = "runtime", feature = "managed-authoring", feature = "sqlite"))]
+#[cfg(all(
+    feature = "runtime",
+    feature = "managed-authoring",
+    any(feature = "sqlite", feature = "postgres")
+))]
 pub(crate) use lifecycle::lifecycle_config;
 mod slow_station;
 

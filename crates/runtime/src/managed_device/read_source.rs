@@ -120,5 +120,9 @@ impl ManagedDeviceRuntime {
     }
 }
 
-#[cfg(all(test, feature = "runtime", feature = "sqlite"))]
+#[cfg(all(
+    test,
+    feature = "runtime",
+    any(feature = "sqlite", feature = "postgres")
+))]
 mod lifecycle;

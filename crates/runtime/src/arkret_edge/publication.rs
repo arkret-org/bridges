@@ -1,4 +1,4 @@
-use tokio::sync::{OwnedSemaphorePermit, SemaphorePermit};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::*;
 
@@ -186,7 +186,7 @@ impl ArkretEdge {
         if original.outcome.is_some() && !self.journal.reopen(&key, &operation).await? {
             return Err(BridgeError::Runtime("publication retry contention".into()));
         }
-        self.send_frozen(&key, &operation, &original.authored, None)
+        self.send_frozen(&key, &operation, &original.authored, false)
             .await
     }
 
@@ -194,7 +194,6 @@ impl ArkretEdge {
         &self,
         item: &crate::authoring::PendingPublication,
     ) -> Result<()> {
-        let slot = self.replay_slot().await?;
         let event = &item.authored;
         let Ok(_attempt) = self.journal.event_lock(event.event_id()).try_lock_owned() else {
             return Ok(());
@@ -207,32 +206,32 @@ impl ArkretEdge {
         {
             return Err(service_actor_required());
         }
+        // Limit concurrent journal reads only. Route discovery and transmission
+        // must not occupy this shared budget while another Station is slow.
+        let slot = self
+            .replay_slots
+            .acquire()
+            .await
+            .map_err(|error| BridgeError::Runtime(error.to_string()))?;
         let Some(original) = self.journal.recheck_pending(item).await? else {
             return Ok(());
         };
-        self.send_frozen(&item.scope, &item.operation, &original.authored, Some(slot))
+        drop(slot);
+        self.send_frozen(&item.scope, &item.operation, &original.authored, true)
             .await?;
         Ok(())
     }
 
-    async fn replay_slot(&self) -> Result<SemaphorePermit<'_>> {
-        self.replay_slots
-            .acquire()
-            .await
-            .map_err(|error| BridgeError::Runtime(error.to_string()))
-    }
-
-    async fn replay_permits(
+    async fn replay_permit(
         &self,
         station: &DidCoreId,
-        slot: Option<SemaphorePermit<'_>>,
-    ) -> Result<Option<(OwnedSemaphorePermit, SemaphorePermit<'_>)>> {
-        let Some(slot) = slot else { return Ok(None) };
-        // The database pool already bounds storage. Do not tie independent
-        // network deliveries to the number of database connections.
-        drop(slot);
-        let permit = self.journal.station_permit(station).await?;
-        Ok(Some((permit, self.replay_slot().await?)))
+        recovering: bool,
+    ) -> Result<Option<OwnedSemaphorePermit>> {
+        if recovering {
+            Ok(Some(self.journal.station_permit(station).await?))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn applet_transport(&self, realm: &RealmId) -> Result<(DidCoreId, AppletTransport)> {
@@ -255,11 +254,11 @@ impl ArkretEdge {
         key: &str,
         operation: &str,
         event: &AuthoredEvent,
-        replay_slot: Option<SemaphorePermit<'_>>,
+        recovering: bool,
     ) -> Result<arkret::CommittedEventRef> {
         if let Some(transaction) = self.service_transaction(event)? {
             let (station, transport) = self.applet_transport(&event.require_realm_id()?).await?;
-            let _permits = self.replay_permits(&station, replay_slot).await?;
+            let _permit = self.replay_permit(&station, recovering).await?;
             let producer = self.publication_producer_context(event)?;
             let transaction =
                 arkret::VerifiedSubmission::verify(transaction, |_| Ok(producer.clone()))
@@ -323,8 +322,8 @@ impl ArkretEdge {
             .map_err(|error| BridgeError::Arkret(error.to_string()))?;
         let options = ClientRequestOptions::new();
         let route = self.realm_route(&event.require_realm_id()?).await?;
-        let _permits = self
-            .replay_permits(route.authority.current_service_id(), replay_slot)
+        let _permit = self
+            .replay_permit(route.authority.current_service_id(), recovering)
             .await?;
         let outcome = route
             .client

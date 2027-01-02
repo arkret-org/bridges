@@ -381,7 +381,11 @@ fn spawn_worker(
     })
 }
 
-#[cfg(all(test, feature = "runtime", feature = "sqlite"))]
+#[cfg(all(
+    test,
+    feature = "runtime",
+    any(feature = "sqlite", feature = "postgres")
+))]
 impl ManagedDeviceWorkers {
     pub(crate) fn install_lifecycle_reader(
         &mut self,
