@@ -119,3 +119,6 @@ impl ManagedDeviceRuntime {
         Ok(ManagedDeviceReader { client, source })
     }
 }
+
+#[cfg(all(test, feature = "runtime", feature = "sqlite"))]
+mod lifecycle;

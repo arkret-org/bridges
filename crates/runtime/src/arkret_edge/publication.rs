@@ -1,4 +1,12 @@
+use tokio::sync::{OwnedSemaphorePermit, SemaphorePermit};
+
 use super::*;
+
+enum AppletTransport {
+    Station(Box<Client>),
+    #[cfg(test)]
+    Fixture(Arc<dyn TestStation>),
+}
 
 impl ArkretEdge {
     /// Sign `event` with the service key. The signer verifies the authored
@@ -178,7 +186,7 @@ impl ArkretEdge {
         if original.outcome.is_some() && !self.journal.reopen(&key, &operation).await? {
             return Err(BridgeError::Runtime("publication retry contention".into()));
         }
-        self.send_frozen(&key, &operation, &original.authored, false)
+        self.send_frozen(&key, &operation, &original.authored, None)
             .await
     }
 
@@ -186,6 +194,7 @@ impl ArkretEdge {
         &self,
         item: &crate::authoring::PendingPublication,
     ) -> Result<()> {
+        let slot = self.replay_slot().await?;
         let event = &item.authored;
         let Ok(_attempt) = self.journal.event_lock(event.event_id()).try_lock_owned() else {
             return Ok(());
@@ -201,9 +210,44 @@ impl ArkretEdge {
         let Some(original) = self.journal.recheck_pending(item).await? else {
             return Ok(());
         };
-        self.send_frozen(&item.scope, &item.operation, &original.authored, true)
+        self.send_frozen(&item.scope, &item.operation, &original.authored, Some(slot))
             .await?;
         Ok(())
+    }
+
+    async fn replay_slot(&self) -> Result<SemaphorePermit<'_>> {
+        self.replay_slots
+            .acquire()
+            .await
+            .map_err(|error| BridgeError::Runtime(error.to_string()))
+    }
+
+    async fn replay_permits(
+        &self,
+        station: &DidCoreId,
+        slot: Option<SemaphorePermit<'_>>,
+    ) -> Result<Option<(OwnedSemaphorePermit, SemaphorePermit<'_>)>> {
+        let Some(slot) = slot else { return Ok(None) };
+        // The database pool already bounds storage. Do not tie independent
+        // network deliveries to the number of database connections.
+        drop(slot);
+        let permit = self.journal.station_permit(station).await?;
+        Ok(Some((permit, self.replay_slot().await?)))
+    }
+
+    async fn applet_transport(&self, realm: &RealmId) -> Result<(DidCoreId, AppletTransport)> {
+        #[cfg(test)]
+        if let Some(station) = self.test_station.get() {
+            return Ok((
+                station.station(realm),
+                AppletTransport::Fixture(station.clone()),
+            ));
+        }
+        let route = self.realm_route(realm).await?;
+        Ok((
+            route.authority.current_service_id().clone(),
+            AppletTransport::Station(Box::new(route.client)),
+        ))
     }
 
     async fn send_frozen(
@@ -211,19 +255,11 @@ impl ArkretEdge {
         key: &str,
         operation: &str,
         event: &AuthoredEvent,
-        recovering: bool,
+        replay_slot: Option<SemaphorePermit<'_>>,
     ) -> Result<arkret::CommittedEventRef> {
         if let Some(transaction) = self.service_transaction(event)? {
-            let route = self.realm_route(&event.require_realm_id()?).await?;
-            let _permit = if recovering {
-                Some(
-                    self.journal
-                        .station_permit(route.authority.current_service_id())
-                        .await?,
-                )
-            } else {
-                None
-            };
+            let (station, transport) = self.applet_transport(&event.require_realm_id()?).await?;
+            let _permits = self.replay_permits(&station, replay_slot).await?;
             let producer = self.publication_producer_context(event)?;
             let transaction =
                 arkret::VerifiedSubmission::verify(transaction, |_| Ok(producer.clone()))
@@ -241,25 +277,24 @@ impl ArkretEdge {
                         BridgeError::Runtime("delivery clock predates Unix epoch".into())
                     })?,
             );
-            let outcome = route
-                .client
-                .applet_transaction_from_service(
-                    delivery_id.as_str(),
-                    &transaction,
-                    &self.service_actor_id,
-                    route.authority.current_service_id(),
-                )
-                .await?;
+            let outcome = match transport {
+                AppletTransport::Station(client) => {
+                    client
+                        .applet_transaction_from_service(
+                            delivery_id.as_str(),
+                            &transaction,
+                            &self.service_actor_id,
+                            &station,
+                        )
+                        .await?
+                }
+                #[cfg(test)]
+                AppletTransport::Fixture(mock) => mock.submit(event).await?,
+            };
             let committed = crate::authoring::applet_publication_outcome(event, &outcome)?;
             let recorded = self
                 .journal
-                .record_applet_outcome(
-                    key,
-                    operation,
-                    route.authority.current_service_id(),
-                    &outcome,
-                    committed.as_ref(),
-                )
+                .record_applet_outcome(key, operation, &station, &outcome, committed.as_ref())
                 .await?;
             if let Some(accepted) = self
                 .accepted_publication_result(key, operation, committed.as_ref())
@@ -288,15 +323,9 @@ impl ArkretEdge {
             .map_err(|error| BridgeError::Arkret(error.to_string()))?;
         let options = ClientRequestOptions::new();
         let route = self.realm_route(&event.require_realm_id()?).await?;
-        let _permit = if recovering {
-            Some(
-                self.journal
-                    .station_permit(route.authority.current_service_id())
-                    .await?,
-            )
-        } else {
-            None
-        };
+        let _permits = self
+            .replay_permits(route.authority.current_service_id(), replay_slot)
+            .await?;
         let outcome = route
             .client
             .submit_to_realm_authority(&request, &options)

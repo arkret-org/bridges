@@ -381,6 +381,59 @@ fn spawn_worker(
     })
 }
 
+#[cfg(all(test, feature = "runtime", feature = "sqlite"))]
+impl ManagedDeviceWorkers {
+    pub(crate) fn install_lifecycle_reader(
+        &mut self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        impl Fn() + Send + 'static + use<>,
+    ) {
+        use futures::FutureExt;
+        let (device, reader) = ManagedDeviceReader::lifecycle_fixture();
+        let device = Arc::new(device);
+        let reader = Arc::new(reader);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = {
+            let reader = reader.clone();
+            let device = device.clone();
+            let limits = self.limits.clone();
+            tokio::spawn(async move {
+                limits
+                    .output("lifecycle", || reader.check_device(&device), async {
+                        started.send(()).unwrap();
+                        std::future::pending().await
+                    })
+                    .await
+                    .unwrap();
+            })
+        };
+        let handle = task.abort_handle();
+        let prior = self.workers.insert(
+            "lifecycle".into(),
+            Worker {
+                device: device.clone(),
+                reader: reader.clone(),
+                task,
+                retired: false,
+            },
+        );
+        assert!(prior.is_none());
+        let limits = self.limits.clone();
+        (ready, move || {
+            assert!(handle.is_finished());
+            assert!(reader.client().check_context().is_err());
+            let late = limits
+                .output("lifecycle", || reader.check_device(&device), async {
+                    panic!("retired reader delivered a late output");
+                })
+                .now_or_never()
+                .expect("stopped reader retained the output slot");
+            assert!(late.is_err());
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

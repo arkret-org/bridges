@@ -174,6 +174,8 @@ where
                 ctx: ctx.clone(),
                 app: app.clone(),
             }));
+        #[cfg(all(test, feature = "sqlite"))]
+        let mut probe = lifecycle_tests::READER.try_with(Clone::clone).ok();
         let stop = stop.clone();
         tasks.spawn(async move {
             let mut schedule = recovery_schedule();
@@ -184,7 +186,17 @@ where
                 Box::pin(workers.tick()),
             )
             .await
-            {}
+            {
+                #[cfg(all(test, feature = "sqlite"))]
+                if let Some(sender) = probe.take() {
+                    let (started, check) = workers.install_lifecycle_reader();
+                    assert!(sender.send((started, Box::new(check))).is_ok());
+                    // Keep the injected reader active until shutdown instead of
+                    // reconciling it against an empty deployment on the next tick.
+                    stop.cancelled().await;
+                    break;
+                }
+            }
             workers.shutdown().await;
             Ok(())
         });
@@ -371,3 +383,11 @@ pub use tokio_util::sync::CancellationToken;
 mod vendor_http;
 #[cfg(feature = "runtime")]
 pub use vendor_http::VendorHttp;
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    feature = "managed-authoring",
+    feature = "sqlite"
+))]
+mod lifecycle_tests;

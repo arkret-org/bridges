@@ -27,7 +27,7 @@ full     = ["db", "web", "runtime", "managed-authoring"]
 # ../../../savfox-ai/savfox before deleting any shared-layer pub symbol.
 edge     = []
 bot-commands = []
-managed-authoring = [ "dep:async-trait", "dep:tempfile", "dep:tokio-util", "tokio/fs", "dep:emojis", "dep:hmac", "dep:sha2", "dep:chacha20poly1305", "dep:futures", "arkret/mls", "arkret/blob-aead"]
+managed-authoring = [ "dep:async-trait", "dep:tempfile", "dep:tokio-util", "tokio/fs", "dep:emojis", "dep:hmac", "dep:sha2", "dep:chacha20poly1305", "arkret/mls", "arkret/blob-aead"]
 db       = ["dep:diesel", "dep:diesel_migrations", "dep:horme", "dep:diesel-async", "dep:deadpool"]
 sqlite   = ["db", "diesel/sqlite", "horme/sqlite", "dep:libsqlite3-sys"]
 postgres = ["arkret-canonical/postgres", "db", "diesel/postgres", "horme/postgres"]
@@ -62,7 +62,7 @@ arkret-signatures = { workspace = true }
 arkret-wire = { workspace = true }
 async-trait = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
+futures = { workspace = true }
 garth = { workspace = true }
 getrandom = { workspace = true }
 jiff = { workspace = true }
